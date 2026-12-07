@@ -1,0 +1,38 @@
+# Build artifacts & dependencies
+/target/
+**/node_modules/
+**/*.whale.part
+
+# macOS SwiftPM / Xcode
+apps/macos/.build/
+apps/macos/build/
+apps/macos/DerivedData/
+
+# Android Gradle & local SDK config
+apps/android/.gradle/
+apps/android/local.properties
+apps/android/app/build/
+apps/android/build/
+
+# HarmonyOS Hvigor & ohpm
+.hvigor/
+apps/harmonyos/.hvigor/
+apps/harmonyos/oh_modules/
+apps/harmonyos/entry/oh_modules/
+apps/harmonyos/entry/build/
+apps/harmonyos/build/
+apps/harmonyos/entry/libs/
+
+# Generated native binaries & packages (rebuilt by scripts/build-*.sh)
+apps/macos/Frameworks/
+apps/android/app/src/main/jniLibs/
+*.apk
+*.hap
+*.dmg
+
+# System & IDE files
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

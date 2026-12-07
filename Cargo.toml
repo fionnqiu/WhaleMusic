@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+  "core/whale-plugin-runtime",
+  "core/whale-core",
+  "core/whale-ffi-uniffi",
+  "core/whale-ffi-ohos",
+]
+# Exclude whale-ffi-ohos from default host builds because napi-ohos links against
+# HarmonyOS libace_napi.z.so when target_env = "ohos". Host tests still verify
+# its platform-agnostic bridge module explicitly when targeting ohos or via unit tests.
+default-members = [
+  "core/whale-plugin-runtime",
+  "core/whale-core",
+  "core/whale-ffi-uniffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+axum = "0.7"
+base64 = "0.22"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+lofty = "0.21"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "deflate", "cookies"] }
+rquickjs = { version = "0.8", features = ["futures", "macro"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.13"
+thiserror = "2.0"
+tokio = { version = "1.41", features = ["full"] }
+tower = "0.5"
+uniffi = { version = "0.28", features = ["tokio", "cli"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v4"] }
+walkdir = "2.5"
+wiremock = "0.6"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

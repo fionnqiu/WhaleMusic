@@ -1,0 +1,22 @@
+[package]
+name = "whale-ffi-ohos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+whale-core = { path = "../whale-core" }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+napi-ohos = { version = "1", features = ["tokio_rt"] }
+napi-derive-ohos = "1"
+rquickjs = { version = "0.8", features = ["bindgen", "futures", "macro"] }
+
+[target.'cfg(target_env = "ohos")'.build-dependencies]
+napi-build-ohos = "1"

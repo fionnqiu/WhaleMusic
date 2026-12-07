@@ -1,0 +1,502 @@
+use crate::error::WhaleError;
+use crate::logging::RedactingLogBuffer;
+use crate::models::{BackupSummary, LanSyncHostInfo, LanSyncResult, SyncSnapshot};
+use crate::storage::Database;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::Argon2;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::Utc;
+use hkdf::Hkdf;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use url::Url;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const LAN_SYNC_TTL_MS: i64 = 5 * 60 * 1000;
+const HKDF_INFO: &[u8] = b"whalemusic-lan-sync-v1";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedEnvelope {
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupManifest {
+    schema_version: u32,
+    created_at_ms: i64,
+    encrypted: bool,
+    salt_b64: Option<String>,
+    nonce_b64: Option<String>,
+}
+
+#[allow(dead_code)]
+struct ActiveLanHost {
+    info: LanSyncHostInfo,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+struct LanServerState {
+    db: Database,
+    session_token: String,
+    pairing_pin: String,
+    expires_at_ms: i64,
+}
+
+/// Manages temporary encrypted LAN P2P sync hosting/pairing and `.whalebkp`
+/// offline backup packages (zero cloud dependencies).
+#[derive(Clone)]
+pub struct SyncManager {
+    db: Database,
+    http_client: reqwest::Client,
+    logs: RedactingLogBuffer,
+    active_host: Arc<Mutex<Option<ActiveLanHost>>>,
+}
+
+impl SyncManager {
+    pub fn new(db: Database, http_client: reqwest::Client, logs: RedactingLogBuffer) -> Self {
+        Self {
+            db,
+            http_client,
+            logs,
+            active_host: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub async fn start_lan_sync_host(&self) -> Result<LanSyncHostInfo, WhaleError> {
+        self.stop_lan_sync_host().await?;
+
+        let mut token_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut token_bytes);
+        let session_token = hex::encode(token_bytes);
+        let pin_num = (rand::thread_rng().next_u32() % 900_000) + 100_000;
+        let pairing_pin = format!("{pin_num:06}");
+        let expires_at_ms = Utc::now().timestamp_millis() + LAN_SYNC_TTL_MS;
+
+        self.logs
+            .register_secrets([session_token.clone(), pairing_pin.clone()]);
+
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| WhaleError::SyncError(format!("failed binding LAN sync port: {e}")))?;
+        let local_addr: SocketAddr = listener
+            .local_addr()
+            .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+        let port = local_addr.port();
+        let host_ip = detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+
+        let state = LanServerState {
+            db: self.db.clone(),
+            session_token: session_token.clone(),
+            pairing_pin: pairing_pin.clone(),
+            expires_at_ms,
+        };
+
+        let app = Router::new()
+            .route("/whale-sync/v1/exchange", post(handle_lan_exchange))
+            .with_state(state);
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let active_ref = self.active_host.clone();
+
+        tokio::spawn(async move {
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {},
+                    _ = tokio::time::sleep(Duration::from_millis(LAN_SYNC_TTL_MS as u64)) => {},
+                }
+            });
+            let _ = server.await;
+            if let Ok(mut guard) = active_ref.lock() {
+                *guard = None;
+            }
+        });
+
+        let qr_payload = format!(
+            "whalemusic://sync?ip={host_ip}&port={port}&token={session_token}&pin={pairing_pin}&exp={expires_at_ms}"
+        );
+        let info = LanSyncHostInfo {
+            host_ip,
+            port,
+            session_token,
+            pairing_pin,
+            qr_payload,
+            expires_at_ms,
+        };
+
+        if let Ok(mut guard) = self.active_host.lock() {
+            *guard = Some(ActiveLanHost {
+                info: info.clone(),
+                shutdown_tx: Some(shutdown_tx),
+            });
+        }
+
+        Ok(info)
+    }
+
+    pub async fn stop_lan_sync_host(&self) -> Result<(), WhaleError> {
+        let tx = if let Ok(mut guard) = self.active_host.lock() {
+            guard.take().and_then(|h| h.shutdown_tx)
+        } else {
+            None
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+
+    /// Connects to a peer LAN sync host using either `whalemusic://sync?...` QR
+    /// URI or JSON `LanSyncHostInfo`, encrypts local metadata snapshot, performs
+    /// one-handshake bidirectional merge, and atomically applies merged result.
+    pub async fn sync_with_lan_peer(&self, pairing_payload: &str) -> Result<LanSyncResult, WhaleError> {
+        let peer = parse_pairing_payload(pairing_payload)?;
+        if Utc::now().timestamp_millis() > peer.expires_at_ms {
+            return Err(WhaleError::SyncError("LAN pairing session has expired".to_string()));
+        }
+
+        let key = derive_session_key(&peer.session_token, &peer.pairing_pin);
+        let local_snapshot = self.db.export_sync_snapshot()?;
+        let payload_bytes = serde_json::to_vec(&local_snapshot)
+            .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+        let env = encrypt_aes_gcm(&key, &payload_bytes)?;
+
+        let url = format!("http://{}:{}/whale-sync/v1/exchange", peer.host_ip, peer.port);
+        let resp = self
+            .http_client
+            .post(&url)
+            .json(&env)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| WhaleError::SyncError(format!("failed connecting to LAN peer: {e}")))?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(WhaleError::SyncError(
+                "LAN pairing verification failed (invalid PIN or expired session)".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(WhaleError::SyncError(format!(
+                "LAN peer returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let resp_env: EncryptedEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| WhaleError::SyncError(format!("invalid peer response: {e}")))?;
+        let decrypted = decrypt_aes_gcm(&key, &resp_env)?;
+        let merged_remote: SyncSnapshot = serde_json::from_slice(&decrypted)
+            .map_err(|e| WhaleError::SyncError(format!("corrupt peer snapshot: {e}")))?;
+        let counts = self.db.merge_sync_snapshot(&merged_remote)?;
+
+        Ok(LanSyncResult {
+            merged_plugins: counts.plugins,
+            merged_subscriptions: counts.subscriptions,
+            merged_playlists: counts.playlists,
+            merged_favorites: counts.favorites,
+            merged_settings: counts.settings,
+        })
+    }
+
+    pub fn export_backup(
+        &self,
+        path: &str,
+        passphrase: Option<&str>,
+    ) -> Result<BackupSummary, WhaleError> {
+        let out_path = Path::new(path);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            }
+        }
+
+        let snapshot = self.db.export_sync_snapshot()?;
+        let snapshot_bytes =
+            serde_json::to_vec_pretty(&snapshot).map_err(|e| WhaleError::SyncError(e.to_string()))?;
+
+        let file = std::fs::File::create(out_path)
+            .map_err(|e| WhaleError::StorageError(format!("cannot create backup file: {e}")))?;
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let clean_pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
+        let (manifest, entry_name, entry_bytes) = if let Some(pass) = clean_pass {
+            let mut salt = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut salt);
+            let key = derive_argon2_key(pass, &salt)?;
+            let env = encrypt_aes_gcm(&key, &snapshot_bytes)?;
+            let manifest = BackupManifest {
+                schema_version: 1,
+                created_at_ms: Utc::now().timestamp_millis(),
+                encrypted: true,
+                salt_b64: Some(B64.encode(salt)),
+                nonce_b64: Some(env.nonce_b64),
+            };
+            let cipher_bytes = B64
+                .decode(&env.ciphertext_b64)
+                .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+            (manifest, "snapshot.enc", cipher_bytes)
+        } else {
+            let manifest = BackupManifest {
+                schema_version: 1,
+                created_at_ms: Utc::now().timestamp_millis(),
+                encrypted: false,
+                salt_b64: None,
+                nonce_b64: None,
+            };
+            (manifest, "snapshot.json", snapshot_bytes)
+        };
+
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| WhaleError::SyncError(e.to_string()))?;
+
+        zip.start_file("manifest.json", options)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        zip.write_all(&manifest_bytes)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+
+        zip.start_file(entry_name, options)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        zip.write_all(&entry_bytes)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+
+        zip.finish()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+
+        Ok(BackupSummary {
+            path: path.to_string(),
+            encrypted: clean_pass.is_some(),
+            plugins_count: snapshot.plugins.len(),
+            subscriptions_count: snapshot.subscriptions.len(),
+            playlists_count: snapshot.playlists.len(),
+            favorites_count: snapshot.favorites.len(),
+        })
+    }
+
+    pub fn import_backup(
+        &self,
+        path: &str,
+        passphrase: Option<&str>,
+    ) -> Result<BackupSummary, WhaleError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| WhaleError::StorageError(format!("cannot open backup file: {e}")))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| WhaleError::SyncError(format!("invalid .whalebkp zip archive: {e}")))?;
+
+        let manifest: BackupManifest = {
+            let mut mf = archive
+                .by_name("manifest.json")
+                .map_err(|e| WhaleError::SyncError(format!("missing manifest.json: {e}")))?;
+            let mut buf = Vec::new();
+            mf.read_to_end(&mut buf)
+                .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+            serde_json::from_slice(&buf)
+                .map_err(|e| WhaleError::SyncError(format!("invalid manifest.json: {e}")))?
+        };
+
+        let snapshot_bytes = if manifest.encrypted {
+            let pass = passphrase
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WhaleError::SyncError("backup is encrypted; passphrase required".to_string())
+                })?;
+            let salt_b64 = manifest
+                .salt_b64
+                .as_deref()
+                .ok_or_else(|| WhaleError::SyncError("missing salt in manifest".to_string()))?;
+            let nonce_b64 = manifest
+                .nonce_b64
+                .as_deref()
+                .ok_or_else(|| WhaleError::SyncError("missing nonce in manifest".to_string()))?;
+            let salt = B64
+                .decode(salt_b64)
+                .map_err(|e| WhaleError::SyncError(format!("invalid salt: {e}")))?;
+
+            let mut enc_file = archive
+                .by_name("snapshot.enc")
+                .map_err(|e| WhaleError::SyncError(format!("missing snapshot.enc: {e}")))?;
+            let mut cipher = Vec::new();
+            enc_file
+                .read_to_end(&mut cipher)
+                .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+
+            let key = derive_argon2_key(pass, &salt)?;
+            decrypt_aes_gcm(
+                &key,
+                &EncryptedEnvelope {
+                    nonce_b64: nonce_b64.to_string(),
+                    ciphertext_b64: B64.encode(cipher),
+                },
+            )?
+        } else {
+            let mut plain_file = archive
+                .by_name("snapshot.json")
+                .map_err(|e| WhaleError::SyncError(format!("missing snapshot.json: {e}")))?;
+            let mut buf = Vec::new();
+            plain_file
+                .read_to_end(&mut buf)
+                .map_err(|e| WhaleError::SyncError(e.to_string()))?;
+            buf
+        };
+
+        let snapshot: SyncSnapshot = serde_json::from_slice(&snapshot_bytes)
+            .map_err(|e| WhaleError::SyncError(format!("invalid snapshot JSON: {e}")))?;
+        self.db.merge_sync_snapshot(&snapshot)?;
+
+        Ok(BackupSummary {
+            path: path.to_string(),
+            encrypted: manifest.encrypted,
+            plugins_count: snapshot.plugins.len(),
+            subscriptions_count: snapshot.subscriptions.len(),
+            playlists_count: snapshot.playlists.len(),
+            favorites_count: snapshot.favorites.len(),
+        })
+    }
+}
+
+async fn handle_lan_exchange(
+    State(state): State<LanServerState>,
+    Json(env): Json<EncryptedEnvelope>,
+) -> Result<Json<EncryptedEnvelope>, (StatusCode, String)> {
+    if Utc::now().timestamp_millis() > state.expires_at_ms {
+        return Err((StatusCode::UNAUTHORIZED, "session expired".to_string()));
+    }
+    let key = derive_session_key(&state.session_token, &state.pairing_pin);
+    let plain = decrypt_aes_gcm(&key, &env)
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let remote: SyncSnapshot = serde_json::from_slice(&plain)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid snapshot: {e}")))?;
+
+    state
+        .db
+        .merge_sync_snapshot(&remote)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let merged = state
+        .db
+        .export_sync_snapshot()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let merged_bytes = serde_json::to_vec(&merged)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let resp_env = encrypt_aes_gcm(&key, &merged_bytes)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(resp_env))
+}
+
+fn derive_session_key(session_token: &str, pairing_pin: &str) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(pairing_pin.as_bytes()), session_token.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(HKDF_INFO, &mut okm)
+        .expect("32-byte HKDF expansion never fails");
+    okm
+}
+
+fn derive_argon2_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], WhaleError> {
+    let mut out = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .map_err(|e| WhaleError::SyncError(format!("Argon2id key derivation failed: {e}")))?;
+    Ok(out)
+}
+
+fn encrypt_aes_gcm(key: &[u8; 32], plaintext: &[u8]) -> Result<EncryptedEnvelope, WhaleError> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| WhaleError::SyncError(format!("AES key init failed: {e}")))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|e| WhaleError::SyncError(format!("AES encryption failed: {e}")))?;
+    Ok(EncryptedEnvelope {
+        nonce_b64: B64.encode(nonce_bytes),
+        ciphertext_b64: B64.encode(ct),
+    })
+}
+
+fn decrypt_aes_gcm(key: &[u8; 32], env: &EncryptedEnvelope) -> Result<Vec<u8>, WhaleError> {
+    let nonce_bytes = B64
+        .decode(&env.nonce_b64)
+        .map_err(|e| WhaleError::SyncError(format!("invalid nonce base64: {e}")))?;
+    if nonce_bytes.len() != 12 {
+        return Err(WhaleError::SyncError("invalid AES-GCM nonce length".to_string()));
+    }
+    let ct = B64
+        .decode(&env.ciphertext_b64)
+        .map_err(|e| WhaleError::SyncError(format!("invalid ciphertext base64: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| WhaleError::SyncError(format!("AES key init failed: {e}")))?;
+    cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ct.as_slice())
+        .map_err(|_| WhaleError::SyncError("AES-GCM authentication failed (wrong PIN/passphrase)".to_string()))
+}
+
+fn parse_pairing_payload(payload: &str) -> Result<LanSyncHostInfo, WhaleError> {
+    let trimmed = payload.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed)
+            .map_err(|e| WhaleError::SyncError(format!("invalid pairing JSON: {e}")));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| WhaleError::SyncError(format!("invalid pairing URI: {e}")))?;
+    if parsed.scheme() != "whalemusic" {
+        return Err(WhaleError::SyncError("unsupported pairing URI scheme".to_string()));
+    }
+    let mut host_ip = None;
+    let mut port = None;
+    let mut token = None;
+    let mut pin = None;
+    let mut exp = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "ip" => host_ip = Some(v.into_owned()),
+            "port" => port = v.parse::<u16>().ok(),
+            "token" => token = Some(v.into_owned()),
+            "pin" => pin = Some(v.into_owned()),
+            "exp" => exp = v.parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+    let host_ip = host_ip.ok_or_else(|| WhaleError::SyncError("missing ip in pairing URI".to_string()))?;
+    let port = port.ok_or_else(|| WhaleError::SyncError("missing port in pairing URI".to_string()))?;
+    let session_token = token.ok_or_else(|| WhaleError::SyncError("missing token in pairing URI".to_string()))?;
+    let pairing_pin = pin.ok_or_else(|| WhaleError::SyncError("missing pin in pairing URI".to_string()))?;
+    let expires_at_ms = exp.unwrap_or_else(|| Utc::now().timestamp_millis() + LAN_SYNC_TTL_MS);
+
+    Ok(LanSyncHostInfo {
+        host_ip: host_ip.clone(),
+        port,
+        session_token: session_token.clone(),
+        pairing_pin: pairing_pin.clone(),
+        qr_payload: trimmed.to_string(),
+        expires_at_ms,
+    })
+}
+
+/// Detects the primary outbound LAN IPv4 address using a non-transmitting UDP connect trick.
+fn detect_lan_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip.to_string()),
+        IpAddr::V6(_) => None,
+    }
+}
