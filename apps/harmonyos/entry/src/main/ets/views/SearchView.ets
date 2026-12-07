@@ -1,4 +1,13 @@
 import {
+  ChipGroup,
+  ChipGroupItemOptions,
+  ChipSize,
+  ItemRestriction,
+  SegmentButton,
+  SegmentButtonOptions,
+  SegmentButtonTextItem
+} from '@kit.ArkUI';
+import {
   AlbumItem,
   ArtistItem,
   MusicSheet,
@@ -14,8 +23,10 @@ import { TrackRow } from '../components/TrackRow';
 import { SheetNavParam } from '../components/SheetDetailView';
 
 /**
- * 搜索结果视图（支持作为首页顶部搜索栏形变展开后的嵌入式结果面板使用）：
- * 支持单曲、歌手、专辑、歌单四维检索与多音源切换。
+ * 搜索结果视图（100% 鸿蒙原生组件）：
+ * - 音源筛选采用原生 `ChipGroup`（ULTRA_THIN 沉浸光感）。
+ * - 四维搜索维度（单曲 / 歌手 / 专辑 / 歌单）采用原生 `SegmentButton`。
+ * - 列表项（歌手/专辑/歌单）交互采用原生 `Button` 容器承接按压反馈与无障碍。
  */
 @Component
 export struct SearchView {
@@ -24,13 +35,13 @@ export struct SearchView {
   @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
   @Consume('navPathStack') navPathStack: NavPathStack;
 
-  // 嵌入「首页」形变搜索框时由父级接管顶部输入框，避免页面出现双搜索栏
   @Prop embedded: boolean = false;
   @Prop @Watch('onExternalQueryChanged') externalQuery: string = '';
   @Prop @Watch('onExternalSubmitChanged') submitTick: number = 0;
 
   @State private query: string = '';
   @State private searchType: SearchType = 'music';
+  @State @Watch('onTypeSegmentChanged') typeSelectedIndexes: number[] = [0];
   @State private page: number = 1;
   @State private isEnd: boolean = true;
   @State private loading: boolean = false;
@@ -42,9 +53,42 @@ export struct SearchView {
   @State private albums: AlbumItem[] = [];
   @State private sheets: MusicSheet[] = [];
 
+  private searchTypes: SearchType[] = ['music', 'artist', 'album', 'sheet'];
+
+  // 原生 SegmentButton 配置（支持单曲/歌手/专辑/歌单四维胶囊切换）
+  @State private typeSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '单曲' },
+      { text: '歌手' },
+      { text: '专辑' },
+      { text: '歌单' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_SECONDARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 12,
+    selectedFontSize: 12,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_CARD,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
   aboutToAppear(): void {
     if (this.externalQuery.length > 0) {
       this.query = this.externalQuery;
+    }
+  }
+
+  onTypeSegmentChanged(): void {
+    if (this.typeSelectedIndexes.length > 0) {
+      const idx = this.typeSelectedIndexes[0];
+      if (idx >= 0 && idx < this.searchTypes.length && this.searchTypes[idx] !== this.searchType) {
+        this.searchType = this.searchTypes[idx];
+        if (this.query.trim().length > 0) {
+          this.runSearch(true);
+        }
+      }
     }
   }
 
@@ -69,17 +113,16 @@ export struct SearchView {
     return this.plugins.filter((p) => p.enabled);
   }
 
-  private typeLabel(t: SearchType): string {
-    switch (t) {
-      case 'music':
-        return '单曲';
-      case 'artist':
-        return '歌手';
-      case 'album':
-        return '专辑';
-      case 'sheet':
-        return '歌单';
-    }
+  private pluginChipItems(): ChipGroupItemOptions[] {
+    return this.enabledPlugins().map((p: PluginMeta): ChipGroupItemOptions => {
+      return { label: { text: p.name } };
+    });
+  }
+
+  private selectedPluginIndex(): number {
+    const enabled = this.enabledPlugins();
+    const idx = enabled.findIndex((p: PluginMeta) => p.id === this.activePluginId);
+    return idx >= 0 ? idx : 0;
   }
 
   private async runSearch(reset: boolean): Promise<void> {
@@ -139,69 +182,61 @@ export struct SearchView {
   }
 
   build() {
-    Column({ space: 10 }) {
-      Column({ space: 10 }) {
+    Column({ space: 8 }) {
+      Column({ space: 8 }) {
         if (!this.embedded) {
-          Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
-            .searchButton('搜索')
-            .height(42)
-            .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-            .onChange((val: string) => {
-              this.query = val;
-            })
-            .onSubmit(() => {
-              this.runSearch(true);
-            })
+          Column() {
+            Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
+              .searchButton('搜索')
+              .height(42)
+              .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+              .onChange((val: string) => {
+                this.query = val;
+              })
+              .onSubmit(() => {
+                this.runSearch(true);
+              })
+          }
+          .padding({ left: 16, right: 16, top: 8 })
         }
 
         if (this.enabledPlugins().length > 0) {
-          Scroll() {
-            Row({ space: 8 }) {
-              ForEach(this.enabledPlugins(), (p: PluginMeta) => {
-                Button(p.name)
-                  .height(30)
-                  .fontSize(12)
-                  .fontColor(this.activePluginId === p.id ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-                  .backgroundColor(
-                    this.activePluginId === p.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-                  )
-                  .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-                  .onClick(() => {
-                    this.activePluginId = p.id;
-                    if (this.query.trim().length > 0) {
-                      this.runSearch(true);
-                    }
-                  })
-              }, (p: PluginMeta) => p.id)
-            }
-          }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-        }
-
-        Row({ space: 8 }) {
-          ForEach(['music', 'artist', 'album', 'sheet'] as SearchType[], (st: SearchType) => {
-            Button(this.typeLabel(st))
-              .height(32)
-              .fontSize(12)
-              .layoutWeight(1)
-              .fontColor(this.searchType === st ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY)
-              .backgroundColor(
-                this.searchType === st ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-              )
-              .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-              .onClick(() => {
-                this.searchType = st;
+          ChipGroup({
+            items: this.pluginChipItems(),
+            itemStyle: {
+              size: ChipSize.SMALL,
+              backgroundColor: Color.Transparent,
+              fontColor: ImmersiveLight.TEXT_PRIMARY,
+              selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
+              selectedFontColor: '#FFFFFF'
+            },
+            backgroundSystemMaterial: ImmersiveLight.createUltraThinMaterial(),
+            selectedIndexes: [this.selectedPluginIndex()],
+            multiple: false,
+            chipGroupSpace: { itemSpace: 8, startSpace: 16, endSpace: 16 },
+            chipGroupPadding: { top: 2, bottom: 2 },
+            onChange: (indexes: Array<number>) => {
+              const enabled = this.enabledPlugins();
+              if (indexes.length > 0 && indexes[0] >= 0 && indexes[0] < enabled.length) {
+                this.activePluginId = enabled[indexes[0]].id;
                 if (this.query.trim().length > 0) {
                   this.runSearch(true);
                 }
-              })
-          }, (st: SearchType) => st)
+              }
+            }
+          })
+        }
+
+        Column() {
+          SegmentButton({
+            options: this.typeSegmentOptions,
+            selectedIndexes: $typeSelectedIndexes,
+            enableStateAnimation: true
+          })
         }
         .width('100%')
+        .padding({ left: 16, right: 16 })
       }
-      .padding({ left: 16, right: 16, top: 4 })
 
       if (this.toastMsg.length > 0) {
         Text(this.toastMsg)
@@ -235,7 +270,7 @@ export struct SearchView {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(40)
             .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          Text(this.enabledPlugins().length === 0 ? '请先在「我的 › 设置」中安装或启用音源' : '输入关键词后按回车开始全源检索')
+          Text(this.enabledPlugins().length === 0 ? '请先在「我的 › 设置」中安装或启用音源' : '输入关键词后点击搜索开始全源检索')
             .fontSize(14)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
             .textAlign(TextAlign.Center)
@@ -347,43 +382,46 @@ export struct SearchView {
           } else {
             ForEach(this.sheets, (sheet: MusicSheet) => {
               ListItem() {
-                Row({ space: 12 }) {
-                  if (sheet.cover_url && sheet.cover_url.length > 0) {
-                    Image(sheet.cover_url)
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Row({ space: 12 }) {
+                    if (sheet.cover_url && sheet.cover_url.length > 0) {
+                      Image(sheet.cover_url)
+                        .width(52)
+                        .height(52)
+                        .borderRadius(8)
+                        .objectFit(ImageFit.Cover)
+                        .clip(true)
+                    } else {
+                      Column() {
+                        SymbolGlyph($r('sys.symbol.music_note_list'))
+                          .fontSize(24)
+                          .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                      }
                       .width(52)
                       .height(52)
+                      .justifyContent(FlexAlign.Center)
+                      .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                       .borderRadius(8)
-                      .objectFit(ImageFit.Cover)
-                      .clip(true)
-                  } else {
-                    Column() {
-                      SymbolGlyph($r('sys.symbol.music_note_list'))
-                        .fontSize(24)
-                        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                     }
-                    .width(52)
-                    .height(52)
-                    .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                    .borderRadius(8)
-                  }
-                  Column({ space: 3 }) {
-                    Text(sheet.title)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                      .maxLines(1)
-                    Text(sheet.artist ?? sheet.plugin_id)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                      .maxLines(1)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
+                    Column({ space: 3 }) {
+                      Text(sheet.title)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                        .maxLines(1)
+                      Text(sheet.artist ?? sheet.plugin_id)
+                        .fontSize(12)
+                        .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                        .maxLines(1)
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
 
-                  SymbolGlyph($r('sys.symbol.chevron_right'))
-                    .fontSize(15)
-                    .fontColor([ImmersiveLight.TEXT_MUTED])
+                    SymbolGlyph($r('sys.symbol.chevron_right'))
+                      .fontSize(15)
+                      .fontColor([ImmersiveLight.TEXT_MUTED])
+                  }
+                  .width('100%')
                 }
                 .width('100%')
                 .padding(12)

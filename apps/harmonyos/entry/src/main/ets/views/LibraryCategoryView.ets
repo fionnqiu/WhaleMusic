@@ -229,50 +229,52 @@ export struct LibraryCategoryView {
 
           ForEach(this.playlists, (pl: Playlist) => {
             ListItem() {
-              Row({ space: 12 }) {
-                if (pl.cover_url && pl.cover_url.length > 0) {
-                  Image(pl.cover_url)
+              Button({ type: ButtonType.Normal, stateEffect: true }) {
+                Row({ space: 12 }) {
+                  if (pl.cover_url && pl.cover_url.length > 0) {
+                    Image(pl.cover_url)
+                      .width(50)
+                      .height(50)
+                      .borderRadius(10)
+                      .objectFit(ImageFit.Cover)
+                      .clip(true)
+                  } else {
+                    Column() {
+                      SymbolGlyph($r('sys.symbol.music_note_list'))
+                        .fontSize(22)
+                        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                    }
                     .width(50)
                     .height(50)
+                    .justifyContent(FlexAlign.Center)
+                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                     .borderRadius(10)
-                    .objectFit(ImageFit.Cover)
-                    .clip(true)
-                } else {
-                  Column() {
-                    SymbolGlyph($r('sys.symbol.music_note_list'))
-                      .fontSize(22)
-                      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                   }
-                  .width(50)
-                  .height(50)
-                  .justifyContent(FlexAlign.Center)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .borderRadius(10)
-                }
-                Column({ space: 3 }) {
-                  Text(pl.name)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  Text(`共 ${pl.track_count} 首歌曲`)
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
+                  Column({ space: 3 }) {
+                    Text(pl.name)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                    Text(`共 ${pl.track_count} 首歌曲`)
+                      .fontSize(12)
+                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
 
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.trash'))
-                    .fontSize(15)
-                    .fontColor([ImmersiveLight.TEXT_SECONDARY])
+                  Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                    SymbolGlyph($r('sys.symbol.trash'))
+                      .fontSize(15)
+                      .fontColor([ImmersiveLight.TEXT_SECONDARY])
+                  }
+                  .width(34)
+                  .height(34)
+                  .onClick(async () => {
+                    await WhaleCoreBridge.deletePlaylist(pl.id);
+                    await WhaleStore.get().refreshPlaylists();
+                  })
                 }
-                .width(34)
-                .height(34)
-                .backgroundColor(Color.Transparent)
-                .onClick(async () => {
-                  await WhaleCoreBridge.deletePlaylist(pl.id);
-                  await WhaleStore.get().refreshPlaylists();
-                })
+                .width('100%')
               }
               .width('100%')
               .padding(12)
@@ -366,35 +368,38 @@ export struct LibraryCategoryView {
 
           ForEach(this.localTracks, (local: LocalTrack) => {
             ListItem() {
-              Row({ space: 12 }) {
-                Column() {
-                  SymbolGlyph($r('sys.symbol.music_fill'))
-                    .fontSize(20)
-                    .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                }
-                .width(44)
-                .height(44)
-                .justifyContent(FlexAlign.Center)
-                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                .borderRadius(8)
+              Button({ type: ButtonType.Normal, stateEffect: true }) {
+                Row({ space: 12 }) {
+                  Column() {
+                    SymbolGlyph($r('sys.symbol.music_fill'))
+                      .fontSize(20)
+                      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                  }
+                  .width(44)
+                  .height(44)
+                  .justifyContent(FlexAlign.Center)
+                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                  .borderRadius(8)
 
-                Column({ space: 3 }) {
-                  Text(local.title)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    .maxLines(1)
-                  Text(`${local.artist} · ${local.format.toUpperCase()} · ${ImmersiveLight.formatBytes(local.file_size)}`)
+                  Column({ space: 3 }) {
+                    Text(local.title)
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                      .maxLines(1)
+                    Text(`${local.artist} · ${local.format.toUpperCase()} · ${ImmersiveLight.formatBytes(local.file_size)}`)
+                      .fontSize(12)
+                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                      .maxLines(1)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Text(ImmersiveLight.formatDurationSec(local.duration_sec))
                     .fontSize(12)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    .maxLines(1)
+                    .fontColor(ImmersiveLight.TEXT_MUTED)
                 }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Text(ImmersiveLight.formatDurationSec(local.duration_sec))
-                  .fontSize(12)
-                  .fontColor(ImmersiveLight.TEXT_MUTED)
+                .width('100%')
               }
               .width('100%')
               .padding(12)

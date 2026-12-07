@@ -1,3 +1,14 @@
+import {
+  ChipGroup,
+  ChipGroupItemOptions,
+  ChipSize,
+  ItemRestriction,
+  OperationType,
+  SegmentButton,
+  SegmentButtonOptions,
+  SegmentButtonTextItem,
+  SubHeader
+} from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import {
   PluginDebugResult,
@@ -12,10 +23,10 @@ import { WhaleStore } from '../state/WhaleStore';
 import { HarmonyFilePicker } from '../storage/HarmonyFilePicker';
 
 /**
- * 音源中心视图（简体中文 + Apple Music 分组风格）：
- * - 已安装音源管理（启用/停用、环境变量配置、删除）与导入（URL / 本地 .js / 代码粘贴）
- * - 远程订阅管理（添加订阅与一键批量更新）
- * - 音源单步调试台（search / getMediaSource / getLyric）与脱敏运行日志
+ * 音源中心视图（100% 鸿蒙官方原生组件，内嵌于「设置与音源」）：
+ * - 顶部分段与调试方法切换使用原生 `SegmentButton`。
+ * - 调试目标插件筛选使用原生 `ChipGroup`。
+ * - 日志区域标题栏使用原生 `SubHeader`（`OperationType.BUTTON`）。
  */
 @Component
 export struct PluginsView {
@@ -24,6 +35,8 @@ export struct PluginsView {
   @StorageProp('wm_logs') logs: PluginLogEntry[] = [];
 
   @State private section: number = 0; // 0: 音源列表, 1: 订阅管理, 2: 调试台与日志
+  @State @Watch('onSectionIndexesChanged') sectionIndexes: number[] = [0];
+
   @State private installUrl: string = '';
   @State private pasteCode: string = '';
   @State private showCodePaste: boolean = false;
@@ -37,12 +50,88 @@ export struct PluginsView {
 
   @State private debugPluginId: string = '';
   @State private debugMethod: string = 'search';
+  @State @Watch('onMethodIndexesChanged') methodIndexes: number[] = [0];
   @State private debugArgsJson: string = '["周杰伦", 1, "music"]';
   @State private debugResult: PluginDebugResult | null = null;
   @State private debugRunning: boolean = false;
 
   @State private statusMsg: string = '';
   @State private busy: boolean = false;
+
+  private debugMethods: string[] = ['search', 'getMediaSource', 'getLyric', 'getTopLists'];
+
+  @State private sectionSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '已装音源' },
+      { text: '订阅源' },
+      { text: '调试台与日志' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_PRIMARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 12,
+    selectedFontSize: 12,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_CARD,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
+  @State private methodSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: 'search' },
+      { text: 'getMediaSource' },
+      { text: 'getLyric' },
+      { text: 'getTopLists' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_PRIMARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 10,
+    selectedFontSize: 10,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
+  onSectionIndexesChanged(): void {
+    if (this.sectionIndexes.length > 0 && this.sectionIndexes[0] !== this.section) {
+      this.section = this.sectionIndexes[0];
+      if (this.section === 2) {
+        WhaleStore.get().refreshLogs();
+      }
+    }
+  }
+
+  onMethodIndexesChanged(): void {
+    if (this.methodIndexes.length > 0 && this.methodIndexes[0] < this.debugMethods.length) {
+      const m = this.debugMethods[this.methodIndexes[0]];
+      if (m !== this.debugMethod) {
+        this.debugMethod = m;
+        if (m === 'search') {
+          this.debugArgsJson = '["周杰伦", 1, "music"]';
+        } else if (m === 'getMediaSource') {
+          this.debugArgsJson = '[{"id":"1"}, "high"]';
+        } else if (m === 'getLyric') {
+          this.debugArgsJson = '[{"id":"1"}]';
+        } else {
+          this.debugArgsJson = '[]';
+        }
+      }
+    }
+  }
+
+  private pluginChipItems(): ChipGroupItemOptions[] {
+    return this.plugins.map((p: PluginMeta): ChipGroupItemOptions => {
+      return { label: { text: p.name } };
+    });
+  }
+
+  private selectedDebugPluginIndex(): number {
+    const idx = this.plugins.findIndex((p: PluginMeta) => p.id === this.debugPluginId);
+    return idx >= 0 ? idx : 0;
+  }
 
   private openUserVarsEditor(plugin: PluginMeta): void {
     const nextMap = new Map<string, string>();
@@ -114,25 +203,15 @@ export struct PluginsView {
 
   build() {
     Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        ForEach(['已装音源', '订阅源', '调试台与日志'], (label: string, idx: number) => {
-          Button(label)
-            .height(34)
-            .fontSize(12)
-            .layoutWeight(1)
-            .fontColor(this.section === idx ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-            .backgroundColor(
-              this.section === idx ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-            )
-            .onClick(() => {
-              this.section = idx;
-              if (idx === 2) {
-                WhaleStore.get().refreshLogs();
-              }
-            })
-        }, (label: string) => label)
+      Column() {
+        SegmentButton({
+          options: this.sectionSegmentOptions,
+          selectedIndexes: $sectionIndexes,
+          enableStateAnimation: true
+        })
       }
-      .padding({ left: 16, right: 16, top: 8 })
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 4 })
 
       if (this.statusMsg.length > 0) {
         Text(this.statusMsg)
@@ -351,14 +430,14 @@ export struct PluginsView {
                     .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
                     .onClick(() => {
                       this.debugPluginId = plugin.id;
-                      this.section = 2;
+                      this.sectionIndexes = [2];
                     })
                   Blank()
                   Button('删除')
                     .height(30)
                     .fontSize(11)
                     .fontColor(ImmersiveLight.ACCENT_ROSE)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                    .backgroundColor(ImmersiveLight.CARD_ROSE_SOFT)
                     .onClick(async () => {
                       await WhaleCoreBridge.removePlugin(plugin.id);
                       await WhaleStore.get().refreshPlugins();
@@ -504,48 +583,33 @@ export struct PluginsView {
                 .fontWeight(FontWeight.Bold)
                 .fontColor(ImmersiveLight.TEXT_PRIMARY)
 
-              Scroll() {
-                Row({ space: 6 }) {
-                  ForEach(this.plugins, (p: PluginMeta) => {
-                    Button(p.name)
-                      .height(28)
-                      .fontSize(11)
-                      .fontColor(this.debugPluginId === p.id ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-                      .backgroundColor(
-                        this.debugPluginId === p.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
-                      )
-                      .onClick(() => {
-                        this.debugPluginId = p.id;
-                      })
-                  }, (p: PluginMeta) => p.id)
-                }
+              if (this.plugins.length > 0) {
+                ChipGroup({
+                  items: this.pluginChipItems(),
+                  itemStyle: {
+                    size: ChipSize.SMALL,
+                    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
+                    fontColor: ImmersiveLight.TEXT_PRIMARY,
+                    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
+                    selectedFontColor: '#FFFFFF'
+                  },
+                  selectedIndexes: [this.selectedDebugPluginIndex()],
+                  multiple: false,
+                  chipGroupSpace: { itemSpace: 6, startSpace: 0, endSpace: 0 },
+                  chipGroupPadding: { top: 2, bottom: 2 },
+                  onChange: (indexes: Array<number>) => {
+                    if (indexes.length > 0 && indexes[0] < this.plugins.length) {
+                      this.debugPluginId = this.plugins[indexes[0]].id;
+                    }
+                  }
+                })
               }
-              .scrollable(ScrollDirection.Horizontal)
-              .scrollBar(BarState.Off)
 
-              Row({ space: 6 }) {
-                ForEach(['search', 'getMediaSource', 'getLyric', 'getTopLists'], (m: string) => {
-                  Button(m)
-                    .height(28)
-                    .fontSize(11)
-                    .fontColor(this.debugMethod === m ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-                    .backgroundColor(
-                      this.debugMethod === m ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
-                    )
-                    .onClick(() => {
-                      this.debugMethod = m;
-                      if (m === 'search') {
-                        this.debugArgsJson = '["周杰伦", 1, "music"]';
-                      } else if (m === 'getMediaSource') {
-                        this.debugArgsJson = '[{"id":"1"}, "high"]';
-                      } else if (m === 'getLyric') {
-                        this.debugArgsJson = '[{"id":"1"}]';
-                      } else {
-                        this.debugArgsJson = '[]';
-                      }
-                    })
-                }, (m: string) => m)
-              }
+              SegmentButton({
+                options: this.methodSegmentOptions,
+                selectedIndexes: $methodIndexes,
+                enableStateAnimation: true
+              })
 
               TextArea({ text: this.debugArgsJson, placeholder: 'JSON 参数数组' })
                 .height(64)
@@ -595,22 +659,18 @@ export struct PluginsView {
           }
 
           ListItem() {
-            Row() {
-              Text('内核脱敏日志环（Cookie / Token 已自动屏蔽）')
-                .fontSize(13)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-              Blank()
-              Button('刷新')
-                .height(26)
-                .fontSize(11)
-                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                .onClick(() => {
-                  WhaleStore.get().refreshLogs();
-                })
-            }
-            .width('100%')
+            SubHeader({
+              secondaryTitle: '内核脱敏日志环（Cookie / Token 已屏蔽）',
+              operationType: OperationType.BUTTON,
+              operationItem: [
+                {
+                  value: '刷新',
+                  action: () => {
+                    WhaleStore.get().refreshLogs();
+                  }
+                }
+              ]
+            })
           }
 
           ForEach(this.logs, (entry: PluginLogEntry, idx: number) => {

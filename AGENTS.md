@@ -30,7 +30,12 @@ WhaleMusic 采用 **「Rust 共享核心内核（内嵌 QuickJS）+ 原生端壳
 
 ### 4.1 HarmonyOS 7 移动端（`apps/harmonyos/`）
 
-- **信息架构**：底部仅保留 **2 枚页签（「首页」「我的」）**；「首页」顶部集成独立搜索按钮，点击以弹簧动效一镜到底形变展开为搜索栏并内联展示四维结果；「我的」页右上角提供「设置」入口（内部整合「音源与订阅」「播放与存储」「同步与备份」），页面下方所有二级曲库内容（我喜欢的音乐、自建与导入歌单、最近播放、本地音乐、已下载与队列）**全部采用视觉卡片展示**，配合下方自建歌单快捷卡片区、悬浮胶囊迷你播控栏与暗调专辑光晕沉浸播放详情页。
+- **严格原生组件规范（强制）**：所有交互控件优先并全面采用 HarmonyOS `@kit.ArkUI` 官方原生组件，禁止手写伪按钮、伪分段栏、伪页签或自拼搜索框：
+  - 顶栏与右上角入口：原生 `Navigation.title(..., { systemMaterial })` + `Navigation.menus(Array<NavigationMenuItem>)`
+  - 底部页签栏：原生 `Tabs` + `BottomTabBarStyle.of(TabBarSymbol, title)`（仅保留 **「首页」「我的」** 2 枚）
+  - 搜索栏：原生 `Search` + 原生文本 `Button('取消')`（「首页」顶栏点击搜索图标触发 `hideTitleBar` 平滑切换展开）
+  - 分段切换 / 筛选胶囊 / 分组标题 / 卡片与列表按压态：原生 `SegmentButton`、`ChipGroup`、`SubHeader` 与 `Button({ type: ButtonType.Normal, stateEffect: true })`
+- **信息架构**：「我的」页右上角提供原生「设置」入口（内部以 `SegmentButton` 整合「音源与订阅」「播放与存储」「同步与备份」），页面下方所有二级曲库内容（我喜欢的音乐、自建与导入歌单、最近播放、本地音乐、已下载与队列）**全部采用视觉卡片展示**，配合下方自建歌单快捷卡片区、悬浮胶囊迷你播控栏与暗调专辑光晕沉浸播放详情页。
 - **鸿蒙 7 原生能力**：融合 HarmonyOS 7 **沉浸光感**（`uiMaterial.ImmersiveMaterial`）、阻尼比 `1` 弹簧动效（`curves.springMotion(0.4, 1)` / `curves.responsiveSpringMotion(0.3, 1)`）、G2 连续曲线圆角（`.borderRadius(...)` + `.clip(true)`）与 `.edgeEffect(EdgeEffect.Spring)` 边界回弹。
 - **深浅色对比度红线（强制）**：
   - 严禁在浅色或自适应页面上为 `ImmersiveMaterial` 设置 `colorInvert: true`，避免底部页签文字/图标反白导致白底白字不可读。

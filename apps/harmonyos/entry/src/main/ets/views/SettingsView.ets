@@ -1,3 +1,12 @@
+import {
+  ChipGroup,
+  ChipGroupItemOptions,
+  ChipSize,
+  ItemRestriction,
+  SegmentButton,
+  SegmentButtonOptions,
+  SegmentButtonTextItem
+} from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import {
   AppSettings,
@@ -18,10 +27,10 @@ export interface SettingsNavParam {
 }
 
 /**
- * 「设置与音源」整合二级页（从「我的」右上角或首页空音源引导推入）：
- * - 分段 0：音源与订阅（内嵌完整的 PluginsView：安装、订阅、单步调试台与脱敏日志）
- * - 分段 1：播放与存储（音质偏好、智能换源、下载目录、命名模板与试听缓存）
- * - 分段 2：同步与备份（局域网加密同步、.whalebkp 备份与 WhaleMusic 品牌关于卡片）
+ * 「设置与音源」整合二级页（100% 鸿蒙官方原生组件）：
+ * - 顶部分段切换、音质档位选择、换源策略切换均使用原生 `SegmentButton`。
+ * - 文件命名模板预设使用原生 `ChipGroup`。
+ * - 原生 `Toggle` / `TextInput` / `Button` / `QRCode`。
  */
 @Component
 export struct SettingsView {
@@ -33,9 +42,17 @@ export struct SettingsView {
   @StorageProp('wm_engineVersion') engineVersion: string = '';
 
   @State private activeTab: number = 0;
+  @State @Watch('onTabIndexesChanged') tabSelectedIndexes: number[] = [0];
+
   @State private preferredQuality: AudioQuality = 'high';
+  @State @Watch('onPrefQualityChanged') prefQualityIndexes: number[] = [2];
+
   @State private downloadQuality: AudioQuality = 'super';
+  @State @Watch('onDownloadQualityChanged') dlQualityIndexes: number[] = [3];
+
   @State private fallbackPolicy: FallbackPolicy = 'same_source_quality_first';
+  @State @Watch('onPolicyChanged') policyIndexes: number[] = [0];
+
   @State private preferLocalPlayback: boolean = true;
   @State private maxConcurrent: number = 3;
   @State private downloadDir: string = '';
@@ -48,12 +65,74 @@ export struct SettingsView {
   @State private backupSummary: BackupSummary | null = null;
   @State private statusMsg: string = '';
 
+  private syncingDraft: boolean = false;
+  private qualityOrder: AudioQuality[] = ['low', 'standard', 'high', 'super'];
+  private policyOrder: FallbackPolicy[] = ['same_source_quality_first', 'lossless_over_original'];
+  private templatePresets: string[] = [
+    '{artist} - {title}.{ext}',
+    '{title} - {artist}.{ext}',
+    '{album}/{artist} - {title}.{ext}'
+  ];
+
+  @State private topSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '音源与订阅' },
+      { text: '播放与存储' },
+      { text: '同步与备份' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_SECONDARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 12,
+    selectedFontSize: 12,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_CARD,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
+  @State private qualitySegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '标准' },
+      { text: '高品' },
+      { text: '极高' },
+      { text: '无损' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_PRIMARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 11,
+    selectedFontSize: 11,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
+  @State private policySegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '同源降级优先' },
+      { text: '无损跨源优先' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: ImmersiveLight.TEXT_PRIMARY,
+    selectedFontColor: '#FFFFFF',
+    fontSize: 11,
+    selectedFontSize: 11,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
+    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+  });
+
   aboutToAppear(): void {
     this.activeTab = this.initialTab;
+    this.tabSelectedIndexes = [this.initialTab];
     this.syncDraftFromStore();
   }
 
   syncDraftFromStore(): void {
+    this.syncingDraft = true;
     this.preferredQuality = this.storedSettings.preferred_quality;
     this.downloadQuality = this.storedSettings.download_quality;
     this.fallbackPolicy = this.storedSettings.fallback_policy;
@@ -62,6 +141,66 @@ export struct SettingsView {
     this.downloadDir = this.storedSettings.download_dir;
     this.filenameTemplate = this.storedSettings.filename_template;
     this.writeSiblingLrc = this.storedSettings.write_sibling_lrc;
+
+    const pIdx = this.qualityOrder.indexOf(this.preferredQuality);
+    this.prefQualityIndexes = [pIdx >= 0 ? pIdx : 2];
+    const dIdx = this.qualityOrder.indexOf(this.downloadQuality);
+    this.dlQualityIndexes = [dIdx >= 0 ? dIdx : 3];
+    const polIdx = this.policyOrder.indexOf(this.fallbackPolicy);
+    this.policyIndexes = [polIdx >= 0 ? polIdx : 0];
+    this.syncingDraft = false;
+  }
+
+  onTabIndexesChanged(): void {
+    if (this.tabSelectedIndexes.length > 0 && this.tabSelectedIndexes[0] !== this.activeTab) {
+      const next = this.tabSelectedIndexes[0];
+      this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
+        this.activeTab = next;
+      });
+    }
+  }
+
+  onPrefQualityChanged(): void {
+    if (this.syncingDraft || this.prefQualityIndexes.length === 0) {
+      return;
+    }
+    const q = this.qualityOrder[this.prefQualityIndexes[0]];
+    if (q !== undefined && q !== this.preferredQuality) {
+      this.preferredQuality = q;
+      this.saveSettings();
+    }
+  }
+
+  onDownloadQualityChanged(): void {
+    if (this.syncingDraft || this.dlQualityIndexes.length === 0) {
+      return;
+    }
+    const q = this.qualityOrder[this.dlQualityIndexes[0]];
+    if (q !== undefined && q !== this.downloadQuality) {
+      this.downloadQuality = q;
+      this.saveSettings();
+    }
+  }
+
+  onPolicyChanged(): void {
+    if (this.syncingDraft || this.policyIndexes.length === 0) {
+      return;
+    }
+    const p = this.policyOrder[this.policyIndexes[0]];
+    if (p !== undefined && p !== this.fallbackPolicy) {
+      this.fallbackPolicy = p;
+      this.saveSettings();
+    }
+  }
+
+  private templateChipItems(): ChipGroupItemOptions[] {
+    return this.templatePresets.map((tpl: string): ChipGroupItemOptions => {
+      return { label: { text: tpl } };
+    });
+  }
+
+  private selectedTemplateIndex(): number {
+    return this.templatePresets.indexOf(this.filenameTemplate);
   }
 
   private async saveSettings(): Promise<void> {
@@ -137,27 +276,15 @@ export struct SettingsView {
 
   build() {
     Column({ space: 8 }) {
-      // 顶部分段胶囊：整合音源配置、播放存储与同步备份
-      Row({ space: 6 }) {
-        ForEach(['音源与订阅', '播放与存储', '同步与备份'], (label: string, idx: number) => {
-          Button(label)
-            .height(34)
-            .fontSize(12)
-            .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
-            .layoutWeight(1)
-            .fontColor(this.activeTab === idx ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-            .backgroundColor(
-              this.activeTab === idx ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-            )
-            .borderRadius(17)
-            .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-            .onClick(() => {
-              this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
-                this.activeTab = idx;
-              });
-            })
-        }, (label: string) => label)
+      // 原生 SegmentButton 顶部 3 段切换
+      Column() {
+        SegmentButton({
+          options: this.topSegmentOptions,
+          selectedIndexes: $tabSelectedIndexes,
+          enableStateAnimation: true
+        })
       }
+      .width('100%')
       .padding({ left: 16, right: 16, top: 6 })
 
       if (this.activeTab === 0) {
@@ -178,7 +305,7 @@ export struct SettingsView {
             }
           }
 
-          // 音质与换源策略
+          // 音质与换源策略（全部采用原生 SegmentButton）
           ListItem() {
             Column({ space: 12 }) {
               Text('音质与智能换源策略')
@@ -189,84 +316,29 @@ export struct SettingsView {
               Text('在线试听偏好音质')
                 .fontSize(12)
                 .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              Row({ space: 6 }) {
-                ForEach(['low', 'standard', 'high', 'super'] as AudioQuality[], (q: AudioQuality) => {
-                  Button(ImmersiveLight.qualityShortBadge(q))
-                    .height(30)
-                    .fontSize(11)
-                    .layoutWeight(1)
-                    .fontColor(this.preferredQuality === q ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-                    .backgroundColor(
-                      this.preferredQuality === q ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
-                    )
-                    .onClick(() => {
-                      this.preferredQuality = q;
-                      this.saveSettings();
-                    })
-                }, (q: AudioQuality) => q)
-              }
-              .width('100%')
+              SegmentButton({
+                options: this.qualitySegmentOptions,
+                selectedIndexes: $prefQualityIndexes,
+                enableStateAnimation: true
+              })
 
               Text('默认下载音质')
                 .fontSize(12)
                 .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              Row({ space: 6 }) {
-                ForEach(['low', 'standard', 'high', 'super'] as AudioQuality[], (q: AudioQuality) => {
-                  Button(ImmersiveLight.qualityShortBadge(q))
-                    .height(30)
-                    .fontSize(11)
-                    .layoutWeight(1)
-                    .fontColor(this.downloadQuality === q ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-                    .backgroundColor(
-                      this.downloadQuality === q ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
-                    )
-                    .onClick(() => {
-                      this.downloadQuality = q;
-                      this.saveSettings();
-                    })
-                }, (q: AudioQuality) => q)
-              }
-              .width('100%')
+              SegmentButton({
+                options: this.qualitySegmentOptions,
+                selectedIndexes: $dlQualityIndexes,
+                enableStateAnimation: true
+              })
 
               Text('换源回退策略')
                 .fontSize(12)
                 .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              Row({ space: 8 }) {
-                Button('同源降级优先')
-                  .height(32)
-                  .fontSize(11)
-                  .layoutWeight(1)
-                  .fontColor(
-                    this.fallbackPolicy === 'same_source_quality_first' ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY
-                  )
-                  .backgroundColor(
-                    this.fallbackPolicy === 'same_source_quality_first'
-                      ? ImmersiveLight.ACCENT_PRIMARY
-                      : ImmersiveLight.SURFACE_ELEVATED
-                  )
-                  .onClick(() => {
-                    this.fallbackPolicy = 'same_source_quality_first';
-                    this.saveSettings();
-                  })
-
-                Button('无损跨源优先')
-                  .height(32)
-                  .fontSize(11)
-                  .layoutWeight(1)
-                  .fontColor(
-                    this.fallbackPolicy === 'lossless_over_original' ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY
-                  )
-                  .backgroundColor(
-                    this.fallbackPolicy === 'lossless_over_original'
-                      ? ImmersiveLight.ACCENT_PRIMARY
-                      : ImmersiveLight.SURFACE_ELEVATED
-                  )
-                  .onClick(() => {
-                    this.fallbackPolicy = 'lossless_over_original';
-                    this.saveSettings();
-                  })
-              }
-              .width('100%')
+              SegmentButton({
+                options: this.policySegmentOptions,
+                selectedIndexes: $policyIndexes,
+                enableStateAnimation: true
+              })
 
               Row() {
                 Text('已下载或本地匹配曲目优先本地播放')
@@ -338,27 +410,27 @@ export struct SettingsView {
                   this.saveSettings();
                 })
 
-              Scroll() {
-                Row({ space: 6 }) {
-                  ForEach(
-                    ['{artist} - {title}.{ext}', '{title} - {artist}.{ext}', '{album}/{artist} - {title}.{ext}'],
-                    (tpl: string) => {
-                      Button(tpl)
-                        .height(28)
-                        .fontSize(11)
-                        .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                        .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-                        .onClick(() => {
-                          this.filenameTemplate = tpl;
-                          this.saveSettings();
-                        })
-                    },
-                    (tpl: string) => tpl
-                  )
+              // 原生 ChipGroup 命名模板快捷选择
+              ChipGroup({
+                items: this.templateChipItems(),
+                itemStyle: {
+                  size: ChipSize.SMALL,
+                  backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
+                  fontColor: ImmersiveLight.TEXT_SECONDARY,
+                  selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
+                  selectedFontColor: '#FFFFFF'
+                },
+                selectedIndexes: this.selectedTemplateIndex() >= 0 ? [this.selectedTemplateIndex()] : [],
+                multiple: false,
+                chipGroupSpace: { itemSpace: 6, startSpace: 0, endSpace: 0 },
+                chipGroupPadding: { top: 2, bottom: 2 },
+                onChange: (indexes: Array<number>) => {
+                  if (indexes.length > 0 && indexes[0] < this.templatePresets.length) {
+                    this.filenameTemplate = this.templatePresets[indexes[0]];
+                    this.saveSettings();
+                  }
                 }
-              }
-              .scrollable(ScrollDirection.Horizontal)
-              .scrollBar(BarState.Off)
+              })
 
               Row() {
                 Text('下载时同步生成同名 .lrc 歌词文件')

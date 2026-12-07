@@ -1,4 +1,10 @@
 import {
+  ItemRestriction,
+  SegmentButton,
+  SegmentButtonOptions,
+  SegmentButtonTextItem
+} from '@kit.ArkUI';
+import {
   AudioQuality,
   LyricLine,
   PlayableSource,
@@ -38,12 +44,48 @@ export struct NowPlayingSheet {
 
   @State private showLyricsTab: boolean = false;
   @State private showQueuePanel: boolean = false;
+  @State @Watch('onModeIndexesChanged') modeIndexes: number[] = [0];
   @State private showTranslation: boolean = true;
   @State private isSeeking: boolean = false;
   @State private seekDraftMs: number = 0;
   @State private feedbackMsg: string = '';
 
   private lyricScroller: Scroller = new Scroller();
+
+  // 原生 SegmentButton 顶部视图切换（封面 / 歌词 / 队列）
+  @State private modeSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [
+      { text: '封面' },
+      { text: '歌词' },
+      { text: '队列' }
+    ] as ItemRestriction<SegmentButtonTextItem>,
+    multiply: false,
+    fontColor: '#D9FFFFFF',
+    selectedFontColor: '#FFFFFF',
+    fontSize: 12,
+    selectedFontSize: 12,
+    fontWeight: FontWeight.Medium,
+    selectedFontWeight: FontWeight.Bold,
+    backgroundColor: '#24FFFFFF',
+    selectedBackgroundColor: '#3B9EFF'
+  });
+
+  onModeIndexesChanged(): void {
+    if (this.modeIndexes.length === 0) {
+      return;
+    }
+    const idx = this.modeIndexes[0];
+    if (idx === 0) {
+      this.showLyricsTab = false;
+      this.showQueuePanel = false;
+    } else if (idx === 1) {
+      this.showLyricsTab = true;
+      this.showQueuePanel = false;
+      this.onActiveLyricChanged();
+    } else {
+      this.showQueuePanel = true;
+    }
+  }
 
   onActiveLyricChanged(): void {
     if (this.activeLyricIdx >= 0 && this.showLyricsTab) {
@@ -180,37 +222,14 @@ export struct NowPlayingSheet {
             this.showNowPlaying = false;
           })
 
-          Row({ space: 6 }) {
-            Button('封面')
-              .height(30)
-              .fontSize(12)
-              .fontColor('#FFFFFF')
-              .backgroundColor(!this.showLyricsTab && !this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
-              .onClick(() => {
-                this.showLyricsTab = false;
-                this.showQueuePanel = false;
-              })
-            Button(`歌词 (${this.lyricLines.length})`)
-              .height(30)
-              .fontSize(12)
-              .fontColor('#FFFFFF')
-              .backgroundColor(this.showLyricsTab && !this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
-              .onClick(() => {
-                this.showLyricsTab = true;
-                this.showQueuePanel = false;
-                this.onActiveLyricChanged();
-              })
-            Button(`队列 (${this.queue.length})`)
-              .height(30)
-              .fontSize(12)
-              .fontColor('#FFFFFF')
-              .backgroundColor(this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
-              .onClick(() => {
-                this.showQueuePanel = !this.showQueuePanel;
-              })
+          Column() {
+            SegmentButton({
+              options: this.modeSegmentOptions,
+              selectedIndexes: $modeIndexes,
+              enableStateAnimation: true
+            })
           }
           .layoutWeight(1)
-          .justifyContent(FlexAlign.Center)
 
           Button(ImmersiveLight.qualityShortBadge(this.currentSource?.quality ?? this.qualityPref))
             .height(30)
@@ -359,7 +378,7 @@ export struct NowPlayingSheet {
             .scale({ x: this.isPlaying ? 1.0 : 0.91, y: this.isPlaying ? 1.0 : 0.91 })
             .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
             .onClick(() => {
-              this.showLyricsTab = true;
+              this.modeIndexes = [1];
             })
 
             Row({ space: 12 }) {
@@ -542,11 +561,7 @@ export struct NowPlayingSheet {
           .height(38)
           .backgroundColor(this.showLyricsTab ? '#28FFFFFF' : Color.Transparent)
           .onClick(() => {
-            this.showLyricsTab = !this.showLyricsTab;
-            this.showQueuePanel = false;
-            if (this.showLyricsTab) {
-              this.onActiveLyricChanged();
-            }
+            this.modeIndexes = this.showLyricsTab ? [0] : [1];
           })
 
           Button({ type: ButtonType.Circle }) {

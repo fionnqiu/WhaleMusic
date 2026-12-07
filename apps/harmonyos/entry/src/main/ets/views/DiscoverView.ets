@@ -1,3 +1,4 @@
+import { ChipGroup, ChipGroupItemOptions, ChipSize, OperationType, SubHeader } from '@kit.ArkUI';
 import {
   MusicSheet,
   PluginMeta,
@@ -13,22 +14,22 @@ import { SearchView } from './SearchView';
 import { SettingsNavParam } from './SettingsView';
 
 /**
- * 首页（发现内容 + 顶部搜索按钮一镜到底形变搜索栏）：
- * - 未展开搜索时，顶部右侧为沉浸光感搜索胶囊；点击后弹簧拉伸为完整搜索栏，下方平滑浮现四维搜索结果。
- * - 空音源状态直接引导推入「设置与音源」二级页，不占用独立底部页签。
+ * 首页（100% 鸿蒙官方原生组件实现）：
+ * - 顶部栏与右上角搜索入口由主壳原生 `Navigation.title()` + `.menus()` 驱动；点击后标题栏让位，
+ *   由原生 `Search` 组件 + 原生文本 `Button('取消')` 与内嵌四维 `SearchView` 承接检索。
+ * - 音源切换、歌单标签筛选使用原生 `ChipGroup`（开启沉浸光感 `ULTRA_THIN`）；
+ * - 榜单与推荐歌单分组标题使用原生 `SubHeader`；卡片交互使用原生 `Button({ type: ButtonType.Normal, stateEffect: true })`。
  */
 @Component
 export struct DiscoverView {
   @StorageProp('wm_plugins') @Watch('onPluginsUpdated') plugins: PluginMeta[] = [];
   @StorageLink('wm_activePluginId') activePluginId: string = '';
+  @StorageLink('wm_homeSearchExpanded') isSearchExpanded: boolean = false;
   @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @Consume('navPathStack') navPathStack: NavPathStack;
 
-  @State private isSearchExpanded: boolean = false;
   @State private searchQuery: string = '';
   @State private searchSubmitTick: number = 0;
-  @State private searchBtnPressed: boolean = false;
-  @State private pressedCardId: string = '';
 
   @State private topGroups: TopListGroup[] = [];
   @State private tags: RecommendTag[] = [];
@@ -37,6 +38,8 @@ export struct DiscoverView {
   @State private loading: boolean = false;
   @State private errorMsg: string = '';
   @State private loadedPluginId: string = '';
+
+  private searchController: SearchController = new SearchController();
 
   aboutToAppear(): void {
     if (this.activePluginId.length > 0) {
@@ -64,17 +67,40 @@ export struct DiscoverView {
     return '1fr 1fr';
   }
 
-  private expandSearch(): void {
-    this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
-      this.isSearchExpanded = true;
-    });
-  }
-
   private collapseSearch(): void {
+    this.searchController.stopEditing();
     this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
       this.isSearchExpanded = false;
       this.searchQuery = '';
     });
+  }
+
+  private pluginChipItems(): ChipGroupItemOptions[] {
+    return this.enabledPlugins().map((p: PluginMeta): ChipGroupItemOptions => {
+      return { label: { text: p.name } };
+    });
+  }
+
+  private selectedPluginIndex(): number {
+    const enabled = this.enabledPlugins();
+    const idx = enabled.findIndex((p: PluginMeta) => p.id === this.activePluginId);
+    return idx >= 0 ? idx : 0;
+  }
+
+  private tagChipItems(): ChipGroupItemOptions[] {
+    const list: ChipGroupItemOptions[] = [{ label: { text: '全部' } }];
+    for (let i = 0; i < this.tags.length; i++) {
+      list.push({ label: { text: this.tags[i].title } });
+    }
+    return list;
+  }
+
+  private selectedTagIndex(): number {
+    if (this.selectedTagId.length === 0) {
+      return 0;
+    }
+    const idx = this.tags.findIndex((t: RecommendTag) => t.id === this.selectedTagId);
+    return idx >= 0 ? idx + 1 : 0;
   }
 
   private async loadDiscover(pluginId: string): Promise<void> {
@@ -143,129 +169,57 @@ export struct DiscoverView {
     this.navPathStack.pushPath({ name: 'SheetDetail', param: param });
   }
 
-  @Builder
-  TopMorphBar() {
-    Row({ space: 10 }) {
-      if (!this.isSearchExpanded) {
-        Row({ space: 10 }) {
-          Image($r('app.media.whale_logo'))
-            .width(28)
-            .height(28)
-            .borderRadius(7)
-            .clip(true)
-          Text('首页')
-            .fontSize(26)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-        }
-        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: -10 })))
-
-        Blank()
-
-        // 独立搜索按钮：点击后一镜到底形变展开成完整搜索栏
-        Row({ space: 6 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass'))
-            .fontSize(17)
-            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          Text('搜索')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-        }
-        .height(38)
-        .padding({ left: 14, right: 16 })
-        .backgroundColor(ImmersiveLight.SURFACE_CARD)
-        .systemMaterial(ImmersiveLight.createUltraThinMaterial())
-        .borderRadius(19)
-        .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
-        .scale({ x: this.searchBtnPressed ? 0.94 : 1, y: this.searchBtnPressed ? 0.94 : 1 })
-        .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-        .onTouch((ev: TouchEvent) => {
-          if (ev.type === TouchType.Down) {
-            this.searchBtnPressed = true;
-          } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-            this.searchBtnPressed = false;
-          }
-        })
-        .onClick(() => {
-          this.expandSearch();
-        })
-      } else {
-        // 展开后的完整沉浸式搜索栏
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass'))
-            .fontSize(17)
-            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          TextInput({ text: this.searchQuery, placeholder: '搜索歌曲、歌手、专辑或歌单' })
-            .layoutWeight(1)
-            .height(38)
-            .backgroundColor(Color.Transparent)
-            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-            .placeholderColor(ImmersiveLight.TEXT_MUTED)
-            .enterKeyType(EnterKeyType.Search)
-            .defaultFocus(true)
-            .onChange((val: string) => {
-              this.searchQuery = val;
-            })
-            .onSubmit(() => {
-              this.searchSubmitTick++;
-            })
-
-          if (this.searchQuery.length > 0) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.xmark'))
-                .fontSize(12)
-                .fontColor([ImmersiveLight.TEXT_SECONDARY])
-            }
-            .width(24)
-            .height(24)
-            .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-            .onClick(() => {
-              this.searchQuery = '';
-            })
-          }
-        }
-        .layoutWeight(1)
-        .height(40)
-        .padding({ left: 14, right: 10 })
-        .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-        .borderRadius(20)
-        .border({ width: 1, color: ImmersiveLight.ACCENT_PRIMARY })
-        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.94, y: 0.96 })))
-
-        Text('取消')
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
-          .onClick(() => {
-            this.collapseSearch();
-          })
-      }
-    }
-    .width('100%')
-    .height(54)
-    .padding({ left: 16, right: 16 })
-    .backgroundColor(ImmersiveLight.SURFACE_FLOATING)
-    .systemMaterial(ImmersiveLight.createUltraThinMaterial())
-  }
-
   build() {
     Column() {
-      this.TopMorphBar()
-
       if (this.isSearchExpanded) {
-        Column() {
-          SearchView({
-            embedded: true,
-            externalQuery: this.searchQuery,
-            submitTick: this.searchSubmitTick
-          })
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Search({
+              value: this.searchQuery,
+              placeholder: '搜索歌曲、歌手、专辑或歌单',
+              controller: this.searchController
+            })
+              .searchButton('搜索')
+              .cancelButton({ style: CancelButtonStyle.INPUT })
+              .height(40)
+              .layoutWeight(1)
+              .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+              .fontColor(ImmersiveLight.TEXT_PRIMARY)
+              .placeholderColor(ImmersiveLight.TEXT_MUTED)
+              .defaultFocus(true)
+              .onChange((val: string) => {
+                this.searchQuery = val;
+              })
+              .onSubmit((val: string) => {
+                this.searchQuery = val;
+                this.searchSubmitTick++;
+              })
+
+            Button('取消', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(40)
+              .fontSize(14)
+              .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+              .onClick(() => {
+                this.collapseSearch();
+              })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 12, top: 8, bottom: 2 })
+
+          Column() {
+            SearchView({
+              embedded: true,
+              externalQuery: this.searchQuery,
+              submitTick: this.searchSubmitTick
+            })
+          }
+          .width('100%')
+          .layoutWeight(1)
         }
         .width('100%')
         .layoutWeight(1)
         .transition(
-          TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 14 }))
+          TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 12 }))
             .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
         )
       } else if (this.enabledPlugins().length === 0) {
@@ -301,36 +255,36 @@ export struct DiscoverView {
         .justifyContent(FlexAlign.Center)
       } else {
         Scroll() {
-          Column({ space: 20 }) {
-            // 音源胶囊切换条
-            Scroll() {
-              Row({ space: 8 }) {
-                ForEach(this.enabledPlugins(), (plugin: PluginMeta) => {
-                  Button(plugin.name)
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(
-                      this.activePluginId === plugin.id ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY
-                    )
-                    .backgroundColor(
-                      this.activePluginId === plugin.id
-                        ? ImmersiveLight.ACCENT_PRIMARY
-                        : ImmersiveLight.SURFACE_CARD
-                    )
-                    .borderRadius(17)
-                    .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-                    .onClick(() => {
-                      this.activePluginId = plugin.id;
+          Column({ space: 12 }) {
+            // 原生 ChipGroup 音源切换条（启用 ULTRA_THIN 沉浸光感背板）
+            if (this.enabledPlugins().length > 0) {
+              ChipGroup({
+                items: this.pluginChipItems(),
+                itemStyle: {
+                  size: ChipSize.NORMAL,
+                  backgroundColor: Color.Transparent,
+                  fontColor: ImmersiveLight.TEXT_PRIMARY,
+                  selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
+                  selectedFontColor: '#FFFFFF'
+                },
+                backgroundSystemMaterial: ImmersiveLight.createUltraThinMaterial(),
+                selectedIndexes: [this.selectedPluginIndex()],
+                multiple: false,
+                chipGroupSpace: { itemSpace: 8, startSpace: 16, endSpace: 16 },
+                chipGroupPadding: { top: 8, bottom: 4 },
+                onChange: (indexes: Array<number>) => {
+                  const enabled = this.enabledPlugins();
+                  if (indexes.length > 0 && indexes[0] >= 0 && indexes[0] < enabled.length) {
+                    const picked = enabled[indexes[0]];
+                    if (picked.id !== this.activePluginId) {
+                      this.activePluginId = picked.id;
                       this.selectedTagId = '';
-                      this.loadDiscover(plugin.id);
-                    })
-                }, (plugin: PluginMeta) => plugin.id)
-              }
-              .padding({ left: 16, right: 16 })
+                      this.loadDiscover(picked.id);
+                    }
+                  }
+                }
+              })
             }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-            .edgeEffect(EdgeEffect.Spring)
 
             if (this.loading) {
               Row({ space: 10 }) {
@@ -349,70 +303,59 @@ export struct DiscoverView {
                 .padding({ left: 16, right: 16 })
             }
 
-            // 排行榜横向大卡片轮播
+            // 排行榜（原生 SubHeader + 原生 Button 卡片容器）
             ForEach(this.topGroups, (group: TopListGroup) => {
-              Column({ space: 10 }) {
-                Text(group.title)
-                  .fontSize(20)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .padding({ left: 16, right: 16 })
-                  .width('100%')
+              Column({ space: 6 }) {
+                SubHeader({
+                  primaryTitle: group.title
+                })
 
                 Scroll() {
                   Row({ space: 12 }) {
                     ForEach(group.items, (item: TopListItem, idx: number) => {
-                      Column({ space: 6 }) {
-                        if (item.cover_url && item.cover_url.length > 0) {
-                          Image(item.cover_url)
+                      Button({ type: ButtonType.Normal, stateEffect: true }) {
+                        Column({ space: 6 }) {
+                          if (item.cover_url && item.cover_url.length > 0) {
+                            Image(item.cover_url)
+                              .width(148)
+                              .height(148)
+                              .objectFit(ImageFit.Cover)
+                              .borderRadius(14)
+                              .clip(true)
+                          } else {
+                            Column() {
+                              SymbolGlyph($r('sys.symbol.discover_fill'))
+                                .fontSize(36)
+                                .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                            }
                             .width(148)
                             .height(148)
-                            .objectFit(ImageFit.Cover)
+                            .justifyContent(FlexAlign.Center)
+                            .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                             .borderRadius(14)
                             .clip(true)
-                        } else {
-                          Column() {
-                            SymbolGlyph($r('sys.symbol.discover_fill'))
-                              .fontSize(36)
-                              .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                           }
-                          .width(148)
-                          .height(148)
-                          .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                          .borderRadius(14)
-                          .clip(true)
-                        }
-                        Text(item.title)
-                          .fontSize(14)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .width(148)
-                        if (item.description && item.description.length > 0) {
-                          Text(item.description)
-                            .fontSize(12)
-                            .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                          Text(item.title)
+                            .fontSize(14)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(ImmersiveLight.TEXT_PRIMARY)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                             .width(148)
+                          if (item.description && item.description.length > 0) {
+                            Text(item.description)
+                              .fontSize(12)
+                              .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .width(148)
+                          }
                         }
+                        .alignItems(HorizontalAlign.Start)
                       }
-                      .alignItems(HorizontalAlign.Start)
-                      .scale({
-                        x: this.pressedCardId === `top_${item.plugin_id}_${item.raw_id}` ? 0.96 : 1,
-                        y: this.pressedCardId === `top_${item.plugin_id}_${item.raw_id}` ? 0.96 : 1
-                      })
-                      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-                      .onTouch((ev: TouchEvent) => {
-                        const key = `top_${item.plugin_id}_${item.raw_id}`;
-                        if (ev.type === TouchType.Down) {
-                          this.pressedCardId = key;
-                        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-                          this.pressedCardId = '';
-                        }
-                      })
+                      .padding(0)
+                      .backgroundColor(Color.Transparent)
+                      .borderRadius(14)
                       .onClick(() => {
                         this.openTopList(item);
                       })
@@ -426,109 +369,89 @@ export struct DiscoverView {
               }
             }, (group: TopListGroup) => group.title)
 
-            // 推荐歌单区
+            // 推荐歌单区（原生 SubHeader + 原生 ChipGroup 标签筛选 + 原生 Button 方卡网格）
             if (this.tags.length > 0 || this.sheets.length > 0) {
-              Column({ space: 12 }) {
-                Row() {
-                  Text('推荐歌单')
-                    .fontSize(20)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  Blank()
-                  Button('刷新')
-                    .height(28)
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                    .onClick(() => {
-                      this.loadDiscover(this.activePluginId);
-                    })
-                }
-                .width('100%')
-                .padding({ left: 16, right: 16 })
+              Column({ space: 6 }) {
+                SubHeader({
+                  primaryTitle: '推荐歌单',
+                  operationType: OperationType.BUTTON,
+                  operationItem: [
+                    {
+                      value: '刷新',
+                      action: () => {
+                        this.loadDiscover(this.activePluginId);
+                      }
+                    }
+                  ]
+                })
 
                 if (this.tags.length > 0) {
-                  Scroll() {
-                    Row({ space: 8 }) {
-                      Button('全部')
-                        .height(30)
-                        .fontSize(12)
-                        .fontColor(this.selectedTagId === '' ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY)
-                        .backgroundColor(
-                          this.selectedTagId === '' ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-                        )
-                        .onClick(() => {
+                  ChipGroup({
+                    items: this.tagChipItems(),
+                    itemStyle: {
+                      size: ChipSize.SMALL,
+                      backgroundColor: Color.Transparent,
+                      fontColor: ImmersiveLight.TEXT_SECONDARY,
+                      selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
+                      selectedFontColor: '#FFFFFF'
+                    },
+                    backgroundSystemMaterial: ImmersiveLight.createUltraThinMaterial(),
+                    selectedIndexes: [this.selectedTagIndex()],
+                    multiple: false,
+                    chipGroupSpace: { itemSpace: 8, startSpace: 16, endSpace: 16 },
+                    chipGroupPadding: { top: 2, bottom: 6 },
+                    onChange: (indexes: Array<number>) => {
+                      if (indexes.length > 0) {
+                        const chosen = indexes[0];
+                        if (chosen === 0) {
                           this.loadSheetsByTag('');
-                        })
-
-                      ForEach(this.tags, (tag: RecommendTag) => {
-                        Button(tag.title)
-                          .height(30)
-                          .fontSize(12)
-                          .fontColor(
-                            this.selectedTagId === tag.id ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY
-                          )
-                          .backgroundColor(
-                            this.selectedTagId === tag.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
-                          )
-                          .onClick(() => {
-                            this.loadSheetsByTag(tag.id);
-                          })
-                      }, (tag: RecommendTag) => tag.id)
+                        } else if (chosen - 1 < this.tags.length) {
+                          this.loadSheetsByTag(this.tags[chosen - 1].id);
+                        }
+                      }
                     }
-                    .padding({ left: 16, right: 16 })
-                  }
-                  .scrollable(ScrollDirection.Horizontal)
-                  .scrollBar(BarState.Off)
-                  .edgeEffect(EdgeEffect.Spring)
+                  })
                 }
 
                 Grid() {
                   ForEach(this.sheets, (sheet: MusicSheet, idx: number) => {
                     GridItem() {
-                      Column({ space: 6 }) {
-                        if (sheet.cover_url && sheet.cover_url.length > 0) {
-                          Image(sheet.cover_url)
+                      Button({ type: ButtonType.Normal, stateEffect: true }) {
+                        Column({ space: 6 }) {
+                          if (sheet.cover_url && sheet.cover_url.length > 0) {
+                            Image(sheet.cover_url)
+                              .width('100%')
+                              .aspectRatio(1)
+                              .objectFit(ImageFit.Cover)
+                              .borderRadius(14)
+                              .clip(true)
+                          } else {
+                            Column() {
+                              SymbolGlyph($r('sys.symbol.music_note_list'))
+                                .fontSize(32)
+                                .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                            }
                             .width('100%')
                             .aspectRatio(1)
-                            .objectFit(ImageFit.Cover)
+                            .justifyContent(FlexAlign.Center)
+                            .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                             .borderRadius(14)
                             .clip(true)
-                        } else {
-                          Column() {
-                            SymbolGlyph($r('sys.symbol.music_note_list'))
-                              .fontSize(32)
-                              .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                           }
-                          .width('100%')
-                          .aspectRatio(1)
-                          .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                          .borderRadius(14)
-                          .clip(true)
+                          Text(sheet.title)
+                            .fontSize(13)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                            .maxLines(2)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .width('100%')
                         }
-                        Text(sheet.title)
-                          .fontSize(13)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                          .maxLines(2)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .width('100%')
+                        .alignItems(HorizontalAlign.Start)
                       }
-                      .alignItems(HorizontalAlign.Start)
-                      .scale({
-                        x: this.pressedCardId === `sh_${sheet.plugin_id}_${sheet.raw_id}` ? 0.96 : 1,
-                        y: this.pressedCardId === `sh_${sheet.plugin_id}_${sheet.raw_id}` ? 0.96 : 1
-                      })
-                      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-                      .onTouch((ev: TouchEvent) => {
-                        const key = `sh_${sheet.plugin_id}_${sheet.raw_id}`;
-                        if (ev.type === TouchType.Down) {
-                          this.pressedCardId = key;
-                        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-                          this.pressedCardId = '';
-                        }
-                      })
+                      .width('100%')
+                      .padding(0)
+                      .backgroundColor(Color.Transparent)
+                      .borderRadius(14)
                       .onClick(() => {
                         this.openSheet(sheet);
                       })
@@ -544,7 +467,6 @@ export struct DiscoverView {
 
             Blank().height(165)
           }
-          .padding({ top: 10 })
         }
         .width('100%')
         .layoutWeight(1)
