@@ -31,16 +31,16 @@ struct Index {
 
   private tabsController: TabsController = new TabsController();
 
-  // 原生 TabBarSymbol，分别声明未选中与选中符号及自适应深海鲸蓝色彩
+  // TabBarSymbol 在 SDK 中仅为结构化类型声明（无运行时构造函数），需以对象字面量传入 BottomTabBarStyle
   private createTabSymbol(normalIcon: Resource, selectedIcon: Resource): TabBarSymbol {
-    const symbol = new TabBarSymbol();
-    symbol.normal = new SymbolGlyphModifier(normalIcon)
-      .fontColor([ImmersiveLight.TEXT_SECONDARY])
-      .fontSize(22);
-    symbol.selected = new SymbolGlyphModifier(selectedIcon)
-      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-      .fontSize(22);
-    return symbol;
+    return {
+      normal: new SymbolGlyphModifier(normalIcon)
+        .fontColor([ImmersiveLight.TEXT_SECONDARY])
+        .fontSize(22),
+      selected: new SymbolGlyphModifier(selectedIcon)
+        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+        .fontSize(22)
+    } as TabBarSymbol;
   }
 
   private homeTabSymbol: TabBarSymbol = this.createTabSymbol(
