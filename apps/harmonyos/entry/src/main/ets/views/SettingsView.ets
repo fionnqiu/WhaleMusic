@@ -13,12 +13,11 @@ import { defaultAppSettings, WhaleStore } from '../state/WhaleStore';
 import { HarmonyFilePicker } from '../storage/HarmonyFilePicker';
 
 /**
- * Settings view covering:
- * - Playback & Download quality, Fallback Policy, Local-first preference
- * - Download Folder Picker, Filename Template presets/editor, Sibling `.lrc` toggle
- * - Stream Cache monitoring & clearing
- * - LAN P2P Sync with native ArkUI `QRCode()` + 6-digit PIN + Peer pairing
- * - Encrypted/plain `.whalebkp` Backup Export & Import
+ * 设置页（简体中文 + Apple Music 分组卡片）：
+ * - 音质偏好与智能换源策略（同源优先 / 无损优先）
+ * - 下载目录授权、命名模板与同名 .lrc 开关
+ * - 在线试听缓存统计与一键清理
+ * - 局域网直连加密同步（原生二维码 + 6 位配对码）与 `.whalebkp` 加密备份
  */
 @Component
 export struct SettingsView {
@@ -73,7 +72,7 @@ export struct SettingsView {
       await WhaleCoreBridge.saveSettings(next);
       AppStorage.setOrCreate<AppSettings>('wm_settings', next);
       AppStorage.setOrCreate<AudioQuality>('wm_qualityPref', next.preferred_quality);
-      this.statusMsg = 'Settings saved';
+      this.statusMsg = '设置已保存';
     } catch (err) {
       this.statusMsg = err instanceof Error ? err.message : String(err);
     }
@@ -103,8 +102,8 @@ export struct SettingsView {
       );
       this.backupSummary = summary;
       this.statusMsg = savedUri !== null
-        ? `Exported .whalebkp (${summary.plugins_count} plugins, ${summary.playlists_count} playlists)`
-        : `Exported to sandbox: ${tempPath}`;
+        ? `已导出 .whalebkp（含 ${summary.plugins_count} 个音源、${summary.playlists_count} 个歌单）`
+        : `已导出至沙箱路径：${tempPath}`;
     } catch (err) {
       this.statusMsg = err instanceof Error ? err.message : String(err);
     }
@@ -122,7 +121,7 @@ export struct SettingsView {
       const summary = await WhaleCoreBridge.importBackup(stagedPath, pass);
       this.backupSummary = summary;
       await WhaleStore.get().refreshAllState();
-      this.statusMsg = `Imported .whalebkp (${summary.plugins_count} plugins, ${summary.favorites_count} favorites)`;
+      this.statusMsg = `已恢复 .whalebkp（${summary.plugins_count} 个音源、${summary.favorites_count} 首收藏）`;
     } catch (err) {
       this.statusMsg = err instanceof Error ? err.message : String(err);
     }
@@ -139,15 +138,15 @@ export struct SettingsView {
         }
       }
 
-      // Playback & Audio Quality
+      // 音质与换源策略
       ListItem() {
         Column({ space: 12 }) {
-          Text('Audio & Fallback Policy')
+          Text('音质与智能换源策略')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
 
-          Text('Preferred Streaming Quality')
+          Text('在线试听偏好音质')
             .fontSize(12)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
           Row({ space: 6 }) {
@@ -158,7 +157,7 @@ export struct SettingsView {
                 .layoutWeight(1)
                 .fontColor(this.preferredQuality === q ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
                 .backgroundColor(
-                  this.preferredQuality === q ? ImmersiveLight.ACCENT_PRIMARY : '#10000000'
+                  this.preferredQuality === q ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
                 )
                 .onClick(() => {
                   this.preferredQuality = q;
@@ -168,7 +167,7 @@ export struct SettingsView {
           }
           .width('100%')
 
-          Text('Download Quality')
+          Text('默认下载音质')
             .fontSize(12)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
           Row({ space: 6 }) {
@@ -179,7 +178,7 @@ export struct SettingsView {
                 .layoutWeight(1)
                 .fontColor(this.downloadQuality === q ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
                 .backgroundColor(
-                  this.downloadQuality === q ? ImmersiveLight.ACCENT_PRIMARY : '#10000000'
+                  this.downloadQuality === q ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_ELEVATED
                 )
                 .onClick(() => {
                   this.downloadQuality = q;
@@ -189,11 +188,11 @@ export struct SettingsView {
           }
           .width('100%')
 
-          Text('Fallback Strategy')
+          Text('换源回退策略')
             .fontSize(12)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
           Row({ space: 8 }) {
-            Button('Same Source First')
+            Button('同源降级优先')
               .height(32)
               .fontSize(11)
               .layoutWeight(1)
@@ -203,14 +202,14 @@ export struct SettingsView {
               .backgroundColor(
                 this.fallbackPolicy === 'same_source_quality_first'
                   ? ImmersiveLight.ACCENT_PRIMARY
-                  : '#10000000'
+                  : ImmersiveLight.SURFACE_ELEVATED
               )
               .onClick(() => {
                 this.fallbackPolicy = 'same_source_quality_first';
                 this.saveSettings();
               })
 
-            Button('Lossless Cross-Source')
+            Button('无损跨源优先')
               .height(32)
               .fontSize(11)
               .layoutWeight(1)
@@ -220,7 +219,7 @@ export struct SettingsView {
               .backgroundColor(
                 this.fallbackPolicy === 'lossless_over_original'
                   ? ImmersiveLight.ACCENT_PRIMARY
-                  : '#10000000'
+                  : ImmersiveLight.SURFACE_ELEVATED
               )
               .onClick(() => {
                 this.fallbackPolicy = 'lossless_over_original';
@@ -230,7 +229,7 @@ export struct SettingsView {
           .width('100%')
 
           Row() {
-            Text('Prefer Local / Downloaded File First')
+            Text('已下载或本地匹配曲目优先本地播放')
               .fontSize(13)
               .fontColor(ImmersiveLight.TEXT_PRIMARY)
             Blank()
@@ -245,26 +244,26 @@ export struct SettingsView {
         }
         .width('100%')
         .padding(16)
-        .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
         .borderRadius(ImmersiveLight.RADIUS_CARD)
         .clip(true)
         .alignItems(HorizontalAlign.Start)
       }
 
-      // Downloads, Folder, Naming Template & Stream Cache
+      // 存储、命名与缓存
       ListItem() {
         Column({ space: 12 }) {
-          Text('Storage, Naming & Cache')
+          Text('存储、命名模板与缓存')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
 
           Row({ space: 8 }) {
             Column({ space: 2 }) {
-              Text('Download Directory')
+              Text('下载保存目录')
                 .fontSize(12)
                 .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              Text(this.downloadDir.length > 0 ? this.downloadDir : 'Default App Sandbox Downloads')
+              Text(this.downloadDir.length > 0 ? this.downloadDir : '默认应用沙箱下载目录')
                 .fontSize(12)
                 .fontColor(ImmersiveLight.TEXT_PRIMARY)
                 .maxLines(1)
@@ -273,22 +272,25 @@ export struct SettingsView {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
-            Button('Choose Folder')
+            Button('选择目录')
               .height(32)
               .fontSize(11)
               .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-              .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+              .backgroundColor(ImmersiveLight.ACCENT_SOFT)
               .onClick(() => {
                 this.handlePickDownloadFolder();
               })
           }
           .width('100%')
 
-          Text('Filename Template')
+          Text('文件命名模板')
             .fontSize(12)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
           TextInput({ text: this.filenameTemplate, placeholder: '{artist} - {title}.{ext}' })
             .height(38)
+            .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+            .placeholderColor(ImmersiveLight.TEXT_MUTED)
             .onChange((v: string) => {
               this.filenameTemplate = v;
             })
@@ -305,7 +307,7 @@ export struct SettingsView {
                     .height(28)
                     .fontSize(11)
                     .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    .backgroundColor('#10000000')
+                    .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
                     .onClick(() => {
                       this.filenameTemplate = tpl;
                       this.saveSettings();
@@ -319,7 +321,7 @@ export struct SettingsView {
           .scrollBar(BarState.Off)
 
           Row() {
-            Text('Write Sibling .lrc Lyric File')
+            Text('下载时同步生成同名 .lrc 歌词文件')
               .fontSize(13)
               .fontColor(ImmersiveLight.TEXT_PRIMARY)
             Blank()
@@ -332,20 +334,20 @@ export struct SettingsView {
           }
           .width('100%')
 
-          Button('Save Naming & Storage Settings')
+          Button('保存存储与命名设置')
             .height(36)
             .width('100%')
             .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-            .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+            .backgroundColor(ImmersiveLight.ACCENT_SOFT)
             .onClick(() => {
               this.saveSettings();
             })
 
-          Divider().color('#14000000')
+          Divider().color(ImmersiveLight.DIVIDER)
 
           Row() {
             Column({ space: 2 }) {
-              Text('Stream Audio Cache')
+              Text('在线试听缓存')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(ImmersiveLight.TEXT_PRIMARY)
@@ -355,48 +357,49 @@ export struct SettingsView {
             }
             .alignItems(HorizontalAlign.Start)
             Blank()
-            Button('Clear Cache')
+            Button('清空缓存')
               .height(32)
               .fontSize(12)
-              .fontColor(ImmersiveLight.ACCENT_ROSE)
-              .backgroundColor('#12F43F5E')
+              .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+              .backgroundColor(ImmersiveLight.ACCENT_SOFT)
               .onClick(async () => {
                 await WhaleCoreBridge.clearStreamCache();
                 await WhaleStore.get().refreshCacheSize();
-                this.statusMsg = 'Stream cache cleared';
+                this.statusMsg = '已清空在线试听缓存';
               })
           }
           .width('100%')
         }
         .width('100%')
         .padding(16)
-        .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
         .borderRadius(ImmersiveLight.RADIUS_CARD)
         .clip(true)
         .alignItems(HorizontalAlign.Start)
       }
 
-      // LAN P2P Sync with Native QRCode & 6-digit PIN
+      // 纯本地局域网直连同步
       ListItem() {
         Column({ space: 12 }) {
-          Text('LAN P2P Sync')
+          Text('局域网直连同步（零云端）')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
-          Text('Sync plugins, subscriptions, playlists, favorites, and settings directly with another WhaleMusic device on the same Wi-Fi.')
+          Text('在同一 Wi-Fi 下通过一次性加密隧道，与其他 WhaleMusic 设备双向同步音源、订阅、歌单、我喜欢与偏好设置。')
             .fontSize(12)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
 
           if (this.lanHostInfo === null) {
-            Button('Start LAN Sync Host')
+            Button('开启局域网同步服务')
               .height(38)
               .width('100%')
+              .fontColor('#FFFFFF')
               .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
               .onClick(async () => {
                 try {
                   const info = await WhaleCoreBridge.startLanSyncHost();
                   AppStorage.setOrCreate<LanSyncHostInfo | null>('wm_lanHostInfo', info);
-                  this.statusMsg = `LAN Host listening at ${info.host_ip}:${info.port}`;
+                  this.statusMsg = `局域网同步已就绪：${info.host_ip}:${info.port}`;
                 } catch (err) {
                   this.statusMsg = err instanceof Error ? err.message : String(err);
                 }
@@ -406,15 +409,15 @@ export struct SettingsView {
               QRCode(this.lanHostInfo.qr_payload)
                 .width(172)
                 .height(172)
-                .color(ImmersiveLight.TEXT_PRIMARY)
+                .color('#111111')
                 .backgroundColor('#FFFFFF')
                 .padding(8)
                 .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
 
-              Text(`PIN: ${this.lanHostInfo.pairing_pin}`)
-                .fontSize(26)
+              Text(`配对码：${this.lanHostInfo.pairing_pin}`)
+                .fontSize(24)
                 .fontWeight(FontWeight.Bold)
-                .letterSpacing(4)
+                .letterSpacing(3)
                 .fontColor(ImmersiveLight.ACCENT_PRIMARY)
 
               Text(`${this.lanHostInfo.host_ip}:${this.lanHostInfo.port}`)
@@ -428,10 +431,10 @@ export struct SettingsView {
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-              Button('Stop LAN Host')
+              Button('停止同步服务')
                 .height(34)
-                .fontColor(ImmersiveLight.ACCENT_ROSE)
-                .backgroundColor('#12F43F5E')
+                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                 .onClick(async () => {
                   await WhaleCoreBridge.stopLanSyncHost();
                   AppStorage.setOrCreate<LanSyncHostInfo | null>('wm_lanHostInfo', null);
@@ -439,22 +442,26 @@ export struct SettingsView {
             }
             .width('100%')
             .padding(12)
-            .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+            .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
             .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
           }
 
           Row({ space: 8 }) {
             TextInput({
               text: this.peerPairingPayload,
-              placeholder: 'Paste peer QR JSON payload...'
+              placeholder: '粘贴对端配对码串或二维码内容...'
             })
               .layoutWeight(1)
               .height(38)
+              .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+              .fontColor(ImmersiveLight.TEXT_PRIMARY)
+              .placeholderColor(ImmersiveLight.TEXT_MUTED)
               .onChange((v: string) => {
                 this.peerPairingPayload = v;
               })
-            Button('Sync Peer')
+            Button('连接同步')
               .height(38)
+              .fontColor('#FFFFFF')
               .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
               .onClick(async () => {
                 const payload = this.peerPairingPayload.trim();
@@ -465,7 +472,7 @@ export struct SettingsView {
                   const res = await WhaleCoreBridge.syncWithLanPeer(payload);
                   this.lanSyncResult = res;
                   await WhaleStore.get().refreshAllState();
-                  this.statusMsg = 'Peer sync completed';
+                  this.statusMsg = '局域网双向合并同步完成';
                 } catch (err) {
                   this.statusMsg = err instanceof Error ? err.message : String(err);
                 }
@@ -474,7 +481,7 @@ export struct SettingsView {
 
           if (this.lanSyncResult !== null) {
             Text(
-              `Merged: ${this.lanSyncResult.merged_plugins} plugins, ${this.lanSyncResult.merged_playlists} playlists, ${this.lanSyncResult.merged_favorites} favorites`
+              `本次合并：${this.lanSyncResult.merged_plugins} 音源 · ${this.lanSyncResult.merged_playlists} 歌单 · ${this.lanSyncResult.merged_favorites} 收藏`
             )
               .fontSize(12)
               .fontColor(ImmersiveLight.ACCENT_EMERALD)
@@ -482,43 +489,47 @@ export struct SettingsView {
         }
         .width('100%')
         .padding(16)
-        .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
         .borderRadius(ImmersiveLight.RADIUS_CARD)
         .clip(true)
         .alignItems(HorizontalAlign.Start)
       }
 
-      // .whalebkp Backup Export / Import
+      // .whalebkp 离线备份与恢复
       ListItem() {
         Column({ space: 10 }) {
-          Text('Backup & Restore (.whalebkp)')
+          Text('离线备份与恢复 (.whalebkp)')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
 
           TextInput({
             text: this.backupPassphrase,
-            placeholder: 'Optional encryption passphrase'
+            placeholder: '可选加密口令（使用 Argon2id + AES-256-GCM 加密）'
           })
             .type(InputType.Password)
             .height(38)
+            .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+            .placeholderColor(ImmersiveLight.TEXT_MUTED)
             .onChange((v: string) => {
               this.backupPassphrase = v;
             })
 
           Row({ space: 10 }) {
-            Button('Export .whalebkp')
+            Button('导出 .whalebkp')
               .layoutWeight(1)
               .height(38)
+              .fontColor('#FFFFFF')
               .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
               .onClick(() => {
                 this.handleExportBackup();
               })
-            Button('Import .whalebkp')
+            Button('导入 .whalebkp')
               .layoutWeight(1)
               .height(38)
               .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-              .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+              .backgroundColor(ImmersiveLight.ACCENT_SOFT)
               .onClick(() => {
                 this.handleImportBackup();
               })
@@ -527,14 +538,14 @@ export struct SettingsView {
 
           if (this.backupSummary !== null) {
             Text(
-              `Last backup (${this.backupSummary.encrypted ? 'Encrypted' : 'Plain'}): ${this.backupSummary.plugins_count} plugins, ${this.backupSummary.subscriptions_count} subs, ${this.backupSummary.playlists_count} playlists, ${this.backupSummary.favorites_count} favorites`
+              `最近备份（${this.backupSummary.encrypted ? '已加密' : '未加密'}）：${this.backupSummary.plugins_count} 音源 · ${this.backupSummary.subscriptions_count} 订阅 · ${this.backupSummary.playlists_count} 歌单 · ${this.backupSummary.favorites_count} 收藏`
             )
               .fontSize(12)
               .fontColor(ImmersiveLight.TEXT_SECONDARY)
           }
 
           if (this.engineVersion.length > 0) {
-            Text(`WhaleCore Engine v${this.engineVersion}`)
+            Text(`WhaleCore 共享内核 v${this.engineVersion}`)
               .fontSize(11)
               .fontColor(ImmersiveLight.TEXT_MUTED)
               .padding({ top: 4 })
@@ -542,7 +553,7 @@ export struct SettingsView {
         }
         .width('100%')
         .padding(16)
-        .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
         .borderRadius(ImmersiveLight.RADIUS_CARD)
         .clip(true)
         .alignItems(HorizontalAlign.Start)
@@ -554,6 +565,7 @@ export struct SettingsView {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(ImmersiveLight.PAGE_BG)
     .padding({ left: 16, right: 16, top: 8 })
     .edgeEffect(EdgeEffect.Spring)
   }

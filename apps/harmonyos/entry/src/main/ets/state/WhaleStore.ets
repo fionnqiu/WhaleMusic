@@ -148,7 +148,7 @@ export class WhaleStore {
       hilog.info(DOMAIN, 'WhaleStore', 'Initialized whale_core v%{public}s', ver);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      AppStorage.setOrCreate<string>('wm_playbackError', `Engine init failed: ${msg}`);
+      AppStorage.setOrCreate<string>('wm_playbackError', `内核初始化失败: ${msg}`);
       hilog.error(DOMAIN, 'WhaleStore', 'Init error: %{public}s', msg);
     }
   }
@@ -302,10 +302,10 @@ export class WhaleStore {
       const scanned = ev.scanned ?? 0;
       const indexed = ev.indexed ?? 0;
       if (ev.finished) {
-        AppStorage.setOrCreate<string>('wm_scanStatus', `Scanned ${scanned}, indexed ${indexed} tracks`);
+        AppStorage.setOrCreate<string>('wm_scanStatus', `扫描完成：共发现 ${scanned} 个文件，已入库 ${indexed} 首`);
         this.refreshLocalTracks();
       } else {
-        AppStorage.setOrCreate<string>('wm_scanStatus', `Scanning ${scanned} files (${indexed} indexed)...`);
+        AppStorage.setOrCreate<string>('wm_scanStatus', `正在扫描 ${scanned} 个文件（已入库 ${indexed} 首）...`);
       }
     } else if (ev.type === 'plugin_log' && ev.plugin_id !== undefined) {
       const existing = AppStorage.get<PluginLogEntry[]>('wm_logs') ?? [];
@@ -518,17 +518,17 @@ export class WhaleStore {
   async switchTrackToPlugin(targetPluginId: string): Promise<string> {
     const cur = AppStorage.get<Track | null>('wm_currentTrack');
     if (cur === null || cur === undefined) {
-      return 'No track playing';
+      return '当前没有正在播放的歌曲';
     }
     try {
       const query = `${cur.title} ${cur.artist}`.trim();
       const res = await WhaleCoreBridge.search(targetPluginId, query, 1, 'music');
       if (res.tracks.length === 0) {
-        return `No matches found in ${targetPluginId}`;
+        return `在音源「${targetPluginId}」中未找到匹配歌曲`;
       }
       const candidate = res.tracks[0];
       await this.playTrack(candidate);
-      return `Switched source to ${targetPluginId}`;
+      return `已切换至音源：${targetPluginId}`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       AppStorage.setOrCreate<string>('wm_playbackError', msg);

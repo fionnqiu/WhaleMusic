@@ -14,7 +14,7 @@ import { TrackRow } from '../components/TrackRow';
 import { SheetNavParam } from '../components/SheetDetailView';
 
 /**
- * Unified Search view supporting Music, Artist, Album, and Sheet queries across enabled plugins.
+ * Apple Music 风格搜索页：支持单曲、歌手、专辑、歌单四维检索与音源切换。
  */
 @Component
 export struct SearchView {
@@ -38,6 +38,19 @@ export struct SearchView {
 
   private enabledPlugins(): PluginMeta[] {
     return this.plugins.filter((p) => p.enabled);
+  }
+
+  private typeLabel(t: SearchType): string {
+    switch (t) {
+      case 'music':
+        return '单曲';
+      case 'artist':
+        return '歌手';
+      case 'album':
+        return '专辑';
+      case 'sheet':
+        return '歌单';
+    }
   }
 
   private async runSearch(reset: boolean): Promise<void> {
@@ -90,10 +103,10 @@ export struct SearchView {
   build() {
     Column({ space: 10 }) {
       Column({ space: 10 }) {
-        Search({ value: this.query, placeholder: 'Search songs, artists, albums, sheets...' })
-          .searchButton('Search')
+        Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
+          .searchButton('搜索')
           .height(42)
-          .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
+          .backgroundColor(ImmersiveLight.SURFACE_INPUT)
           .onChange((val: string) => {
             this.query = val;
           })
@@ -101,7 +114,6 @@ export struct SearchView {
             this.runSearch(true);
           })
 
-        // Plugin pills
         if (this.enabledPlugins().length > 0) {
           Scroll() {
             Row({ space: 8 }) {
@@ -111,7 +123,7 @@ export struct SearchView {
                   .fontSize(12)
                   .fontColor(this.activePluginId === p.id ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
                   .backgroundColor(
-                    this.activePluginId === p.id ? ImmersiveLight.ACCENT_PRIMARY : '#10000000'
+                    this.activePluginId === p.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
                   )
                   .onClick(() => {
                     this.activePluginId = p.id;
@@ -127,16 +139,15 @@ export struct SearchView {
           .edgeEffect(EdgeEffect.Spring)
         }
 
-        // Search Type pills
         Row({ space: 8 }) {
           ForEach(['music', 'artist', 'album', 'sheet'] as SearchType[], (st: SearchType) => {
-            Button(st.charAt(0).toUpperCase() + st.slice(1))
+            Button(this.typeLabel(st))
               .height(30)
               .fontSize(12)
               .layoutWeight(1)
               .fontColor(this.searchType === st ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY)
               .backgroundColor(
-                this.searchType === st ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD_LIGHT
+                this.searchType === st ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
               )
               .onClick(() => {
                 this.searchType = st;
@@ -150,29 +161,46 @@ export struct SearchView {
       }
       .padding({ left: 16, right: 16, top: 8 })
 
-      if (this.errorMsg.length > 0) {
-        Text(this.errorMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_ROSE)
-          .padding({ left: 16, right: 16 })
-      } else if (this.toastMsg.length > 0) {
+      if (this.toastMsg.length > 0) {
         Text(this.toastMsg)
           .fontSize(12)
           .fontColor(ImmersiveLight.ACCENT_EMERALD)
+          .padding({ left: 16, right: 16 })
+      }
+      if (this.errorMsg.length > 0) {
+        Text(this.errorMsg)
+          .fontSize(12)
+          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
           .padding({ left: 16, right: 16 })
       }
 
       if (this.loading && this.tracks.length === 0 && this.artists.length === 0 && this.albums.length === 0 && this.sheets.length === 0) {
         Column({ space: 10 }) {
           LoadingProgress().width(32).height(32).color(ImmersiveLight.ACCENT_PRIMARY)
-          Text('Searching...')
+          Text('正在搜索...')
             .fontSize(13)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
         }
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
+      } else if (
+        this.tracks.length === 0 &&
+        this.artists.length === 0 &&
+        this.albums.length === 0 &&
+        this.sheets.length === 0
+      ) {
+        Column({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(40)
+            .fontColor([ImmersiveLight.TEXT_MUTED])
+          Text(this.enabledPlugins().length === 0 ? '请先在「音源」页面安装或启用音源' : '输入关键词开始搜索')
+            .fontSize(14)
+            .fontColor(ImmersiveLight.TEXT_SECONDARY)
+        }
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
       } else {
-        List({ space: 10 }) {
+        List({ space: 4 }) {
           if (this.searchType === 'music') {
             ForEach(this.tracks, (track: Track) => {
               ListItem() {
@@ -194,54 +222,41 @@ export struct SearchView {
                 Row({ space: 12 }) {
                   if (artist.avatar_url && artist.avatar_url.length > 0) {
                     Image(artist.avatar_url)
-                      .width(48)
-                      .height(48)
+                      .width(52)
+                      .height(52)
+                      .borderRadius(26)
                       .objectFit(ImageFit.Cover)
-                      .borderRadius(24)
                       .clip(true)
                   } else {
                     Column() {
-                      SymbolGlyph($r('sys.symbol.person_crop_circle_fill_1'))
-                        .fontSize(26)
+                      SymbolGlyph($r('sys.symbol.person_fill'))
+                        .fontSize(22)
                         .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                     }
-                    .width(48)
-                    .height(48)
+                    .width(52)
+                    .height(52)
                     .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                    .borderRadius(24)
+                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                    .borderRadius(26)
                   }
-                  Column({ space: 2 }) {
+                  Column({ space: 3 }) {
                     Text(artist.name)
                       .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(
-                      artist.works_num !== undefined
-                        ? `${artist.works_num} works · ${artist.plugin_id}`
-                        : artist.plugin_id
-                    )
+                    Text(artist.works_num !== undefined ? `作品数 ${artist.works_num}` : artist.plugin_id)
                       .fontSize(12)
                       .fontColor(ImmersiveLight.TEXT_SECONDARY)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
-
-                  Text('Search Songs')
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.ACCENT_PRIMARY)
                 }
                 .width('100%')
                 .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-                .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
-                .onClick(() => {
-                  this.query = artist.name;
-                  this.searchType = 'music';
-                  this.runSearch(true);
-                })
+                .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                .borderRadius(14)
               }
-            }, (a: ArtistItem, idx: number) => `${a.plugin_id}_${a.raw_id}_${idx}`)
+            }, (a: ArtistItem) => `${a.plugin_id}_${a.raw_id}`)
           } else if (this.searchType === 'album') {
             ForEach(this.albums, (album: AlbumItem) => {
               ListItem() {
@@ -250,44 +265,41 @@ export struct SearchView {
                     Image(album.artwork_url)
                       .width(52)
                       .height(52)
+                      .borderRadius(8)
                       .objectFit(ImageFit.Cover)
-                      .borderRadius(ImmersiveLight.RADIUS_SMALL)
                       .clip(true)
                   } else {
                     Column() {
-                      SymbolGlyph($r('sys.symbol.music_fill'))
-                        .fontSize(22)
+                      SymbolGlyph($r('sys.symbol.opticaldisc'))
+                        .fontSize(24)
                         .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                     }
                     .width(52)
                     .height(52)
                     .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                    .borderRadius(ImmersiveLight.RADIUS_SMALL)
+                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                    .borderRadius(8)
                   }
-                  Column({ space: 2 }) {
+                  Column({ space: 3 }) {
                     Text(album.title)
                       .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(`${album.artist ?? 'Unknown'} ${album.date ? '· ' + album.date : ''}`)
+                      .maxLines(1)
+                    Text(`${album.artist ?? '未知歌手'}${album.date ? ` · ${album.date}` : ''}`)
                       .fontSize(12)
                       .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                      .maxLines(1)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
                 }
                 .width('100%')
                 .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-                .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
-                .onClick(() => {
-                  this.query = `${album.title} ${album.artist ?? ''}`.trim();
-                  this.searchType = 'music';
-                  this.runSearch(true);
-                })
+                .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                .borderRadius(14)
               }
-            }, (al: AlbumItem, idx: number) => `${al.plugin_id}_${al.raw_id}_${idx}`)
+            }, (al: AlbumItem) => `${al.plugin_id}_${al.raw_id}`)
           } else {
             ForEach(this.sheets, (sheet: MusicSheet) => {
               ListItem() {
@@ -296,76 +308,75 @@ export struct SearchView {
                     Image(sheet.cover_url)
                       .width(52)
                       .height(52)
+                      .borderRadius(8)
                       .objectFit(ImageFit.Cover)
-                      .borderRadius(ImmersiveLight.RADIUS_SMALL)
                       .clip(true)
                   } else {
                     Column() {
                       SymbolGlyph($r('sys.symbol.music_note_list'))
-                        .fontSize(22)
+                        .fontSize(24)
                         .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                     }
                     .width(52)
                     .height(52)
                     .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                    .borderRadius(ImmersiveLight.RADIUS_SMALL)
+                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                    .borderRadius(8)
                   }
-                  Column({ space: 2 }) {
+                  Column({ space: 3 }) {
                     Text(sheet.title)
                       .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(`${sheet.artist ?? sheet.plugin_id}`)
+                      .maxLines(1)
+                    Text(sheet.artist ?? sheet.plugin_id)
                       .fontSize(12)
                       .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                      .maxLines(1)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
 
                   SymbolGlyph($r('sys.symbol.chevron_right'))
-                    .fontSize(16)
+                    .fontSize(15)
                     .fontColor([ImmersiveLight.TEXT_MUTED])
                 }
                 .width('100%')
                 .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-                .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
+                .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                .borderRadius(14)
                 .onClick(() => {
                   this.openSheet(sheet);
                 })
               }
-            }, (s: MusicSheet, idx: number) => `${s.plugin_id}_${s.raw_id}_${idx}`)
+            }, (sh: MusicSheet) => `${sh.plugin_id}_${sh.raw_id}`)
           }
 
           if (!this.isEnd) {
             ListItem() {
-              Row() {
-                Button(this.loading ? 'Loading...' : 'Load More')
-                  .height(36)
-                  .fontSize(13)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                  .onClick(() => {
-                    this.runSearch(false);
-                  })
-              }
-              .width('100%')
-              .justifyContent(FlexAlign.Center)
+              Button(this.loading ? '正在加载更多...' : '加载更多')
+                .width('100%')
+                .height(38)
+                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                .onClick(() => {
+                  this.runSearch(false);
+                })
             }
           }
 
           ListItem() {
-            Column().height(150)
+            Column().height(160)
           }
         }
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
+        .padding({ left: 12, right: 12 })
         .edgeEffect(EdgeEffect.Spring)
       }
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(ImmersiveLight.PAGE_BG)
   }
 }

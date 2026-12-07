@@ -13,8 +13,7 @@ export interface SheetNavParam {
 }
 
 /**
- * Navigation destination showing a TopList or Recommended MusicSheet's tracks
- * with "Play All" and "Download All" actions.
+ * Apple Music 编辑式歌单与榜单详情页：居中大图封面 + 双胶囊主操作按钮 + 曲目列表。
  */
 @Component
 export struct SheetDetailView {
@@ -63,7 +62,7 @@ export struct SheetDetailView {
       if (this.loading) {
         Column({ space: 12 }) {
           LoadingProgress().width(36).height(36).color(ImmersiveLight.ACCENT_PRIMARY)
-          Text('Loading tracks...')
+          Text('正在加载曲目列表...')
             .fontSize(14)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
         }
@@ -74,9 +73,11 @@ export struct SheetDetailView {
         Column({ space: 12 }) {
           Text(this.errorMsg)
             .fontSize(14)
-            .fontColor(ImmersiveLight.ACCENT_ROSE)
+            .fontColor(ImmersiveLight.ACCENT_PRIMARY)
             .textAlign(TextAlign.Center)
-          Button('Retry')
+          Button('重试')
+            .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
+            .fontColor('#FFFFFF')
             .onClick(() => {
               this.loadDetail();
             })
@@ -86,84 +87,107 @@ export struct SheetDetailView {
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
       } else {
-        List({ space: 10 }) {
+        List({ space: 4 }) {
           ListItem() {
-            Row({ space: 14 }) {
+            Column({ space: 12 }) {
               if ((this.sheet?.cover_url ?? this.param.coverUrl ?? '').length > 0) {
                 Image(this.sheet?.cover_url ?? this.param.coverUrl)
-                  .width(96)
-                  .height(96)
+                  .width(180)
+                  .height(180)
                   .objectFit(ImageFit.Cover)
-                  .borderRadius(ImmersiveLight.RADIUS_CARD)
+                  .borderRadius(16)
                   .clip(true)
+                  .shadow({ radius: 24, color: '#26000000', offsetY: 10 })
               } else {
                 Column() {
                   SymbolGlyph($r('sys.symbol.music_note_list'))
-                    .fontSize(36)
+                    .fontSize(52)
                     .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                 }
-                .width(96)
-                .height(96)
+                .width(180)
+                .height(180)
                 .justifyContent(FlexAlign.Center)
-                .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                .borderRadius(ImmersiveLight.RADIUS_CARD)
+                .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                .borderRadius(16)
                 .clip(true)
               }
 
-              Column({ space: 6 }) {
-                Text(this.sheet?.title ?? this.param.title)
-                  .fontSize(19)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                if ((this.sheet?.artist ?? '').length > 0) {
-                  Text(this.sheet?.artist ?? '')
-                    .fontSize(13)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                }
-                Text(`${this.tracks().length} tracks · ${this.param.pluginId}`)
-                  .fontSize(12)
-                  .fontColor(ImmersiveLight.TEXT_MUTED)
-                Row({ space: 8 }) {
-                  Button('Play All')
-                    .height(34)
-                    .fontSize(13)
-                    .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                    .onClick(() => {
-                      const list = this.tracks();
-                      if (list.length > 0) {
-                        WhaleStore.get().playTrack(list[0], list);
-                      }
-                    })
-                  Button('Download All')
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                    .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                    .onClick(async () => {
-                      const list = this.tracks();
-                      if (list.length > 0) {
-                        try {
-                          await WhaleCoreBridge.enqueueDownload(list, 'super');
-                          WhaleStore.get().refreshDownloads();
-                          this.statusMsg = `Queued ${list.length} tracks`;
-                        } catch (err) {
-                          this.statusMsg = err instanceof Error ? err.message : String(err);
-                        }
-                      }
-                    })
-                }
-                .margin({ top: 4 })
+              Text(this.sheet?.title ?? this.param.title)
+                .fontSize(21)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                .textAlign(TextAlign.Center)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              if ((this.sheet?.artist ?? '').length > 0) {
+                Text(this.sheet?.artist ?? '')
+                  .fontSize(14)
+                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                  .fontWeight(FontWeight.Medium)
               }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
+
+              Text(`共 ${this.tracks().length} 首 · 来源 ${this.param.pluginId}`)
+                .fontSize(12)
+                .fontColor(ImmersiveLight.TEXT_MUTED)
+
+              Row({ space: 12 }) {
+                Button() {
+                  Row({ space: 6 }) {
+                    SymbolGlyph($r('sys.symbol.play_fill'))
+                      .fontSize(15)
+                      .fontColor(['#FFFFFF'])
+                    Text('播放全部')
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#FFFFFF')
+                  }
+                }
+                .height(42)
+                .layoutWeight(1)
+                .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
+                .borderRadius(12)
+                .onClick(() => {
+                  const list = this.tracks();
+                  if (list.length > 0) {
+                    WhaleStore.get().playTrack(list[0], list);
+                  }
+                })
+
+                Button() {
+                  Row({ space: 6 }) {
+                    SymbolGlyph($r('sys.symbol.circle_and_arrow_down'))
+                      .fontSize(15)
+                      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                    Text('下载全部')
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                  }
+                }
+                .height(42)
+                .layoutWeight(1)
+                .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                .borderRadius(12)
+                .onClick(async () => {
+                  const list = this.tracks();
+                  if (list.length > 0) {
+                    try {
+                      await WhaleCoreBridge.enqueueDownload(list, 'super');
+                      WhaleStore.get().refreshDownloads();
+                      this.statusMsg = `已将 ${list.length} 首歌曲加入下载队列`;
+                    } catch (err) {
+                      this.statusMsg = err instanceof Error ? err.message : String(err);
+                    }
+                  }
+                })
+              }
+              .width('100%')
+              .margin({ top: 4 })
             }
             .width('100%')
-            .padding(16)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
-            .clip(true)
+            .padding({ left: 16, right: 16, top: 12, bottom: 16 })
+            .alignItems(HorizontalAlign.Center)
           }
 
           if (this.statusMsg.length > 0) {
@@ -171,7 +195,7 @@ export struct SheetDetailView {
               Text(this.statusMsg)
                 .fontSize(12)
                 .fontColor(ImmersiveLight.ACCENT_EMERALD)
-                .padding({ left: 8 })
+                .padding({ left: 12, right: 12, bottom: 6 })
             }
           }
 
@@ -191,17 +215,17 @@ export struct SheetDetailView {
           }, (track: Track) => track.uid)
 
           ListItem() {
-            Column().height(140)
+            Column().height(150)
           }
         }
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: 16, right: 16, top: 8 })
+        .padding({ left: 12, right: 12, top: 4 })
         .edgeEffect(EdgeEffect.Spring)
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ImmersiveLight.SURFACE_BG_LIGHT)
+    .backgroundColor(ImmersiveLight.PAGE_BG)
   }
 }

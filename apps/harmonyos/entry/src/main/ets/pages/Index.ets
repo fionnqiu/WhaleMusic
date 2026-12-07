@@ -1,4 +1,3 @@
-import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { ImmersiveLight } from '../theme/ImmersiveLight';
 import { WhaleStore } from '../state/WhaleStore';
 import { AppBreakpoint } from '../entryability/EntryAbility';
@@ -13,9 +12,10 @@ import { PluginsView } from '../views/PluginsView';
 import { SettingsView } from '../views/SettingsView';
 
 /**
- * Root HarmonyOS 7 (API 26) WhaleMusic shell.
- * Combines `Navigation` + floating Immersive Light `THIN` bottom `Tabs` (or left rail on `lg` screens)
- * + floating `MiniPlayerBar` + `bindSheet` `NowPlayingSheet` (`ULTRA_THICK`).
+ * HarmonyOS 7 (API 26) 主壳页面，参照 Apple Music 移动端布局：
+ * - 5 枚精简底部页签（发现 / 搜索 / 曲库 / 音源 / 设置），下载管理归入「曲库」一级入口。
+ * - 使用显式语义色 `@Builder TabItemBuilder` 搭配无反白 `ImmersiveMaterial(THIN)`，彻底避免浅色下白底白字问题。
+ * - 悬浮胶囊 `MiniPlayerBar` 与全屏暗调 `NowPlayingSheet`（`ULTRA_THICK`）。
  */
 @Entry
 @Component
@@ -34,22 +34,29 @@ struct Index {
   }
 
   private tabTitles: string[] = [
-    'Discover',
-    'Search',
-    'Library',
-    'Downloads',
-    'Plugins',
-    'Settings'
+    '发现',
+    '搜索',
+    '曲库',
+    '音源',
+    '设置'
   ];
 
-  private makeTabBarStyle(normalIcon: Resource, activeIcon: Resource, title: string): BottomTabBarStyle {
-    return BottomTabBarStyle.of(
-      {
-        normal: new SymbolGlyphModifier(normalIcon),
-        selected: new SymbolGlyphModifier(activeIcon)
-      },
-      title
-    );
+  // 自定义页签项显式绑定自适应文字与图标色，确保深浅色与沉浸材质层均保持清晰对比度
+  @Builder
+  TabItemBuilder(index: number, normalIcon: Resource, activeIcon: Resource, title: string) {
+    Column({ space: 3 }) {
+      SymbolGlyph(this.currentTabIndex === index ? activeIcon : normalIcon)
+        .fontSize(21)
+        .fontColor([this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY])
+      Text(title)
+        .fontSize(10)
+        .fontWeight(this.currentTabIndex === index ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
@@ -64,7 +71,13 @@ struct Index {
         SheetDetailView({ param: param as SheetNavParam })
       }
       .title((param as SheetNavParam).title)
-      .backgroundColor(ImmersiveLight.SURFACE_BG_LIGHT)
+      .backgroundColor(ImmersiveLight.PAGE_BG)
+    } else if (name === 'Downloads') {
+      NavDestination() {
+        DownloadsView()
+      }
+      .title('下载管理')
+      .backgroundColor(ImmersiveLight.PAGE_BG)
     }
   }
 
@@ -84,42 +97,39 @@ struct Index {
               }
             })
           }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.discover'), $r('sys.symbol.discover_fill'), 'Discover'))
+          .tabBar(this.TabItemBuilder(0, $r('sys.symbol.discover'), $r('sys.symbol.discover_fill'), '发现'))
 
           TabContent() {
             SearchView()
           }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.magnifyingglass'), $r('sys.symbol.magnifyingglass'), 'Search'))
+          .tabBar(this.TabItemBuilder(1, $r('sys.symbol.magnifyingglass'), $r('sys.symbol.magnifyingglass'), '搜索'))
 
           TabContent() {
             LibraryView()
           }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.music_note_list'), $r('sys.symbol.music_note_list_fill'), 'Library'))
-
-          TabContent() {
-            DownloadsView()
-          }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.circle_and_arrow_down'), $r('sys.symbol.circle_and_arrow_down_fill'), 'Downloads'))
+          .tabBar(this.TabItemBuilder(2, $r('sys.symbol.music_note_list'), $r('sys.symbol.music_note_list_fill'), '曲库'))
 
           TabContent() {
             PluginsView()
           }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.puzzle'), $r('sys.symbol.puzzle_fill'), 'Plugins'))
+          .tabBar(this.TabItemBuilder(3, $r('sys.symbol.puzzle'), $r('sys.symbol.puzzle_fill'), '音源'))
 
           TabContent() {
             SettingsView()
           }
-          .tabBar(this.makeTabBarStyle($r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), 'Settings'))
+          .tabBar(this.TabItemBuilder(4, $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), '设置'))
         }
         .vertical(this.breakpoint === 'lg')
         .barMode(BarMode.Fixed)
+        .barHeight(56)
+        .barBackgroundColor(ImmersiveLight.SURFACE_FLOATING)
         .barOverlap(this.breakpoint !== 'lg')
         .barFloatingStyle(
           this.breakpoint !== 'lg'
             ? {
                 systemMaterial: ImmersiveLight.createThinMaterial(),
-                barBottomMargin: Math.max(12, this.bottomSafeVp),
-                barSideMargin: 12,
+                barBottomMargin: Math.max(10, this.bottomSafeVp),
+                barSideMargin: 14,
                 adaptToHandedness: true
               }
             : undefined
@@ -141,23 +151,23 @@ struct Index {
       .padding({ top: this.topSafeVp })
       .width('100%')
       .height('100%')
-      .backgroundColor(ImmersiveLight.SURFACE_BG_LIGHT)
+      .backgroundColor(ImmersiveLight.PAGE_BG)
 
-      // Floating Immersive Light MiniPlayer capsule positioned above the floating bottom tab bar
+      // Apple Music 风格悬浮迷你播控胶囊，避让底部页签安全间距
       Column() {
         MiniPlayerBar()
       }
       .width('100%')
       .padding({
-        left: this.breakpoint === 'lg' ? 116 : 16,
-        right: 16,
-        bottom: this.breakpoint === 'lg' ? Math.max(20, this.bottomSafeVp + 10) : Math.max(82, this.bottomSafeVp + 68)
+        left: this.breakpoint === 'lg' ? 116 : 14,
+        right: 14,
+        bottom: this.breakpoint === 'lg' ? Math.max(20, this.bottomSafeVp + 10) : Math.max(78, this.bottomSafeVp + 66)
       })
       .hitTestBehavior(HitTestMode.Transparent)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ImmersiveLight.SURFACE_BG_LIGHT)
+    .backgroundColor(ImmersiveLight.PAGE_BG)
     .bindSheet($$this.showNowPlaying, this.NowPlayingSheetBuilder(), {
       height: SheetSize.LARGE,
       dragBar: true,

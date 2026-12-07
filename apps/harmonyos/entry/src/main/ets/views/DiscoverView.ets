@@ -11,8 +11,10 @@ import { AppBreakpoint } from '../entryability/EntryAbility';
 import { SheetNavParam } from '../components/SheetDetailView';
 
 /**
- * Discover view: TopLists and Recommended Sheets per enabled plugin,
- * adapting grid columns across sm/md/lg breakpoints with spring edge effects.
+ * 发现页（Apple Music 编辑式布局）：
+ * - 音源切换胶囊
+ * - 排行榜横向滚动方卡轮播
+ * - 推荐歌单标签筛选与双列自适应方卡网格
  */
 @Component
 export struct DiscoverView {
@@ -126,23 +128,27 @@ export struct DiscoverView {
     Column() {
       if (this.enabledPlugins().length === 0) {
         Column({ space: 14 }) {
-          SymbolGlyph($r('sys.symbol.puzzle'))
-            .fontSize(44)
+          SymbolGlyph($r('sys.symbol.music_note_list'))
+            .fontSize(48)
             .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          Text('No Music Plugins Active')
-            .fontSize(18)
+          Text('尚未启用任何音源插件')
+            .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
-          Text('Install a MusicFree-compatible JS plugin or add a subscription in the Plugins tab to explore charts and playlists.')
+          Text('WhaleMusic 采用纯本地空壳设计。前往「音源」页面导入兼容 MusicFree 的 JS 脚本或订阅链接，即可探索榜单与歌单。')
             .fontSize(13)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
             .textAlign(TextAlign.Center)
-            .constraintSize({ maxWidth: 320 })
-          Button('Open Plugins Manager')
+            .constraintSize({ maxWidth: 300 })
+          Button('前往音源中心')
+            .height(40)
+            .padding({ left: 24, right: 24 })
+            .fontColor('#FFFFFF')
             .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
+            .borderRadius(20)
             .onClick(() => {
               if (this.onJumpTab !== undefined) {
-                this.onJumpTab(4);
+                this.onJumpTab(3);
               }
             })
         }
@@ -152,8 +158,8 @@ export struct DiscoverView {
         .justifyContent(FlexAlign.Center)
       } else {
         Scroll() {
-          Column({ space: 16 }) {
-            // Plugin source pills
+          Column({ space: 20 }) {
+            // 音源胶囊切换条
             Scroll() {
               Row({ space: 8 }) {
                 ForEach(this.enabledPlugins(), (plugin: PluginMeta) => {
@@ -166,7 +172,7 @@ export struct DiscoverView {
                     .backgroundColor(
                       this.activePluginId === plugin.id
                         ? ImmersiveLight.ACCENT_PRIMARY
-                        : ImmersiveLight.SURFACE_CARD_LIGHT
+                        : ImmersiveLight.SURFACE_CARD
                     )
                     .borderRadius(17)
                     .onClick(() => {
@@ -184,8 +190,8 @@ export struct DiscoverView {
 
             if (this.loading) {
               Row({ space: 10 }) {
-                LoadingProgress().width(24).height(24).color(ImmersiveLight.ACCENT_PRIMARY)
-                Text('Refreshing charts & curated sheets...')
+                LoadingProgress().width(22).height(22).color(ImmersiveLight.ACCENT_PRIMARY)
+                Text('正在加载榜单与推荐歌单...')
                   .fontSize(13)
                   .fontColor(ImmersiveLight.TEXT_SECONDARY)
               }
@@ -195,24 +201,88 @@ export struct DiscoverView {
             if (this.errorMsg.length > 0) {
               Text(this.errorMsg)
                 .fontSize(12)
-                .fontColor(ImmersiveLight.ACCENT_ROSE)
+                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
                 .padding({ left: 16, right: 16 })
             }
 
-            // Recommended Tags + Sheets
-            if (this.tags.length > 0 || this.sheets.length > 0) {
+            // 排行榜横向大卡片轮播（Apple Music 风格）
+            ForEach(this.topGroups, (group: TopListGroup) => {
               Column({ space: 10 }) {
+                Text(group.title)
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                  .padding({ left: 16, right: 16 })
+                  .width('100%')
+
+                Scroll() {
+                  Row({ space: 12 }) {
+                    ForEach(group.items, (item: TopListItem) => {
+                      Column({ space: 6 }) {
+                        if (item.cover_url && item.cover_url.length > 0) {
+                          Image(item.cover_url)
+                            .width(148)
+                            .height(148)
+                            .objectFit(ImageFit.Cover)
+                            .borderRadius(12)
+                            .clip(true)
+                        } else {
+                          Column() {
+                            SymbolGlyph($r('sys.symbol.discover_fill'))
+                              .fontSize(36)
+                              .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                          }
+                          .width(148)
+                          .height(148)
+                          .justifyContent(FlexAlign.Center)
+                          .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                          .borderRadius(12)
+                          .clip(true)
+                        }
+                        Text(item.title)
+                          .fontSize(14)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width(148)
+                        if (item.description && item.description.length > 0) {
+                          Text(item.description)
+                            .fontSize(12)
+                            .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .width(148)
+                        }
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .onClick(() => {
+                        this.openTopList(item);
+                      })
+                    }, (item: TopListItem, idx: number) => `${item.plugin_id}_${item.raw_id}_${idx}`)
+                  }
+                  .padding({ left: 16, right: 16 })
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .edgeEffect(EdgeEffect.Spring)
+              }
+            }, (group: TopListGroup) => group.title)
+
+            // 推荐歌单区
+            if (this.tags.length > 0 || this.sheets.length > 0) {
+              Column({ space: 12 }) {
                 Row() {
-                  Text('Recommended Sheets')
-                    .fontSize(18)
+                  Text('推荐歌单')
+                    .fontSize(20)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(ImmersiveLight.TEXT_PRIMARY)
                   Blank()
-                  Button('Refresh')
+                  Button('刷新')
                     .height(28)
                     .fontSize(12)
                     .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                    .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
                     .onClick(() => {
                       this.loadDiscover(this.activePluginId);
                     })
@@ -223,12 +293,12 @@ export struct DiscoverView {
                 if (this.tags.length > 0) {
                   Scroll() {
                     Row({ space: 8 }) {
-                      Button('All')
+                      Button('全部')
                         .height(30)
                         .fontSize(12)
                         .fontColor(this.selectedTagId === '' ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY)
                         .backgroundColor(
-                          this.selectedTagId === '' ? ImmersiveLight.ACCENT_PRIMARY : '#10000000'
+                          this.selectedTagId === '' ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
                         )
                         .onClick(() => {
                           this.loadSheetsByTag('');
@@ -242,7 +312,7 @@ export struct DiscoverView {
                             this.selectedTagId === tag.id ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY
                           )
                           .backgroundColor(
-                            this.selectedTagId === tag.id ? ImmersiveLight.ACCENT_PRIMARY : '#10000000'
+                            this.selectedTagId === tag.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
                           )
                           .onClick(() => {
                             this.loadSheetsByTag(tag.id);
@@ -259,13 +329,13 @@ export struct DiscoverView {
                 Grid() {
                   ForEach(this.sheets, (sheet: MusicSheet) => {
                     GridItem() {
-                      Column({ space: 8 }) {
+                      Column({ space: 6 }) {
                         if (sheet.cover_url && sheet.cover_url.length > 0) {
                           Image(sheet.cover_url)
                             .width('100%')
                             .aspectRatio(1)
                             .objectFit(ImageFit.Cover)
-                            .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
+                            .borderRadius(12)
                             .clip(true)
                         } else {
                           Column() {
@@ -276,8 +346,8 @@ export struct DiscoverView {
                           .width('100%')
                           .aspectRatio(1)
                           .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                          .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
+                          .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                          .borderRadius(12)
                           .clip(true)
                         }
                         Text(sheet.title)
@@ -288,10 +358,7 @@ export struct DiscoverView {
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
                           .width('100%')
                       }
-                      .padding(10)
-                      .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-                      .borderRadius(ImmersiveLight.RADIUS_CARD)
-                      .clip(true)
+                      .alignItems(HorizontalAlign.Start)
                       .onClick(() => {
                         this.openSheet(sheet);
                       })
@@ -300,81 +367,12 @@ export struct DiscoverView {
                 }
                 .columnsTemplate(this.gridColumnsTemplate())
                 .columnsGap(12)
-                .rowsGap(12)
+                .rowsGap(14)
                 .padding({ left: 16, right: 16 })
               }
             }
 
-            // TopLists
-            ForEach(this.topGroups, (group: TopListGroup) => {
-              Column({ space: 10 }) {
-                Text(group.title)
-                  .fontSize(18)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .padding({ left: 16, right: 16 })
-                  .width('100%')
-
-                Grid() {
-                  ForEach(group.items, (item: TopListItem) => {
-                    GridItem() {
-                      Row({ space: 10 }) {
-                        if (item.cover_url && item.cover_url.length > 0) {
-                          Image(item.cover_url)
-                            .width(56)
-                            .height(56)
-                            .objectFit(ImageFit.Cover)
-                            .borderRadius(ImmersiveLight.RADIUS_SMALL)
-                            .clip(true)
-                        } else {
-                          Column() {
-                            SymbolGlyph($r('sys.symbol.discover_fill'))
-                              .fontSize(22)
-                              .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                          }
-                          .width(56)
-                          .height(56)
-                          .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-                          .borderRadius(ImmersiveLight.RADIUS_SMALL)
-                        }
-                        Column({ space: 3 }) {
-                          Text(item.title)
-                            .fontSize(14)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          if (item.description && item.description.length > 0) {
-                            Text(item.description)
-                              .fontSize(11)
-                              .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                              .maxLines(2)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          }
-                        }
-                        .layoutWeight(1)
-                        .alignItems(HorizontalAlign.Start)
-                      }
-                      .width('100%')
-                      .padding(10)
-                      .backgroundColor(ImmersiveLight.SURFACE_CARD_LIGHT)
-                      .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
-                      .clip(true)
-                      .onClick(() => {
-                        this.openTopList(item);
-                      })
-                    }
-                  }, (item: TopListItem, idx: number) => `${item.plugin_id}_${item.raw_id}_${idx}`)
-                }
-                .columnsTemplate(this.breakpoint === 'sm' ? '1fr' : '1fr 1fr')
-                .columnsGap(12)
-                .rowsGap(10)
-                .padding({ left: 16, right: 16 })
-              }
-            }, (group: TopListGroup) => group.title)
-
-            Blank().height(150)
+            Blank().height(160)
           }
           .padding({ top: 10 })
         }
@@ -385,5 +383,6 @@ export struct DiscoverView {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(ImmersiveLight.PAGE_BG)
   }
 }

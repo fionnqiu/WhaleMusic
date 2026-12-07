@@ -11,13 +11,10 @@ import { ImmersiveLight } from '../theme/ImmersiveLight';
 import { LOOP_LIST, LOOP_SHUFFLE, LOOP_SINGLE, WhaleStore } from '../state/WhaleStore';
 
 /**
- * Full immersive Now Playing sheet hosted inside `bindSheet` (`ULTRA_THICK` material).
- * Features:
- * - Adaptive album color halo
- * - Bilingual scrolling lyrics with tap-to-seek
- * - Quality picker (Low / Standard / High / Super)
- * - Fallback badge + manual cross-source plugin switcher
- * - Queue drawer toggle & playlist/download actions
+ * Apple Music 风格全屏沉浸播放详情页（位于 `bindSheet` 内）：
+ * - 采用深邃专辑氛围光晕渐变背板（固定深色高对比白字渲染，在系统浅色/深色模式下均清晰悦目）
+ * - 支持「播放器封面 / 双语滚动歌词（点句跳转） / 播放队列」无缝切换
+ * - 支持音质切换、智能换源标识与手动跨源切源
  */
 @Component
 export struct NowPlayingSheet {
@@ -41,6 +38,7 @@ export struct NowPlayingSheet {
 
   @State private showLyricsTab: boolean = false;
   @State private showQueuePanel: boolean = false;
+  @State private showTranslation: boolean = true;
   @State private isSeeking: boolean = false;
   @State private seekDraftMs: number = 0;
   @State private feedbackMsg: string = '';
@@ -52,7 +50,7 @@ export struct NowPlayingSheet {
       try {
         this.lyricScroller.scrollToIndex(this.activeLyricIdx, true, ScrollAlign.CENTER);
       } catch (_err) {
-        // Ignore out-of-range index during track swap.
+        // 切歌瞬间索引可能尚未对齐，安全忽略
       }
     }
   }
@@ -71,6 +69,27 @@ export struct NowPlayingSheet {
 
   private enabledPlugins(): PluginMeta[] {
     return this.plugins.filter((p) => p.enabled);
+  }
+
+  private sourceLabel(): string {
+    if (this.currentSource !== null) {
+      if (this.currentSource.is_local) {
+        return '本地文件直读';
+      }
+      const pid = this.currentSource.resolved_plugin_id ?? this.currentTrack?.plugin_id ?? '未知';
+      return this.currentSource.fallback_used ? `已智能换源 · ${pid}` : `音源 · ${pid}`;
+    }
+    return `音源 · ${this.currentTrack?.plugin_id ?? '未解析'}`;
+  }
+
+  private loopLabel(): string {
+    if (this.loopMode === LOOP_SINGLE) {
+      return '单曲循环';
+    }
+    if (this.loopMode === LOOP_SHUFFLE) {
+      return '随机播放';
+    }
+    return '列表循环';
   }
 
   @Builder
@@ -93,7 +112,7 @@ export struct NowPlayingSheet {
         MenuItem({ content: `${p.name} (${p.id})` })
           .selected(this.currentSource?.resolved_plugin_id === p.id)
           .onClick(async () => {
-            this.feedbackMsg = `Searching ${p.name}...`;
+            this.feedbackMsg = `正在「${p.name}」中搜索匹配音源...`;
             const res = await WhaleStore.get().switchTrackToPlugin(p.id);
             this.feedbackMsg = res;
           })
@@ -105,7 +124,7 @@ export struct NowPlayingSheet {
   PlaylistAddMenu() {
     Menu() {
       if (this.playlists.length === 0) {
-        MenuItem({ content: 'No playlists yet (create in Library)' })
+        MenuItem({ content: '暂无歌单（请先在「曲库」创建）' })
       } else {
         ForEach(this.playlists, (pl: Playlist) => {
           MenuItem({ content: pl.name })
@@ -113,7 +132,7 @@ export struct NowPlayingSheet {
               if (this.currentTrack !== null) {
                 await WhaleCoreBridge.addTracksToPlaylist(pl.id, [this.currentTrack]);
                 WhaleStore.get().refreshPlaylists();
-                this.feedbackMsg = `Added to ${pl.name}`;
+                this.feedbackMsg = `已添加到歌单「${pl.name}」`;
               }
             })
         }, (pl: Playlist) => pl.id)
@@ -133,63 +152,59 @@ export struct NowPlayingSheet {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      // Adaptive album color halo backdrop
+      // 固定深邃宝石色调全屏氛围渐变，保证白色文本在任何系统主题下高对比清晰
       Column()
         .width('100%')
-        .height(340)
+        .height('100%')
         .linearGradient({
-          angle: 180,
+          angle: 170,
           colors: [
-            [`${this.haloColor()}48`, 0.0],
-            [`${this.haloColor()}16`, 0.55],
-            ['#00000000', 1.0]
+            [this.haloColor(), 0.0],
+            ['#181820', 0.58],
+            ['#0B0B0F', 1.0]
           ]
         })
 
-      Column({ space: 14 }) {
-        // Header: collapse, view switcher (Cover / Lyrics / Queue), quality badge
+      Column({ space: 12 }) {
+        // 顶部栏：收起 / 视图切换（封面 / 歌词 / 队列） / 音质
         Row({ space: 8 }) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.chevron_down'))
               .fontSize(20)
-              .fontColor([ImmersiveLight.TEXT_PRIMARY])
+              .fontColor(['#FFFFFF'])
           }
           .width(36)
           .height(36)
-          .backgroundColor('#14000000')
+          .backgroundColor('#24FFFFFF')
           .onClick(() => {
             this.showNowPlaying = false;
           })
 
           Row({ space: 6 }) {
-            Button('Player')
+            Button('封面')
               .height(30)
               .fontSize(12)
-              .fontColor(!this.showLyricsTab && !this.showQueuePanel ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-              .backgroundColor(
-                !this.showLyricsTab && !this.showQueuePanel ? ImmersiveLight.ACCENT_PRIMARY : '#12000000'
-              )
+              .fontColor('#FFFFFF')
+              .backgroundColor(!this.showLyricsTab && !this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
               .onClick(() => {
                 this.showLyricsTab = false;
                 this.showQueuePanel = false;
               })
-            Button(`Lyrics (${this.lyricLines.length})`)
+            Button(`歌词 (${this.lyricLines.length})`)
               .height(30)
               .fontSize(12)
-              .fontColor(this.showLyricsTab && !this.showQueuePanel ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-              .backgroundColor(
-                this.showLyricsTab && !this.showQueuePanel ? ImmersiveLight.ACCENT_PRIMARY : '#12000000'
-              )
+              .fontColor('#FFFFFF')
+              .backgroundColor(this.showLyricsTab && !this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
               .onClick(() => {
                 this.showLyricsTab = true;
                 this.showQueuePanel = false;
                 this.onActiveLyricChanged();
               })
-            Button(`Queue (${this.queue.length})`)
+            Button(`队列 (${this.queue.length})`)
               .height(30)
               .fontSize(12)
-              .fontColor(this.showQueuePanel ? '#FFFFFF' : ImmersiveLight.TEXT_PRIMARY)
-              .backgroundColor(this.showQueuePanel ? ImmersiveLight.ACCENT_PRIMARY : '#12000000')
+              .fontColor('#FFFFFF')
+              .backgroundColor(this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
               .onClick(() => {
                 this.showQueuePanel = !this.showQueuePanel;
               })
@@ -201,35 +216,32 @@ export struct NowPlayingSheet {
             .height(30)
             .fontSize(11)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-            .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#28FFFFFF')
             .bindMenu(this.QualityMenu())
         }
         .width('100%')
-        .padding({ top: 12 })
+        .padding({ top: 10 })
 
         if (this.showQueuePanel) {
-          // Queue Drawer
           List({ space: 8 }) {
             ForEach(this.queue, (item: Track, index: number) => {
               ListItem() {
                 Row({ space: 10 }) {
                   Text(`${index + 1}`)
                     .fontSize(12)
-                    .fontColor(index === this.queueIndex ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_MUTED)
+                    .fontColor(index === this.queueIndex ? '#FF375F' : '#99FFFFFF')
                     .width(24)
                   Column({ space: 2 }) {
                     Text(item.title)
                       .fontSize(14)
                       .fontWeight(index === this.queueIndex ? FontWeight.Bold : FontWeight.Medium)
-                      .fontColor(
-                        index === this.queueIndex ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_PRIMARY
-                      )
+                      .fontColor(index === this.queueIndex ? '#FF375F' : '#FFFFFF')
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(`${item.artist} · ${item.plugin_id}`)
                       .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                      .fontColor('#B3FFFFFF')
                       .maxLines(1)
                   }
                   .layoutWeight(1)
@@ -237,8 +249,8 @@ export struct NowPlayingSheet {
                 }
                 .width('100%')
                 .padding(12)
-                .backgroundColor(index === this.queueIndex ? '#EBF2FF' : '#99FFFFFF')
-                .borderRadius(ImmersiveLight.RADIUS_ARTWORK)
+                .backgroundColor(index === this.queueIndex ? '#2BFF375F' : '#18FFFFFF')
+                .borderRadius(14)
                 .onClick(() => {
                   WhaleStore.get().playTrack(item, this.queue);
                 })
@@ -249,313 +261,330 @@ export struct NowPlayingSheet {
           .layoutWeight(1)
           .edgeEffect(EdgeEffect.Spring)
         } else if (this.showLyricsTab) {
-          // Bilingual Scrolling Lyrics with Tap-to-Seek
-          if (this.lyricLines.length === 0) {
-            Column({ space: 10 }) {
-              SymbolGlyph($r('sys.symbol.waveform'))
-                .fontSize(36)
-                .fontColor([ImmersiveLight.TEXT_MUTED])
-              Text('No synced lyrics available for this track')
+          Column({ space: 8 }) {
+            Row() {
+              Text(this.currentTrack?.title ?? '歌词')
                 .fontSize(14)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#D9FFFFFF')
+                .maxLines(1)
+                .layoutWeight(1)
+              Button(this.showTranslation ? '双语译文：开' : '仅原文')
+                .height(26)
+                .fontSize(11)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#24FFFFFF')
+                .onClick(() => {
+                  this.showTranslation = !this.showTranslation;
+                })
             }
             .width('100%')
-            .layoutWeight(1)
-            .justifyContent(FlexAlign.Center)
-          } else {
-            List({ space: 12, scroller: this.lyricScroller }) {
-              ForEach(this.lyricLines, (line: LyricLine, idx: number) => {
-                ListItem() {
-                  Column({ space: 4 }) {
-                    Text(line.text)
-                      .fontSize(idx === this.activeLyricIdx ? 20 : 16)
-                      .fontWeight(idx === this.activeLyricIdx ? FontWeight.Bold : FontWeight.Regular)
-                      .fontColor(
-                        idx === this.activeLyricIdx ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY
-                      )
-                      .textAlign(TextAlign.Center)
-                      .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
-                    if (line.translation && line.translation.length > 0) {
-                      Text(line.translation)
-                        .fontSize(idx === this.activeLyricIdx ? 14 : 12)
-                        .fontColor(
-                          idx === this.activeLyricIdx ? ImmersiveLight.TEXT_PRIMARY : ImmersiveLight.TEXT_MUTED
-                        )
-                        .textAlign(TextAlign.Center)
+            .padding({ left: 8, right: 8 })
+
+            if (this.lyricLines.length === 0) {
+              Column({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.waveform'))
+                  .fontSize(38)
+                  .fontColor(['#80FFFFFF'])
+                Text('当前歌曲暂无同步歌词')
+                  .fontSize(14)
+                  .fontColor('#B3FFFFFF')
+              }
+              .width('100%')
+              .layoutWeight(1)
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 14, scroller: this.lyricScroller }) {
+                ForEach(this.lyricLines, (line: LyricLine, idx: number) => {
+                  ListItem() {
+                    Column({ space: 4 }) {
+                      Text(line.text)
+                        .fontSize(idx === this.activeLyricIdx ? 22 : 17)
+                        .fontWeight(idx === this.activeLyricIdx ? FontWeight.Bold : FontWeight.Medium)
+                        .fontColor(idx === this.activeLyricIdx ? '#FFFFFF' : '#7AFFFFFF')
+                        .textAlign(TextAlign.Start)
+                        .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
+                      if (this.showTranslation && line.translation && line.translation.length > 0) {
+                        Text(line.translation)
+                          .fontSize(idx === this.activeLyricIdx ? 15 : 13)
+                          .fontColor(idx === this.activeLyricIdx ? '#D9FFFFFF' : '#59FFFFFF')
+                          .textAlign(TextAlign.Start)
+                      }
                     }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Start)
+                    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                    .borderRadius(12)
+                    .backgroundColor(idx === this.activeLyricIdx ? '#1FFFFFFF' : Color.Transparent)
+                    .onClick(() => {
+                      WhaleStore.get().seekTo(line.time_ms);
+                    })
                   }
-                  .width('100%')
-                  .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-                  .borderRadius(ImmersiveLight.RADIUS_SMALL)
-                  .backgroundColor(idx === this.activeLyricIdx ? '#160A59F7' : Color.Transparent)
-                  .onClick(() => {
-                    WhaleStore.get().seekTo(line.time_ms);
-                  })
-                }
-              }, (line: LyricLine, idx: number) => `${line.time_ms}_${idx}`)
+                }, (line: LyricLine, idx: number) => `${line.time_ms}_${idx}`)
+              }
+              .width('100%')
+              .layoutWeight(1)
+              .edgeEffect(EdgeEffect.Spring)
             }
-            .width('100%')
-            .layoutWeight(1)
-            .edgeEffect(EdgeEffect.Spring)
           }
+          .width('100%')
+          .layoutWeight(1)
         } else {
-          // Artwork Hero + Track Info + Source/Fallback Strip
+          // Apple Music 标志性大封面卡片 + 歌曲标题/歌手/收藏 + 换源条
           Column({ space: 16 }) {
             Stack({ alignContent: Alignment.Center }) {
               if (this.currentTrack?.artwork_url && this.currentTrack.artwork_url.length > 0) {
                 Image(this.currentTrack.artwork_url)
-                  .width(248)
-                  .height(248)
+                  .width(268)
+                  .height(268)
                   .objectFit(ImageFit.Cover)
-                  .borderRadius(ImmersiveLight.RADIUS_SHEET)
+                  .borderRadius(20)
                   .clip(true)
-                  .shadow({ radius: 32, color: `${this.haloColor()}55`, offsetY: 14 })
+                  .shadow({ radius: 36, color: '#66000000', offsetY: 16 })
               } else {
                 Column() {
                   SymbolGlyph($r('sys.symbol.music_fill'))
-                    .fontSize(72)
-                    .fontColor([this.haloColor()])
+                    .fontSize(80)
+                    .fontColor(['#D9FFFFFF'])
                 }
-                .width(248)
-                .height(248)
+                .width(268)
+                .height(268)
                 .justifyContent(FlexAlign.Center)
-                .backgroundColor('#CCFFFFFF')
-                .borderRadius(ImmersiveLight.RADIUS_SHEET)
+                .backgroundColor('#22FFFFFF')
+                .borderRadius(20)
                 .clip(true)
-                .shadow({ radius: 28, color: `${this.haloColor()}33`, offsetY: 12 })
+                .shadow({ radius: 30, color: '#44000000', offsetY: 12 })
               }
             }
-            .scale({ x: this.isPlaying ? 1.0 : 0.93, y: this.isPlaying ? 1.0 : 0.93 })
+            .scale({ x: this.isPlaying ? 1.0 : 0.91, y: this.isPlaying ? 1.0 : 0.91 })
             .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
             .onClick(() => {
               this.showLyricsTab = true;
             })
 
-            Column({ space: 4 }) {
-              Text(this.currentTrack?.title ?? 'Not Playing')
-                .fontSize(22)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(
-                this.currentTrack?.album
-                  ? `${this.currentTrack.artist} — ${this.currentTrack.album}`
-                  : (this.currentTrack?.artist ?? '')
-              )
-                .fontSize(14)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 12 }) {
+              Column({ space: 4 }) {
+                Text(this.currentTrack?.title ?? '暂无播放曲目')
+                  .fontSize(21)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(
+                  this.currentTrack?.album
+                    ? `${this.currentTrack.artist} — ${this.currentTrack.album}`
+                    : (this.currentTrack?.artist ?? '从发现或搜索页选择一首歌曲')
+                )
+                  .fontSize(15)
+                  .fontColor('#B8FFFFFF')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph(this.isFavorite() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
+                  .fontSize(21)
+                  .fontColor([this.isFavorite() ? '#FF375F' : '#FFFFFF'])
+              }
+              .width(38)
+              .height(38)
+              .backgroundColor('#20FFFFFF')
+              .onClick(() => {
+                if (this.currentTrack !== null) {
+                  WhaleStore.get().toggleFavorite(this.currentTrack);
+                }
+              })
             }
             .width('100%')
-            .alignItems(HorizontalAlign.Center)
 
-            // Source Badge + Fallback Badge + Manual Source Switch
+            // 音源与手动换源胶囊条
             Row({ space: 8 }) {
-              Text(`Source: ${this.currentSource?.resolved_plugin_id ?? this.currentTrack?.plugin_id ?? 'none'}`)
-                .fontSize(12)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
+              Text(this.sourceLabel())
+                .fontSize(11)
+                .fontColor(this.currentSource?.fallback_used ? '#FDE68A' : '#E5FFFFFF')
                 .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .backgroundColor('#12000000')
-                .borderRadius(14)
-
-              if (this.currentSource?.fallback_used) {
-                Text('Cross-Source Fallback')
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#B45309')
-                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                  .backgroundColor('#FEF3C7')
-                  .borderRadius(14)
-              }
+                .backgroundColor(this.currentSource?.fallback_used ? '#3DF59E0B' : '#20FFFFFF')
+                .borderRadius(12)
 
               if (this.enabledPlugins().length > 0) {
-                Button('Switch Source')
-                  .height(28)
+                Button('手动换源')
+                  .height(26)
                   .fontSize(11)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor('#30FFFFFF')
                   .bindMenu(this.PluginSwitchMenu())
               }
             }
-            .justifyContent(FlexAlign.Center)
-
-            // Quick Lyric Preview (tap to open full bilingual lyrics)
-            if (this.lyricLines.length > 0 && this.activeLyricIdx >= 0 && this.activeLyricIdx < this.lyricLines.length) {
-              Column({ space: 2 }) {
-                Text(this.lyricLines[this.activeLyricIdx].text)
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                if (this.lyricLines[this.activeLyricIdx].translation) {
-                  Text(this.lyricLines[this.activeLyricIdx].translation ?? '')
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-              }
-              .padding({ left: 16, right: 16, top: 6, bottom: 6 })
-              .onClick(() => {
-                this.showLyricsTab = true;
-              })
-            }
+            .width('100%')
           }
+          .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         }
 
-        if (this.playbackError.length > 0) {
-          Text(this.playbackError)
+        if (this.playbackError.length > 0 || this.feedbackMsg.length > 0) {
+          Text(this.playbackError.length > 0 ? this.playbackError : this.feedbackMsg)
             .fontSize(12)
-            .fontColor(ImmersiveLight.ACCENT_ROSE)
+            .fontColor(this.playbackError.length > 0 ? '#FCA5A5' : '#6EE7B7')
             .maxLines(2)
-        } else if (this.feedbackMsg.length > 0) {
-          Text(this.feedbackMsg)
-            .fontSize(12)
-            .fontColor(ImmersiveLight.ACCENT_EMERALD)
+            .textAlign(TextAlign.Center)
         }
 
-        // Scrubber Slider
+        // 进度条与时间
         Column({ space: 4 }) {
           Slider({
             value: this.isSeeking ? this.seekDraftMs : this.positionMs,
             min: 0,
-            max: this.durationMs > 0 ? this.durationMs : 100,
+            max: this.durationMs > 0 ? this.durationMs : 1000,
             style: SliderStyle.OutSet
           })
-            .selectedColor(ImmersiveLight.ACCENT_PRIMARY)
-            .trackColor('#22000000')
-            .onChange((val: number, mode: SliderChangeMode) => {
+            .selectedColor('#FFFFFF')
+            .trackColor('#3DFFFFFF')
+            .blockColor('#FFFFFF')
+            .onChange((value: number, mode: SliderChangeMode) => {
               if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
                 this.isSeeking = true;
-                this.seekDraftMs = val;
-              } else {
+                this.seekDraftMs = value;
+              } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.isSeeking = false;
-                WhaleStore.get().seekTo(val);
+                WhaleStore.get().seekTo(Math.round(value));
               }
             })
 
           Row() {
             Text(ImmersiveLight.formatDurationMs(this.isSeeking ? this.seekDraftMs : this.positionMs))
-              .fontSize(12)
-              .fontColor(ImmersiveLight.TEXT_SECONDARY)
+              .fontSize(11)
+              .fontColor('#B3FFFFFF')
             Blank()
             Text(ImmersiveLight.formatDurationMs(this.durationMs))
-              .fontSize(12)
-              .fontColor(ImmersiveLight.TEXT_SECONDARY)
+              .fontSize(11)
+              .fontColor('#B3FFFFFF')
           }
           .width('100%')
-          .padding({ left: 4, right: 4 })
         }
         .width('100%')
 
-        // Primary Transport Row
-        Row({ space: 18 }) {
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(this.loopIcon())
-              .fontSize(20)
-              .fontColor([ImmersiveLight.TEXT_SECONDARY])
-          }
-          .width(42)
-          .height(42)
-          .backgroundColor('#0D000000')
-          .onClick(() => {
-            WhaleStore.get().cycleLoopMode();
-          })
-
+        // Apple Music 居中主播控按钮组
+        Row({ space: 30 }) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.backward_end_fill'))
-              .fontSize(24)
-              .fontColor([ImmersiveLight.TEXT_PRIMARY])
+              .fontSize(26)
+              .fontColor(['#FFFFFF'])
           }
-          .width(48)
-          .height(48)
-          .backgroundColor('#12000000')
+          .width(50)
+          .height(50)
+          .backgroundColor(Color.Transparent)
           .onClick(() => {
             WhaleStore.get().playPrevious();
           })
 
           Button({ type: ButtonType.Circle }) {
             if (this.isBuffering) {
-              LoadingProgress().width(28).height(28).color('#FFFFFF')
+              LoadingProgress().width(30).height(30).color('#FFFFFF')
             } else {
-              SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill'))
-                .fontSize(28)
+              SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+                .fontSize(34)
                 .fontColor(['#FFFFFF'])
             }
           }
-          .width(66)
-          .height(66)
-          .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-          .shadow({ radius: 18, color: '#440A59F7', offsetY: 6 })
+          .width(72)
+          .height(72)
+          .backgroundColor('#28FFFFFF')
           .onClick(() => {
             WhaleStore.get().togglePlayPause();
           })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.forward_end_fill'))
-              .fontSize(24)
-              .fontColor([ImmersiveLight.TEXT_PRIMARY])
+              .fontSize(26)
+              .fontColor(['#FFFFFF'])
           }
-          .width(48)
-          .height(48)
-          .backgroundColor('#12000000')
+          .width(50)
+          .height(50)
+          .backgroundColor(Color.Transparent)
           .onClick(() => {
             WhaleStore.get().playNext();
-          })
-
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(this.isFavorite() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
-              .fontSize(20)
-              .fontColor([this.isFavorite() ? ImmersiveLight.ACCENT_ROSE : ImmersiveLight.TEXT_SECONDARY])
-          }
-          .width(42)
-          .height(42)
-          .backgroundColor('#0D000000')
-          .onClick(() => {
-            if (this.currentTrack !== null) {
-              WhaleStore.get().toggleFavorite(this.currentTrack);
-            }
           })
         }
         .width('100%')
         .justifyContent(FlexAlign.Center)
 
-        // Secondary Actions: Download + Add to Playlist
-        Row({ space: 12 }) {
-          Button('Download')
-            .height(34)
-            .fontSize(12)
-            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-            .backgroundColor('#12000000')
-            .onClick(async () => {
-              if (this.currentTrack !== null) {
-                try {
-                  await WhaleCoreBridge.enqueueDownload([this.currentTrack], this.qualityPref);
-                  WhaleStore.get().refreshDownloads();
-                  this.feedbackMsg = `Queued ${this.currentTrack.title}`;
-                } catch (err) {
-                  this.feedbackMsg = err instanceof Error ? err.message : String(err);
-                }
-              }
-            })
+        // 底部功能条：循环模式 / 歌词切换 / 加入歌单 / 下载
+        Row() {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 4 }) {
+              SymbolGlyph(this.loopIcon())
+                .fontSize(16)
+                .fontColor(['#D9FFFFFF'])
+              Text(this.loopLabel())
+                .fontSize(11)
+                .fontColor('#D9FFFFFF')
+            }
+          }
+          .height(34)
+          .padding({ left: 10, right: 10 })
+          .backgroundColor('#1CFFFFFF')
+          .borderRadius(17)
+          .onClick(() => {
+            WhaleStore.get().cycleLoopMode();
+          })
 
-          Button('Add to Playlist')
-            .height(34)
-            .fontSize(12)
-            .fontColor(ImmersiveLight.TEXT_PRIMARY)
-            .backgroundColor('#12000000')
-            .bindMenu(this.PlaylistAddMenu())
+          Blank()
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.waveform'))
+              .fontSize(18)
+              .fontColor([this.showLyricsTab ? '#FF375F' : '#D9FFFFFF'])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor(this.showLyricsTab ? '#28FFFFFF' : Color.Transparent)
+          .onClick(() => {
+            this.showLyricsTab = !this.showLyricsTab;
+            this.showQueuePanel = false;
+            if (this.showLyricsTab) {
+              this.onActiveLyricChanged();
+            }
+          })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.music_note_list'))
+              .fontSize(18)
+              .fontColor(['#D9FFFFFF'])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor(Color.Transparent)
+          .bindMenu(this.PlaylistAddMenu())
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.circle_and_arrow_down'))
+              .fontSize(18)
+              .fontColor(['#D9FFFFFF'])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor(Color.Transparent)
+          .onClick(async () => {
+            if (this.currentTrack !== null) {
+              try {
+                await WhaleCoreBridge.enqueueDownload([this.currentTrack], this.qualityPref);
+                WhaleStore.get().refreshDownloads();
+                this.feedbackMsg = `已加入下载队列：${this.currentTrack.title}`;
+              } catch (err) {
+                this.feedbackMsg = err instanceof Error ? err.message : String(err);
+              }
+            }
+          })
         }
-        .padding({ bottom: 20 })
+        .width('100%')
+        .padding({ bottom: 16 })
       }
       .width('100%')
       .height('100%')
-      .padding({ left: 20, right: 20 })
+      .padding({ left: 22, right: 22, top: 8, bottom: 10 })
     }
     .width('100%')
     .height('100%')

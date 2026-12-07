@@ -1,45 +1,44 @@
 import { curves, uiMaterial } from '@kit.ArkUI';
 
 /**
- * HarmonyOS 7 (API 26) Immersive Light Design System & Motion Presets.
+ * HarmonyOS 7 (API 26) 沉浸光感 + Apple Music 风格视觉系统与动效预设。
  *
- * Follows the HarmonyOS 7 design tokens:
- * - Native `uiMaterial.ImmersiveMaterial` guarded by `isImmersiveMaterialSupported()`.
- * - Critically damped springs (`dampingFraction = 1`) for crisp, zero-overshoot motion.
- * - G2 continuous rounded corners paired with `.clip(true)`.
+ * 关键对比度保障：
+ * - 所有前景色与背景色均使用 `$r('app.color.*')` 自适应深浅色语义资源。
+ * - `ImmersiveMaterial` 不启用 `colorInvert: true`，防止浅色背景上文字反白导致白底白字不可见。
  */
 export class ImmersiveLight {
-  // Primary oceanic brand accents
-  static readonly ACCENT_PRIMARY: string = '#0A59F7';
-  static readonly ACCENT_SECONDARY: string = '#3B82F6';
+  // Apple Music 风格品牌主色与辅助语义色（自适应深浅色）
+  static readonly ACCENT_PRIMARY: Resource = $r('app.color.accent_primary');
+  static readonly ACCENT_SOFT: Resource = $r('app.color.accent_soft');
   static readonly ACCENT_CYAN: string = '#06B6D4';
-  static readonly ACCENT_AMBER: string = '#F59E0B';
   static readonly ACCENT_EMERALD: string = '#10B981';
-  static readonly ACCENT_ROSE: string = '#F43F5E';
+  static readonly ACCENT_ROSE: string = '#FA243C';
 
-  // Neutral adaptive surfaces (fallback when material is unavailable or on reading surfaces)
-  static readonly SURFACE_BG_LIGHT: string = '#F3F6FB';
-  static readonly SURFACE_CARD_LIGHT: string = '#FFFFFF';
-  static readonly SURFACE_TINT_LIGHT: string = '#EBF2FF';
-  static readonly TEXT_PRIMARY: string = '#111827';
-  static readonly TEXT_SECONDARY: string = '#5B6475';
-  static readonly TEXT_MUTED: string = '#8E97A8';
-  static readonly BORDER_SUBTLE: string = '#14000000';
+  // 自适应深浅色表面与文本语义令牌
+  static readonly PAGE_BG: Resource = $r('app.color.page_bg');
+  static readonly SURFACE_ELEVATED: Resource = $r('app.color.surface_elevated');
+  static readonly SURFACE_CARD: Resource = $r('app.color.surface_card');
+  static readonly SURFACE_FLOATING: Resource = $r('app.color.surface_floating');
+  static readonly SURFACE_INPUT: Resource = $r('app.color.surface_input');
+  static readonly TEXT_PRIMARY: Resource = $r('app.color.text_primary');
+  static readonly TEXT_SECONDARY: Resource = $r('app.color.text_secondary');
+  static readonly TEXT_MUTED: Resource = $r('app.color.text_muted');
+  static readonly DIVIDER: Resource = $r('app.color.divider');
+  static readonly BADGE_WARN_BG: Resource = $r('app.color.badge_warn_bg');
+  static readonly BADGE_WARN_TEXT: Resource = $r('app.color.badge_warn_text');
 
-  // G2 continuous corner radius hierarchy
-  static readonly RADIUS_SMALL: number = 12;
-  static readonly RADIUS_ARTWORK: number = 16;
-  static readonly RADIUS_CARD: number = 20;
-  static readonly RADIUS_PILL: number = 26;
+  // G2 连续圆角层级
+  static readonly RADIUS_SMALL: number = 10;
+  static readonly RADIUS_ARTWORK: number = 14;
+  static readonly RADIUS_CARD: number = 18;
+  static readonly RADIUS_PILL: number = 22;
   static readonly RADIUS_SHEET: number = 28;
 
-  // Critically damped spring presets (damping = 1)
+  // 阻尼比 = 1 的临界阻尼弹簧曲线
   static readonly SPRING_TRANSITION: curves.ICurve = curves.springMotion(0.4, 1);
   static readonly SPRING_GESTURE: curves.ICurve = curves.responsiveSpringMotion(0.3, 1);
 
-  /**
-   * Checks device support for API 26 Immersive System Material once safely.
-   */
   static isSupported(): boolean {
     try {
       return uiMaterial.isImmersiveMaterialSupported();
@@ -48,13 +47,14 @@ export class ImmersiveLight {
     }
   }
 
+  // 不设置 colorInvert: true，避免系统在浅色背板上反白文本
   static createUltraThinMaterial(): uiMaterial.ImmersiveMaterial | undefined {
     if (!ImmersiveLight.isSupported()) {
       return undefined;
     }
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
-      colorInvert: true,
+      colorInvert: false,
       applyShadow: false
     });
   }
@@ -65,7 +65,7 @@ export class ImmersiveLight {
     }
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.THIN,
-      colorInvert: true,
+      colorInvert: false,
       applyShadow: true,
       interactive: interactive
     });
@@ -77,6 +77,7 @@ export class ImmersiveLight {
     }
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.REGULAR,
+      colorInvert: false,
       applyShadow: true,
       interactive: interactive
     });
@@ -88,6 +89,7 @@ export class ImmersiveLight {
     }
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.THICK,
+      colorInvert: false,
       applyShadow: true
     });
   }
@@ -98,24 +100,24 @@ export class ImmersiveLight {
     }
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.ULTRA_THICK,
+      colorInvert: false,
       applyShadow: true
     });
   }
 
   /**
-   * Derives a rich halo gradient color from track metadata so NowPlayingSheet
-   * exhibits an adaptive album color aura without blocking UI threads.
+   * 为播放详情页派生深邃饱满的宝石色调专辑氛围光晕，保证白色歌词与控制图标在任何主题下高对比可读。
    */
   static deriveHaloColor(seedText: string): string {
     const palette: string[] = [
-      '#1D4ED8',
-      '#0E7490',
-      '#6D28D9',
-      '#BE185D',
-      '#0F766E',
-      '#B45309',
-      '#3730A3',
-      '#1E40AF'
+      '#6B1830',
+      '#1E3A5F',
+      '#3B1E66',
+      '#14454A',
+      '#5C2A14',
+      '#1C3D2E',
+      '#4A1D42',
+      '#242B5E'
     ];
     let hash = 0;
     for (let i = 0; i < seedText.length; i++) {
@@ -158,13 +160,13 @@ export class ImmersiveLight {
   static qualityLabel(quality: string): string {
     switch (quality) {
       case 'low':
-        return 'Standard 128k';
+        return '标准 128k';
       case 'standard':
-        return 'HQ 192k';
+        return '高品 192k';
       case 'high':
-        return 'Super 320k';
+        return '极高 320k';
       case 'super':
-        return 'Lossless FLAC';
+        return '无损 FLAC';
       default:
         return quality.toUpperCase();
     }
@@ -173,13 +175,13 @@ export class ImmersiveLight {
   static qualityShortBadge(quality: string): string {
     switch (quality) {
       case 'low':
-        return 'LOW';
+        return '标准';
       case 'standard':
-        return 'STD';
+        return '高品';
       case 'high':
-        return 'HQ';
+        return '极高';
       case 'super':
-        return 'SQ';
+        return '无损';
       default:
         return quality.toUpperCase();
     }

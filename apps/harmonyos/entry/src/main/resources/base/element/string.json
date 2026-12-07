@@ -2,11 +2,11 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "WhaleMusic HarmonyOS 7 Music Client"
+      "value": "WhaleMusic 鸿蒙原生音乐播放器"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "WhaleMusic main audio player and music discovery ability"
+      "value": "WhaleMusic 主播放与音乐发现能力"
     },
     {
       "name": "EntryAbility_label",
@@ -14,15 +14,15 @@
     },
     {
       "name": "perm_internet_reason",
-      "value": "Fetch plugin catalogs, stream online music, and perform LAN sync"
+      "value": "用于拉取音源订阅、在线播放音乐及局域网直连同步"
     },
     {
       "name": "perm_bg_reason",
-      "value": "Continue audio playback smoothly in the background"
+      "value": "用于在后台持续流畅播放音频"
     },
     {
       "name": "perm_wifi_reason",
-      "value": "Discover local Wi-Fi IP address for LAN P2P sync"
+      "value": "用于获取本机局域网 IP 以支持同 Wi-Fi 设备直连同步"
     }
   ]
 }

@@ -2,7 +2,59 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#F6F8FC"
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "page_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "surface_elevated",
+      "value": "#F5F5F7"
+    },
+    {
+      "name": "surface_card",
+      "value": "#F2F2F7"
+    },
+    {
+      "name": "surface_floating",
+      "value": "#F5FFFFFF"
+    },
+    {
+      "name": "surface_input",
+      "value": "#EFEFF4"
+    },
+    {
+      "name": "text_primary",
+      "value": "#111111"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#6E6E73"
+    },
+    {
+      "name": "text_muted",
+      "value": "#8E8E93"
+    },
+    {
+      "name": "divider",
+      "value": "#18000000"
+    },
+    {
+      "name": "accent_primary",
+      "value": "#FA243C"
+    },
+    {
+      "name": "accent_soft",
+      "value": "#14FA243C"
+    },
+    {
+      "name": "badge_warn_bg",
+      "value": "#FEF3C7"
+    },
+    {
+      "name": "badge_warn_text",
+      "value": "#B45309"
     }
   ]
 }

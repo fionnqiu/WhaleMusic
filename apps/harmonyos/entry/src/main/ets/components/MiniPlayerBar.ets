@@ -3,8 +3,8 @@ import { ImmersiveLight } from '../theme/ImmersiveLight';
 import { WhaleStore } from '../state/WhaleStore';
 
 /**
- * Floating Immersive Light (THIN) MiniPlayer capsule hovering above the bottom Tabs.
- * Supports tap-to-open NowPlayingSheet and horizontal swipe for next/previous track.
+ * Apple Music 风格悬浮迷你播控胶囊，悬停于底部页签上方。
+ * 使用自适应背板与高对比度文本色，支持点击展开沉浸播放页及左右滑动切歌。
  */
 @Component
 export struct MiniPlayerBar {
@@ -25,28 +25,39 @@ export struct MiniPlayerBar {
     return Math.min(1, Math.max(0, this.positionMs / this.durationMs));
   }
 
+  private badgeText(src: PlayableSource): string {
+    const q = ImmersiveLight.qualityShortBadge(src.quality);
+    if (src.is_local) {
+      return `本地 · ${q}`;
+    }
+    if (src.fallback_used) {
+      return `换源 · ${q}`;
+    }
+    return q;
+  }
+
   build() {
     if (this.currentTrack !== null) {
       Stack({ alignContent: Alignment.BottomStart }) {
         Row({ space: 12 }) {
           if (this.currentTrack.artwork_url && this.currentTrack.artwork_url.length > 0) {
             Image(this.currentTrack.artwork_url)
-              .width(44)
-              .height(44)
+              .width(42)
+              .height(42)
               .objectFit(ImageFit.Cover)
-              .borderRadius(ImmersiveLight.RADIUS_SMALL)
+              .borderRadius(8)
               .clip(true)
           } else {
             Column() {
               SymbolGlyph($r('sys.symbol.music_fill'))
-                .fontSize(20)
+                .fontSize(19)
                 .fontColor([ImmersiveLight.ACCENT_PRIMARY])
             }
-            .width(44)
-            .height(44)
+            .width(42)
+            .height(42)
             .justifyContent(FlexAlign.Center)
-            .backgroundColor(ImmersiveLight.SURFACE_TINT_LIGHT)
-            .borderRadius(ImmersiveLight.RADIUS_SMALL)
+            .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+            .borderRadius(8)
             .clip(true)
           }
 
@@ -61,21 +72,21 @@ export struct MiniPlayerBar {
                 .layoutWeight(1)
 
               if (this.currentSource !== null) {
-                Text(
-                  this.currentSource.fallback_used
-                    ? `FB · ${ImmersiveLight.qualityShortBadge(this.currentSource.quality)}`
-                    : ImmersiveLight.qualityShortBadge(this.currentSource.quality)
-                )
+                Text(this.badgeText(this.currentSource))
                   .fontSize(10)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(
-                    this.currentSource.fallback_used ? '#B45309' : ImmersiveLight.ACCENT_PRIMARY
+                    this.currentSource.fallback_used
+                      ? ImmersiveLight.BADGE_WARN_TEXT
+                      : ImmersiveLight.ACCENT_PRIMARY
                   )
                   .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                   .backgroundColor(
-                    this.currentSource.fallback_used ? '#FEF3C7' : ImmersiveLight.SURFACE_TINT_LIGHT
+                    this.currentSource.fallback_used
+                      ? ImmersiveLight.BADGE_WARN_BG
+                      : ImmersiveLight.ACCENT_SOFT
                   )
-                  .borderRadius(8)
+                  .borderRadius(6)
               }
             }
             .width('100%')
@@ -92,57 +103,58 @@ export struct MiniPlayerBar {
           Button({ type: ButtonType.Circle }) {
             if (this.isBuffering) {
               LoadingProgress()
-                .width(20)
-                .height(20)
+                .width(18)
+                .height(18)
                 .color(ImmersiveLight.ACCENT_PRIMARY)
             } else {
               SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill'))
-                .fontSize(20)
+                .fontSize(19)
                 .fontColor([ImmersiveLight.TEXT_PRIMARY])
             }
           }
-          .width(38)
-          .height(38)
-          .backgroundColor('#14000000')
+          .width(36)
+          .height(36)
+          .backgroundColor(ImmersiveLight.SURFACE_CARD)
           .onClick(() => {
             WhaleStore.get().togglePlayPause();
           })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.forward_end_fill'))
-              .fontSize(18)
+              .fontSize(17)
               .fontColor([ImmersiveLight.TEXT_PRIMARY])
           }
-          .width(36)
-          .height(36)
+          .width(34)
+          .height(34)
           .backgroundColor(Color.Transparent)
           .onClick(() => {
             WhaleStore.get().playNext();
           })
         }
         .width('100%')
-        .padding({ left: 10, right: 10, top: 8, bottom: 10 })
+        .padding({ left: 10, right: 8, top: 8, bottom: 10 })
 
-        // Subtle bottom progress hairline inside the capsule
+        // 底部播放进度细线
         Row() {
           Row()
             .width(`${(this.progressRatio() * 100).toFixed(1)}%`)
-            .height(2.5)
+            .height(2)
             .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-            .borderRadius(2)
+            .borderRadius(1)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, bottom: 2 })
+        .padding({ left: 14, right: 14, bottom: 2 })
       }
       .width('100%')
       .constraintSize({ maxWidth: 680 })
-      .backgroundColor('#E6FFFFFF')
+      .backgroundColor(ImmersiveLight.SURFACE_FLOATING)
       .systemMaterial(ImmersiveLight.createThinMaterial(true))
-      .borderRadius(ImmersiveLight.RADIUS_PILL)
+      .borderRadius(16)
+      .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
       .clip(true)
-      .shadow({ radius: 22, color: '#1F0F172A', offsetY: 8 })
+      .shadow({ radius: 18, color: '#24000000', offsetY: 6 })
       .translate({ x: this.dragOffsetX })
-      .scale({ x: this.pressed ? 0.98 : 1, y: this.pressed ? 0.98 : 1 })
+      .scale({ x: this.pressed ? 0.985 : 1, y: this.pressed ? 0.985 : 1 })
       .animation({ curve: ImmersiveLight.SPRING_GESTURE })
       .onTouch((ev: TouchEvent) => {
         if (ev.type === TouchType.Down) {
