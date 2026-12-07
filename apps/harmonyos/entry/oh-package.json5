@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "WhaleMusic HarmonyOS 7 Entry Module",
+  "main": "",
+  "author": "WhaleMusic",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "libwhale_ffi_ohos.so": "file:./src/main/cpp/types/libwhale_ffi_ohos"
+  }
+}

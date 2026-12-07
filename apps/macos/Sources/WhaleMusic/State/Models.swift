@@ -1,0 +1,278 @@
+import Foundation
+import SwiftUI
+import WhaleCoreBindings
+
+/// Top-level navigation tabs unified across macOS, Android, and HarmonyOS.
+enum AppTab: String, CaseIterable, Identifiable {
+    case discover
+    case search
+    case library
+    case downloads
+    case plugins
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .discover: return "发现"
+        case .search: return "搜索"
+        case .library: return "我的曲库"
+        case .downloads: return "下载管理"
+        case .plugins: return "音源中心"
+        case .settings: return "设置"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .discover: return "sparkles.rectangle.stack"
+        case .search: return "magnifyingglass"
+        case .library: return "music.note.list"
+        case .downloads: return "arrow.down.circle"
+        case .plugins: return "puzzlepiece.extension"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+/// Queue advancement modes supported by the playback engine.
+enum LoopMode: String, CaseIterable, Identifiable {
+    case sequential
+    case repeatOne
+    case shuffle
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sequential: return "列表循环"
+        case .repeatOne: return "单曲循环"
+        case .shuffle: return "随机播放"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .sequential: return "repeat"
+        case .repeatOne: return "repeat.1"
+        case .shuffle: return "shuffle"
+        }
+    }
+
+    func next() -> LoopMode {
+        switch self {
+        case .sequential: return .repeatOne
+        case .repeatOne: return .shuffle
+        case .shuffle: return .sequential
+        }
+    }
+}
+
+/// Binary-search lyric indexing helper kept pure so tests and the 100ms observer share exact semantics.
+public enum LyricTimeIndex {
+    /// Returns the index of the latest lyric line whose `timeMs <= currentTimeMs`,
+    /// or `nil` when `lines` is empty or playback hasn't reached the first timestamp.
+    public static func activeLineIndex(in lines: [FfiLyricLine], atTimeMs timeMs: UInt64) -> Int? {
+        guard !lines.isEmpty else { return nil }
+        if timeMs < lines[0].timeMs { return nil }
+
+        var low = 0
+        var high = lines.count - 1
+        var answer = 0
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if lines[mid].timeMs <= timeMs {
+                answer = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return answer
+    }
+}
+
+/// Formatting and display helpers for FFI models.
+enum WhaleFormat {
+    static func duration(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--:--" }
+        let total = Int(seconds.rounded(.down))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    static func bytes(_ count: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: count), countStyle: .file)
+    }
+
+    static func speed(_ bps: UInt64) -> String {
+        guard bps > 0 else { return "0 B/s" }
+        return "\(ByteCountFormatter.string(fromByteCount: Int64(clamping: bps), countStyle: .file))/s"
+    }
+
+    static func timestamp(_ ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+}
+
+extension FfiAudioQuality: CaseIterable, Identifiable {
+    public static var allCases: [FfiAudioQuality] { [.low, .standard, .high, .super] }
+    public var id: String { rawKey }
+
+    var rawKey: String {
+        switch self {
+        case .low: return "low"
+        case .standard: return "standard"
+        case .high: return "high"
+        case .super: return "super"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .low: return "流畅 (128k)"
+        case .standard: return "标准 (192k)"
+        case .high: return "极高 (320k)"
+        case .super: return "无损 (FLAC)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .low: return "流畅"
+        case .standard: return "标准"
+        case .high: return "极高"
+        case .super: return "无损"
+        }
+    }
+}
+
+extension FfiFallbackPolicy: CaseIterable, Identifiable {
+    public static var allCases: [FfiFallbackPolicy] { [.sameSourceQualityFirst, .losslessOverOriginal] }
+    public var id: String {
+        switch self {
+        case .sameSourceQualityFirst: return "sameSourceQualityFirst"
+        case .losslessOverOriginal: return "losslessOverOriginal"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .sameSourceQualityFirst: return "同源音质优先（原源逐级降级后再跨源）"
+        case .losslessOverOriginal: return "无损优先于原源（缺无损先跨源匹配）"
+        }
+    }
+}
+
+extension FfiSearchType: CaseIterable, Identifiable {
+    public static var allCases: [FfiSearchType] { [.music, .artist, .album, .sheet] }
+    public var id: String { rawKey }
+
+    var rawKey: String {
+        switch self {
+        case .music: return "music"
+        case .artist: return "artist"
+        case .album: return "album"
+        case .sheet: return "sheet"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .music: return "单曲"
+        case .artist: return "歌手"
+        case .album: return "专辑"
+        case .sheet: return "歌单"
+        }
+    }
+}
+
+extension FfiDownloadState {
+    var displayName: String {
+        switch self {
+        case .pending: return "等待中"
+        case .downloading: return "下载中"
+        case .paused: return "已暂停"
+        case .completed: return "已完成"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .pending: return .secondary
+        case .downloading: return .accentColor
+        case .paused: return .orange
+        case .completed: return .green
+        case .failed: return .red
+        case .cancelled: return .gray
+        }
+    }
+}
+
+extension FfiTrack: Identifiable {
+    public var id: String { uid }
+}
+
+extension FfiPlaylist: Identifiable {}
+extension FfiDownloadTask: Identifiable {}
+extension FfiPluginMeta: Identifiable {}
+extension FfiSubscription: Identifiable {}
+extension FfiLocalTrack: Identifiable {}
+extension FfiRecommendTag: Identifiable {}
+
+extension FfiMusicSheet: Identifiable {
+    public var id: String { "\(pluginId)::\(rawId)" }
+}
+
+extension FfiTopListItem: Identifiable {
+    public var id: String { "\(pluginId)::\(rawId)" }
+}
+
+extension FfiTopListGroup: Identifiable {
+    public var id: String { title }
+}
+
+extension FfiArtistItem: Identifiable {
+    public var id: String { "\(pluginId)::\(rawId)" }
+}
+
+extension FfiAlbumItem: Identifiable {
+    public var id: String { "\(pluginId)::\(rawId)" }
+}
+
+extension FfiPluginLogEntry: Identifiable {
+    public var id: String { "\(timestampMs)-\(pluginId)-\(level)-\(message.hashValue)" }
+}
+
+extension FfiLocalTrack {
+    /// Adapts a scanned local file into a playable `FfiTrack` so it participates uniformly
+    /// in the playback queue, favorites, playlists, and Now Playing UI.
+    func asFfiTrack() -> FfiTrack {
+        FfiTrack(
+            uid: "local::\(id)",
+            pluginId: "local",
+            rawId: filePath,
+            title: title,
+            artist: artist,
+            album: album,
+            durationSec: durationSec,
+            artworkUrl: nil,
+            extraJson: "{\"localPath\":\(jsonEscaped(filePath))}"
+        )
+    }
+}
+
+private func jsonEscaped(_ string: String) -> String {
+    guard let data = try? JSONEncoder().encode(string),
+          let encoded = String(data: data, encoding: .utf8) else {
+        return "\"\""
+    }
+    return encoded
+}

@@ -1,0 +1,13 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "whalemusic",
+  "version": "1.0.0",
+  "description": "WhaleMusic native HarmonyOS 7 client powered by Rust whale_core",
+  "main": "",
+  "author": "WhaleMusic",
+  "license": "Apache-2.0",
+  "dependencies": {
+  },
+  "devDependencies": {
+  }
+}

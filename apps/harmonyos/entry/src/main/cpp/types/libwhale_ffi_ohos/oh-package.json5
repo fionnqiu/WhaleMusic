@@ -1,0 +1,6 @@
+{
+  "name": "libwhale_ffi_ohos.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Native N-API bindings for WhaleMusic Rust core engine"
+}

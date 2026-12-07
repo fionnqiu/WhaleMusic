@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "WhaleMusic HarmonyOS 7 Music Client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "WhaleMusic main audio player and music discovery ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "WhaleMusic"
+    },
+    {
+      "name": "perm_internet_reason",
+      "value": "Fetch plugin catalogs, stream online music, and perform LAN sync"
+    },
+    {
+      "name": "perm_bg_reason",
+      "value": "Continue audio playback smoothly in the background"
+    },
+    {
+      "name": "perm_wifi_reason",
+      "value": "Discover local Wi-Fi IP address for LAN P2P sync"
+    }
+  ]
+}
