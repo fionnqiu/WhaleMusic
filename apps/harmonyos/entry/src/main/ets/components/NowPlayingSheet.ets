@@ -124,7 +124,7 @@ export struct NowPlayingSheet {
   PlaylistAddMenu() {
     Menu() {
       if (this.playlists.length === 0) {
-        MenuItem({ content: '暂无歌单（请先在「曲库」创建）' })
+        MenuItem({ content: '暂无歌单（请先在「我的」创建）' })
       } else {
         ForEach(this.playlists, (pl: Playlist) => {
           MenuItem({ content: pl.name })
@@ -185,7 +185,7 @@ export struct NowPlayingSheet {
               .height(30)
               .fontSize(12)
               .fontColor('#FFFFFF')
-              .backgroundColor(!this.showLyricsTab && !this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
+              .backgroundColor(!this.showLyricsTab && !this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
               .onClick(() => {
                 this.showLyricsTab = false;
                 this.showQueuePanel = false;
@@ -194,7 +194,7 @@ export struct NowPlayingSheet {
               .height(30)
               .fontSize(12)
               .fontColor('#FFFFFF')
-              .backgroundColor(this.showLyricsTab && !this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
+              .backgroundColor(this.showLyricsTab && !this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
               .onClick(() => {
                 this.showLyricsTab = true;
                 this.showQueuePanel = false;
@@ -204,7 +204,7 @@ export struct NowPlayingSheet {
               .height(30)
               .fontSize(12)
               .fontColor('#FFFFFF')
-              .backgroundColor(this.showQueuePanel ? '#FF375F' : '#24FFFFFF')
+              .backgroundColor(this.showQueuePanel ? '#3B9EFF' : '#24FFFFFF')
               .onClick(() => {
                 this.showQueuePanel = !this.showQueuePanel;
               })
@@ -230,13 +230,13 @@ export struct NowPlayingSheet {
                 Row({ space: 10 }) {
                   Text(`${index + 1}`)
                     .fontSize(12)
-                    .fontColor(index === this.queueIndex ? '#FF375F' : '#99FFFFFF')
+                    .fontColor(index === this.queueIndex ? '#3B9EFF' : '#99FFFFFF')
                     .width(24)
                   Column({ space: 2 }) {
                     Text(item.title)
                       .fontSize(14)
                       .fontWeight(index === this.queueIndex ? FontWeight.Bold : FontWeight.Medium)
-                      .fontColor(index === this.queueIndex ? '#FF375F' : '#FFFFFF')
+                      .fontColor(index === this.queueIndex ? '#3B9EFF' : '#FFFFFF')
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(`${item.artist} · ${item.plugin_id}`)
@@ -249,7 +249,7 @@ export struct NowPlayingSheet {
                 }
                 .width('100%')
                 .padding(12)
-                .backgroundColor(index === this.queueIndex ? '#2BFF375F' : '#18FFFFFF')
+                .backgroundColor(index === this.queueIndex ? '#2E3B9EFF' : '#18FFFFFF')
                 .borderRadius(14)
                 .onClick(() => {
                   WhaleStore.get().playTrack(item, this.queue);
@@ -373,7 +373,7 @@ export struct NowPlayingSheet {
                 Text(
                   this.currentTrack?.album
                     ? `${this.currentTrack.artist} — ${this.currentTrack.album}`
-                    : (this.currentTrack?.artist ?? '从发现或搜索页选择一首歌曲')
+                    : (this.currentTrack?.artist ?? '从首页或搜索选择一首歌曲')
                 )
                   .fontSize(15)
                   .fontColor('#B8FFFFFF')
@@ -386,7 +386,7 @@ export struct NowPlayingSheet {
               Button({ type: ButtonType.Circle }) {
                 SymbolGlyph(this.isFavorite() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
                   .fontSize(21)
-                  .fontColor([this.isFavorite() ? '#FF375F' : '#FFFFFF'])
+                  .fontColor([this.isFavorite() ? '#F43F5E' : '#FFFFFF'])
               }
               .width(38)
               .height(38)
@@ -536,7 +536,7 @@ export struct NowPlayingSheet {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.waveform'))
               .fontSize(18)
-              .fontColor([this.showLyricsTab ? '#FF375F' : '#D9FFFFFF'])
+              .fontColor([this.showLyricsTab ? '#3B9EFF' : '#D9FFFFFF'])
           }
           .width(38)
           .height(38)

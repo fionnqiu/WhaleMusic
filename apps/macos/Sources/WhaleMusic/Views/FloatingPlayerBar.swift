@@ -32,8 +32,8 @@ struct FloatingPlayerBar: View {
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
-                                        .background(Color.accentColor.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(Color.accentColor)
+                                        .background(WhaleTheme.accentSoft, in: Capsule())
+                                        .foregroundStyle(WhaleTheme.accentColor)
                                 }
                             }
 
@@ -73,11 +73,12 @@ struct FloatingPlayerBar: View {
                                     .controlSize(.small)
                             } else {
                                 Image(systemName: appState.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.title3)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
                             }
                         }
-                        .frame(width: 30, height: 30)
-                        .background(Color.accentColor.opacity(0.2), in: Circle())
+                        .frame(width: 32, height: 32)
+                        .background(WhaleTheme.accentColor, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(appState.currentTrack == nil && appState.queue.isEmpty)

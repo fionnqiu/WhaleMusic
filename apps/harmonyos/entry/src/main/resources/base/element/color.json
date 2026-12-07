@@ -10,11 +10,11 @@
     },
     {
       "name": "surface_elevated",
-      "value": "#F5F5F7"
+      "value": "#F5F7FA"
     },
     {
       "name": "surface_card",
-      "value": "#F2F2F7"
+      "value": "#F2F5FA"
     },
     {
       "name": "surface_floating",
@@ -22,31 +22,47 @@
     },
     {
       "name": "surface_input",
-      "value": "#EFEFF4"
+      "value": "#ECF0F6"
     },
     {
       "name": "text_primary",
-      "value": "#111111"
+      "value": "#111827"
     },
     {
       "name": "text_secondary",
-      "value": "#6E6E73"
+      "value": "#5B6472"
     },
     {
       "name": "text_muted",
-      "value": "#8E8E93"
+      "value": "#8E96A4"
     },
     {
       "name": "divider",
-      "value": "#18000000"
+      "value": "#140F172A"
     },
     {
       "name": "accent_primary",
-      "value": "#FA243C"
+      "value": "#0A66FF"
     },
     {
       "name": "accent_soft",
-      "value": "#14FA243C"
+      "value": "#1F0A66FF"
+    },
+    {
+      "name": "card_rose_soft",
+      "value": "#1AF43F5E"
+    },
+    {
+      "name": "card_teal_soft",
+      "value": "#1A0EA5E9"
+    },
+    {
+      "name": "card_amber_soft",
+      "value": "#1AF59E0B"
+    },
+    {
+      "name": "card_emerald_soft",
+      "value": "#1A10B981"
     },
     {
       "name": "badge_warn_bg",

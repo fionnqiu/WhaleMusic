@@ -69,12 +69,16 @@ if [ "$PACKAGE_DMG" -eq 1 ]; then
   rm -rf "$APP_BUNDLE" "$MACOS_DIR/build/WhaleMusic.dmg"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
   cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/WhaleMusic"
+  if [ -f "$MACOS_DIR/Resources/AppIcon.icns" ]; then
+    cp "$MACOS_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  fi
   cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>WhaleMusic</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>app.whalemusic.macos</string>
   <key>CFBundleName</key><string>WhaleMusic</string>
   <key>CFBundlePackageType</key><string>APPL</string>

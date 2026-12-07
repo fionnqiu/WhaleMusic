@@ -82,14 +82,15 @@ struct DiscoverView: View {
     }
 
     private var emptyPluginsCard: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
+            WhaleAppIconView(size: 64)
             ContentUnavailableView(
                 "尚未启用任何音源",
                 systemImage: "puzzlepiece.extension",
-                description: Text("WhaleMusic 为纯工具空壳，请前往「音源中心」导入兼容 MusicFree 协议的 .js 音源或订阅链接。")
+                description: Text("WhaleMusic 为纯工具空壳，请前往「设置 › 音源中心」导入兼容 MusicFree 协议的 .js 音源或订阅链接。")
             )
-            Button("前往音源中心") {
-                appState.selectedTab = .plugins
+            Button("前往设置与音源") {
+                appState.openSettings(tab: .plugins)
             }
             .buttonStyle(.borderedProminent)
         }
@@ -231,8 +232,8 @@ struct DiscoverView: View {
         .font(.caption.weight(selected ? .semibold : .regular))
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06), in: Capsule())
-        .foregroundStyle(selected ? Color.accentColor : .primary)
+        .background(selected ? WhaleTheme.accentSoft : Color.primary.opacity(0.06), in: Capsule())
+        .foregroundStyle(selected ? WhaleTheme.accentColor : .primary)
     }
 
     private func sheetDetailModal(_ sheet: FfiMusicSheet) -> some View {

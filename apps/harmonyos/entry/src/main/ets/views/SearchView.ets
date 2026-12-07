@@ -14,7 +14,8 @@ import { TrackRow } from '../components/TrackRow';
 import { SheetNavParam } from '../components/SheetDetailView';
 
 /**
- * Apple Music 风格搜索页：支持单曲、歌手、专辑、歌单四维检索与音源切换。
+ * 搜索结果视图（支持作为首页顶部搜索栏形变展开后的嵌入式结果面板使用）：
+ * 支持单曲、歌手、专辑、歌单四维检索与多音源切换。
  */
 @Component
 export struct SearchView {
@@ -22,6 +23,11 @@ export struct SearchView {
   @StorageLink('wm_activePluginId') activePluginId: string = '';
   @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
   @Consume('navPathStack') navPathStack: NavPathStack;
+
+  // 嵌入「首页」形变搜索框时由父级接管顶部输入框，避免页面出现双搜索栏
+  @Prop embedded: boolean = false;
+  @Prop @Watch('onExternalQueryChanged') externalQuery: string = '';
+  @Prop @Watch('onExternalSubmitChanged') submitTick: number = 0;
 
   @State private query: string = '';
   @State private searchType: SearchType = 'music';
@@ -35,6 +41,29 @@ export struct SearchView {
   @State private artists: ArtistItem[] = [];
   @State private albums: AlbumItem[] = [];
   @State private sheets: MusicSheet[] = [];
+
+  aboutToAppear(): void {
+    if (this.externalQuery.length > 0) {
+      this.query = this.externalQuery;
+    }
+  }
+
+  onExternalQueryChanged(): void {
+    this.query = this.externalQuery;
+    if (this.externalQuery.trim().length === 0) {
+      this.tracks = [];
+      this.artists = [];
+      this.albums = [];
+      this.sheets = [];
+      this.errorMsg = '';
+    }
+  }
+
+  onExternalSubmitChanged(): void {
+    if (this.submitTick > 0 && this.query.trim().length > 0) {
+      this.runSearch(true);
+    }
+  }
 
   private enabledPlugins(): PluginMeta[] {
     return this.plugins.filter((p) => p.enabled);
@@ -55,8 +84,17 @@ export struct SearchView {
 
   private async runSearch(reset: boolean): Promise<void> {
     const trimmed = this.query.trim();
-    if (trimmed.length === 0 || this.activePluginId.length === 0) {
+    if (trimmed.length === 0) {
       return;
+    }
+    if (this.activePluginId.length === 0) {
+      const firstEnabled = this.enabledPlugins()[0];
+      if (firstEnabled !== undefined) {
+        this.activePluginId = firstEnabled.id;
+      } else {
+        this.errorMsg = '请先在「我的 › 设置」中安装并启用音源';
+        return;
+      }
     }
     const targetPage = reset ? 1 : this.page + 1;
     this.loading = true;
@@ -103,16 +141,18 @@ export struct SearchView {
   build() {
     Column({ space: 10 }) {
       Column({ space: 10 }) {
-        Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
-          .searchButton('搜索')
-          .height(42)
-          .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-          .onChange((val: string) => {
-            this.query = val;
-          })
-          .onSubmit(() => {
-            this.runSearch(true);
-          })
+        if (!this.embedded) {
+          Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
+            .searchButton('搜索')
+            .height(42)
+            .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+            .onChange((val: string) => {
+              this.query = val;
+            })
+            .onSubmit(() => {
+              this.runSearch(true);
+            })
+        }
 
         if (this.enabledPlugins().length > 0) {
           Scroll() {
@@ -125,6 +165,7 @@ export struct SearchView {
                   .backgroundColor(
                     this.activePluginId === p.id ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
                   )
+                  .animation({ curve: ImmersiveLight.SPRING_GESTURE })
                   .onClick(() => {
                     this.activePluginId = p.id;
                     if (this.query.trim().length > 0) {
@@ -142,13 +183,14 @@ export struct SearchView {
         Row({ space: 8 }) {
           ForEach(['music', 'artist', 'album', 'sheet'] as SearchType[], (st: SearchType) => {
             Button(this.typeLabel(st))
-              .height(30)
+              .height(32)
               .fontSize(12)
               .layoutWeight(1)
               .fontColor(this.searchType === st ? '#FFFFFF' : ImmersiveLight.TEXT_SECONDARY)
               .backgroundColor(
                 this.searchType === st ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.SURFACE_CARD
               )
+              .animation({ curve: ImmersiveLight.SPRING_GESTURE })
               .onClick(() => {
                 this.searchType = st;
                 if (this.query.trim().length > 0) {
@@ -159,7 +201,7 @@ export struct SearchView {
         }
         .width('100%')
       }
-      .padding({ left: 16, right: 16, top: 8 })
+      .padding({ left: 16, right: 16, top: 4 })
 
       if (this.toastMsg.length > 0) {
         Text(this.toastMsg)
@@ -170,7 +212,7 @@ export struct SearchView {
       if (this.errorMsg.length > 0) {
         Text(this.errorMsg)
           .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+          .fontColor(ImmersiveLight.ACCENT_ROSE)
           .padding({ left: 16, right: 16 })
       }
 
@@ -192,15 +234,17 @@ export struct SearchView {
         Column({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(40)
-            .fontColor([ImmersiveLight.TEXT_MUTED])
-          Text(this.enabledPlugins().length === 0 ? '请先在「音源」页面安装或启用音源' : '输入关键词开始搜索')
+            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+          Text(this.enabledPlugins().length === 0 ? '请先在「我的 › 设置」中安装或启用音源' : '输入关键词后按回车开始全源检索')
             .fontSize(14)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
+            .textAlign(TextAlign.Center)
+            .padding({ left: 24, right: 24 })
         }
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
       } else {
-        List({ space: 4 }) {
+        List({ space: 6 }) {
           if (this.searchType === 'music') {
             ForEach(this.tracks, (track: Track) => {
               ListItem() {

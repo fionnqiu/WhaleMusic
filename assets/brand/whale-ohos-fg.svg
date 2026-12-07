@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <g transform="translate(224, 224) scale(9)" color="#FFFFFF">
+    <path d="M32 50C32 42.5 29.5 36.2 24.5 31.8C19.8 27.6 12.2 26.2 9 20.5C7.4 17.6 8.8 14.5 11.8 15.1C18.5 16.5 24.5 21.8 29.2 28.4C30.3 30 31.3 31.6 32 33.4C32.7 31.6 33.7 30 34.8 28.4C39.5 21.8 45.5 16.5 52.2 15.1C55.2 14.5 56.6 17.6 55 20.5C51.8 26.2 44.2 27.6 39.5 31.8C34.5 36.2 32 42.5 32 50Z" fill="currentColor"/>
+    <rect x="29.5" y="10" width="5" height="16" rx="2.5" fill="currentColor"/>
+    <rect x="21" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
+    <rect x="38.6" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
+  </g>
+</svg>

@@ -1,22 +1,21 @@
-import { common } from '@kit.AbilityKit';
 import {
   DownloadTask,
   LocalTrack,
   Playlist,
-  PluginMeta,
   Track,
   WhaleCoreBridge
 } from '../bridge/WhaleCoreBridge';
 import { ImmersiveLight } from '../theme/ImmersiveLight';
-import { WhaleStore } from '../state/WhaleStore';
-import { HarmonyFilePicker } from '../storage/HarmonyFilePicker';
-import { TrackRow } from '../components/TrackRow';
+import { AppBreakpoint } from '../entryability/EntryAbility';
 import { SheetNavParam } from '../components/SheetDetailView';
+import { LibraryCategoryParam, LibraryCategoryType } from './LibraryCategoryView';
+import { SettingsNavParam } from './SettingsView';
 
 /**
- * Apple Music 风格「资料库 / 曲库」视图：
- * - 顶部标志性分类入口行（我喜欢的歌曲、歌单、本地音乐、最近播放、下载管理）
- * - 分段详情：支持播放、创建/导入外部歌单、导入/扫描本地音频
+ * 「我的」一级主页面（全卡片化二级内容布局 + 右上角设置入口）：
+ * - 遵守用户要求：所有二级内容（我喜欢的音乐、自建与导入歌单、最近播放、本地音乐、已下载与下载队列）
+ *   全部采用视觉卡片展示，彻底取代传统列表菜单行。
+ * - 右上角放置独立「设置」胶囊按钮，推入整合了音源配置的设置二级页。
  */
 @Component
 export struct LibraryView {
@@ -25,16 +24,42 @@ export struct LibraryView {
   @StorageProp('wm_history') history: Track[] = [];
   @StorageProp('wm_localTracks') localTracks: LocalTrack[] = [];
   @StorageProp('wm_downloads') downloads: DownloadTask[] = [];
-  @StorageProp('wm_scanStatus') scanStatus: string = '';
-  @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
-  @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
-  @StorageProp('wm_activePluginId') activePluginId: string = '';
+  @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @Consume('navPathStack') navPathStack: NavPathStack;
 
-  @State private segment: number = 0; // 0: 我喜欢, 1: 歌单, 2: 最近播放, 3: 本地音乐
-  @State private newPlaylistName: string = '';
-  @State private importSheetUrl: string = '';
+  @State private pressedKey: string = '';
   @State private statusMsg: string = '';
+
+  private gridColumnsTemplate(): string {
+    if (this.breakpoint === 'lg') {
+      return '1fr 1fr 1fr 1fr';
+    }
+    if (this.breakpoint === 'md') {
+      return '1fr 1fr 1fr';
+    }
+    return '1fr 1fr';
+  }
+
+  private activeDownloadCount(): number {
+    return this.downloads.filter((t) => t.state === 'downloading' || t.state === 'pending').length;
+  }
+
+  private completedDownloadCount(): number {
+    return this.downloads.filter((t) => t.state === 'completed').length;
+  }
+
+  private downloadsSubtitle(): string {
+    const active = this.activeDownloadCount();
+    if (active > 0) {
+      return `${active} 首正在下载`;
+    }
+    return `已保存 ${this.completedDownloadCount()} 首`;
+  }
+
+  private openCategory(category: LibraryCategoryType, title: string): void {
+    const param: LibraryCategoryParam = { category: category, title: title };
+    this.navPathStack.pushPath({ name: 'LibraryCategory', param: param });
+  }
 
   private async openPlaylist(pl: Playlist): Promise<void> {
     try {
@@ -60,405 +85,343 @@ export struct LibraryView {
     }
   }
 
-  private async handleImportAudio(): Promise<void> {
-    const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
-    const filesDir = AppStorage.get<string>('filesDir') ?? '';
-    try {
-      const stagedDir = await HarmonyFilePicker.pickAndStageAudioFiles(ctx, filesDir);
-      const scanned = await WhaleCoreBridge.scanLocalDirectory(stagedDir);
-      await WhaleStore.get().refreshLocalTracks();
-      this.statusMsg = `已导入并扫描 ${scanned.length} 首本地歌曲`;
-    } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  private async handleRescanSandbox(): Promise<void> {
-    const filesDir = AppStorage.get<string>('filesDir') ?? '';
-    const localDir = HarmonyFilePicker.ensureSandboxDir(filesDir, 'LocalMusic');
-    try {
-      const scanned = await WhaleCoreBridge.scanLocalDirectory(localDir);
-      await WhaleStore.get().refreshLocalTracks();
-      this.statusMsg = `已重新扫描本地目录：共 ${scanned.length} 首`;
-    } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
-    }
-  }
-
   @Builder
-  CategoryRow(icon: Resource, title: string, countText: string, segIdx: number, isDownloads: boolean = false) {
-    Column() {
-      Row({ space: 14 }) {
-        SymbolGlyph(icon)
-          .fontSize(20)
-          .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-        Text(title)
-          .fontSize(16)
-          .fontWeight(!isDownloads && this.segment === segIdx ? FontWeight.Bold : FontWeight.Regular)
-          .fontColor(!isDownloads && this.segment === segIdx ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_PRIMARY)
-          .layoutWeight(1)
-        Text(countText)
-          .fontSize(13)
-          .fontColor(ImmersiveLight.TEXT_MUTED)
+  HubCard(
+    cardKey: string,
+    icon: Resource,
+    iconTint: string | Resource,
+    badgeBg: Resource,
+    title: string,
+    subtitle: string,
+    onAction: () => void
+  ) {
+    Column({ space: 14 }) {
+      Row() {
+        Column() {
+          SymbolGlyph(icon)
+            .fontSize(20)
+            .fontColor([iconTint])
+        }
+        .width(42)
+        .height(42)
+        .borderRadius(12)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(badgeBg)
+
+        Blank()
+
         SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(14)
           .fontColor([ImmersiveLight.TEXT_MUTED])
       }
       .width('100%')
-      .height(48)
-      .padding({ left: 16, right: 16 })
 
-      Divider()
-        .color(ImmersiveLight.DIVIDER)
-        .strokeWidth(0.5)
-        .margin({ left: 50, right: 16 })
-    }
-    .onClick(() => {
-      if (isDownloads) {
-        this.navPathStack.pushPath({ name: 'Downloads' });
-      } else {
-        this.segment = segIdx;
+      Column({ space: 3 }) {
+        Text(title)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ImmersiveLight.TEXT_PRIMARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(subtitle)
+          .fontSize(12)
+          .fontColor(ImmersiveLight.TEXT_SECONDARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(ImmersiveLight.SURFACE_CARD)
+    .borderRadius(ImmersiveLight.RADIUS_CARD)
+    .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
+    .clip(true)
+    .scale({
+      x: this.pressedKey === cardKey ? 0.96 : 1,
+      y: this.pressedKey === cardKey ? 0.96 : 1
+    })
+    .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+    .onTouch((ev: TouchEvent) => {
+      if (ev.type === TouchType.Down) {
+        this.pressedKey = cardKey;
+      } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+        this.pressedKey = '';
+      }
+    })
+    .onClick(() => {
+      onAction();
     })
   }
 
   build() {
-    Column({ space: 8 }) {
-      // Apple Music 曲库顶部导航列表
-      Column() {
-        this.CategoryRow($r('sys.symbol.heart_fill'), '我喜欢的音乐', `${this.favorites.length}`, 0)
-        this.CategoryRow($r('sys.symbol.music_note_list'), '自建与导入歌单', `${this.playlists.length}`, 1)
-        this.CategoryRow($r('sys.symbol.clock'), '最近播放', `${this.history.length}`, 2)
-        this.CategoryRow($r('sys.symbol.folder'), '本地音乐', `${this.localTracks.length}`, 3)
-        this.CategoryRow($r('sys.symbol.circle_and_arrow_down_fill'), '已下载与下载队列', `${this.downloads.length}`, -1, true)
+    Column() {
+      // 顶栏：大标题「我的」+ 右上角「设置（含音源）」入口
+      Row() {
+        Text('我的')
+          .fontSize(26)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ImmersiveLight.TEXT_PRIMARY)
+
+        Blank()
+
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.gearshape'))
+            .fontSize(17)
+            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+          Text('设置')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+        }
+        .height(36)
+        .padding({ left: 13, right: 14 })
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
+        .systemMaterial(ImmersiveLight.createUltraThinMaterial())
+        .borderRadius(18)
+        .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
+        .scale({
+          x: this.pressedKey === 'settings' ? 0.94 : 1,
+          y: this.pressedKey === 'settings' ? 0.94 : 1
+        })
+        .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+        .onTouch((ev: TouchEvent) => {
+          if (ev.type === TouchType.Down) {
+            this.pressedKey = 'settings';
+          } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+            this.pressedKey = '';
+          }
+        })
+        .onClick(() => {
+          const param: SettingsNavParam = { initialTab: 0 };
+          this.navPathStack.pushPath({ name: 'Settings', param: param });
+        })
       }
       .width('100%')
-      .backgroundColor(ImmersiveLight.PAGE_BG)
+      .height(54)
+      .padding({ left: 16, right: 16 })
+      .backgroundColor(ImmersiveLight.SURFACE_FLOATING)
+      .systemMaterial(ImmersiveLight.createUltraThinMaterial())
 
-      if (this.statusMsg.length > 0) {
-        Text(this.statusMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-          .padding({ left: 16, right: 16 })
-      }
-
-      if (this.segment === 0) {
-        List({ space: 4 }) {
-          if (this.favorites.length > 0) {
-            ListItem() {
-              Row() {
-                Text(`我喜欢 · ${this.favorites.length} 首`)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                Blank()
-                Button('播放全部')
-                  .height(30)
-                  .fontSize(12)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(() => {
-                    WhaleStore.get().playTrack(this.favorites[0], this.favorites);
-                  })
-              }
-              .width('100%')
-              .padding({ left: 6, right: 6, top: 6, bottom: 8 })
-            }
-          } else {
-            ListItem() {
-              Text('还没有收藏歌曲，点击歌曲右侧红心即可加入「我喜欢」。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(20)
-            }
+      Scroll() {
+        Column({ space: 20 }) {
+          if (this.statusMsg.length > 0) {
+            Text(this.statusMsg)
+              .fontSize(12)
+              .fontColor(ImmersiveLight.ACCENT_ROSE)
+              .padding({ left: 16, right: 16 })
           }
 
-          ForEach(this.favorites, (track: Track) => {
-            ListItem() {
-              TrackRow({
-                track: track,
-                isActive: this.currentTrack?.uid === track.uid,
-                onPlay: () => {
-                  WhaleStore.get().playTrack(track, this.favorites);
-                },
-                onNotify: (msg: string) => {
-                  this.statusMsg = msg;
+          // 二级曲库全卡片入口网格（无菜单行）
+          Grid() {
+            GridItem() {
+              this.HubCard(
+                'favorites',
+                $r('sys.symbol.heart_fill'),
+                ImmersiveLight.ACCENT_ROSE,
+                ImmersiveLight.CARD_ROSE_SOFT,
+                '我喜欢的音乐',
+                `${this.favorites.length} 首收藏`,
+                () => {
+                  this.openCategory('favorites', '我喜欢的音乐');
                 }
-              })
+              )
             }
-          }, (track: Track) => track.uid)
 
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 12, right: 12 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else if (this.segment === 1) {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 10 }) {
-              Row({ space: 8 }) {
-                TextInput({ text: this.newPlaylistName, placeholder: '输入新歌单名称' })
-                  .layoutWeight(1)
-                  .height(38)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.newPlaylistName = val;
-                  })
-                Button('新建')
-                  .height(38)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(async () => {
-                    const name = this.newPlaylistName.trim();
-                    if (name.length === 0) {
-                      return;
-                    }
-                    try {
-                      await WhaleCoreBridge.createPlaylist(name);
-                      this.newPlaylistName = '';
-                      await WhaleStore.get().refreshPlaylists();
-                      this.statusMsg = `已创建歌单「${name}」`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
-              }
-
-              Row({ space: 8 }) {
-                TextInput({ text: this.importSheetUrl, placeholder: '粘贴外部歌单链接或歌单 ID' })
-                  .layoutWeight(1)
-                  .height(38)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.importSheetUrl = val;
-                  })
-                Button('导入')
-                  .height(38)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .onClick(async () => {
-                    const targetPlugin = this.activePluginId.length > 0
-                      ? this.activePluginId
-                      : (this.plugins.find((p) => p.enabled)?.id ?? '');
-                    if (targetPlugin.length === 0 || this.importSheetUrl.trim().length === 0) {
-                      this.statusMsg = '请先启用至少一个音源并填写歌单链接';
-                      return;
-                    }
-                    try {
-                      const pl = await WhaleCoreBridge.importMusicSheet(
-                        targetPlugin,
-                        this.importSheetUrl.trim()
-                      );
-                      this.importSheetUrl = '';
-                      await WhaleStore.get().refreshPlaylists();
-                      this.statusMsg = `已导入歌单「${pl.title}」`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
-              }
+            GridItem() {
+              this.HubCard(
+                'playlists',
+                $r('sys.symbol.music_note_list'),
+                ImmersiveLight.ACCENT_PRIMARY,
+                ImmersiveLight.ACCENT_SOFT,
+                '自建与导入歌单',
+                `${this.playlists.length} 个歌单`,
+                () => {
+                  this.openCategory('playlists', '自建与导入歌单');
+                }
+              )
             }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
+
+            GridItem() {
+              this.HubCard(
+                'history',
+                $r('sys.symbol.clock'),
+                ImmersiveLight.ACCENT_AMBER,
+                ImmersiveLight.CARD_AMBER_SOFT,
+                '最近播放',
+                `${this.history.length} 首足迹`,
+                () => {
+                  this.openCategory('history', '最近播放');
+                }
+              )
+            }
+
+            GridItem() {
+              this.HubCard(
+                'local',
+                $r('sys.symbol.folder_fill'),
+                ImmersiveLight.ACCENT_CYAN,
+                ImmersiveLight.CARD_TEAL_SOFT,
+                '本地音乐',
+                `${this.localTracks.length} 首本地曲目`,
+                () => {
+                  this.openCategory('local', '本地音乐');
+                }
+              )
+            }
+
+            GridItem() {
+              this.HubCard(
+                'downloads',
+                $r('sys.symbol.circle_and_arrow_down_fill'),
+                ImmersiveLight.ACCENT_EMERALD,
+                ImmersiveLight.CARD_EMERALD_SOFT,
+                '已下载与队列',
+                this.downloadsSubtitle(),
+                () => {
+                  this.navPathStack.pushPath({ name: 'Downloads' });
+                }
+              )
+            }
           }
+          .columnsTemplate(this.gridColumnsTemplate())
+          .columnsGap(12)
+          .rowsGap(12)
+          .padding({ left: 16, right: 16, top: 10 })
 
-          ForEach(this.playlists, (pl: Playlist) => {
-            ListItem() {
-              Row({ space: 12 }) {
-                if (pl.cover_url && pl.cover_url.length > 0) {
-                  Image(pl.cover_url)
-                    .width(50)
-                    .height(50)
-                    .borderRadius(8)
-                    .objectFit(ImageFit.Cover)
-                    .clip(true)
-                } else {
-                  Column() {
-                    SymbolGlyph($r('sys.symbol.music_note_list'))
-                      .fontSize(22)
-                      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                  }
-                  .width(50)
-                  .height(50)
-                  .justifyContent(FlexAlign.Center)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .borderRadius(8)
-                }
-                Column({ space: 3 }) {
-                  Text(pl.name)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  Text(`共 ${pl.track_count} 首歌曲`)
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.trash'))
-                    .fontSize(15)
-                    .fontColor([ImmersiveLight.TEXT_SECONDARY])
-                }
-                .width(34)
-                .height(34)
-                .backgroundColor(Color.Transparent)
-                .onClick(async () => {
-                  await WhaleCoreBridge.deletePlaylist(pl.id);
-                  await WhaleStore.get().refreshPlaylists();
+          // 自建歌单快捷视觉卡片区
+          Column({ space: 12 }) {
+            Row() {
+              Text('我的歌单')
+                .fontSize(20)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(ImmersiveLight.TEXT_PRIMARY)
+              Blank()
+              Button('新建 / 导入')
+                .height(30)
+                .fontSize(12)
+                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                .onClick(() => {
+                  this.openCategory('playlists', '自建与导入歌单');
                 })
-              }
-              .width('100%')
-              .padding(12)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(14)
-              .onClick(() => {
-                this.openPlaylist(pl);
-              })
             }
-          }, (pl: Playlist) => pl.id)
+            .width('100%')
+            .padding({ left: 16, right: 16 })
 
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else if (this.segment === 2) {
-        List({ space: 4 }) {
-          if (this.history.length === 0) {
-            ListItem() {
-              Text('暂无播放记录。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(20)
-            }
-          }
-          ForEach(this.history, (track: Track, idx: number) => {
-            ListItem() {
-              TrackRow({
-                track: track,
-                isActive: this.currentTrack?.uid === track.uid,
-                onPlay: () => {
-                  WhaleStore.get().playTrack(track, this.history);
-                }
-              })
-            }
-          }, (track: Track, idx: number) => `${track.uid}_${idx}`)
-
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 12, right: 12 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 8 }) {
-              Row({ space: 10 }) {
-                Button('选择音频导入')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(() => {
-                    this.handleImportAudio();
-                  })
-                Button('重新扫描目录')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .onClick(() => {
-                    this.handleRescanSandbox();
-                  })
-              }
-              if (this.scanStatus.length > 0) {
-                Text(this.scanStatus)
-                  .fontSize(12)
-                  .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
-          }
-
-          if (this.localTracks.length === 0) {
-            ListItem() {
-              Text('暂无已索引的本地音频文件，点击上方按钮从系统文件导入。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(16)
-            }
-          }
-
-          ForEach(this.localTracks, (local: LocalTrack) => {
-            ListItem() {
-              Row({ space: 12 }) {
+            if (this.playlists.length === 0) {
+              Row({ space: 14 }) {
                 Column() {
-                  SymbolGlyph($r('sys.symbol.music_fill'))
-                    .fontSize(20)
+                  SymbolGlyph($r('sys.symbol.plus'))
+                    .fontSize(22)
                     .fontColor([ImmersiveLight.ACCENT_PRIMARY])
                 }
-                .width(44)
-                .height(44)
+                .width(52)
+                .height(52)
+                .borderRadius(14)
                 .justifyContent(FlexAlign.Center)
                 .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                .borderRadius(8)
 
-                Column({ space: 3 }) {
-                  Text(local.title)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
+                Column({ space: 4 }) {
+                  Text('创建你的第一张歌单')
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Bold)
                     .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    .maxLines(1)
-                  Text(`${local.artist} · ${local.format.toUpperCase()} · ${ImmersiveLight.formatBytes(local.file_size)}`)
+                  Text('支持自建离线歌单，或粘贴外部歌单链接一键导入')
                     .fontSize(12)
                     .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    .maxLines(1)
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                Text(ImmersiveLight.formatDurationSec(local.duration_sec))
-                  .fontSize(12)
-                  .fontColor(ImmersiveLight.TEXT_MUTED)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(15)
+                  .fontColor([ImmersiveLight.TEXT_MUTED])
               }
-              .width('100%')
-              .padding(12)
+              .padding(16)
+              .margin({ left: 16, right: 16 })
               .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(14)
+              .borderRadius(ImmersiveLight.RADIUS_CARD)
+              .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
               .onClick(() => {
-                WhaleStore.get().playLocalTrack(local, this.localTracks);
+                this.openCategory('playlists', '自建与导入歌单');
               })
-            }
-          }, (local: LocalTrack) => local.id)
+            } else {
+              Grid() {
+                ForEach(this.playlists, (pl: Playlist) => {
+                  GridItem() {
+                    Column({ space: 8 }) {
+                      if (pl.cover_url && pl.cover_url.length > 0) {
+                        Image(pl.cover_url)
+                          .width('100%')
+                          .aspectRatio(1.25)
+                          .borderRadius(12)
+                          .objectFit(ImageFit.Cover)
+                          .clip(true)
+                      } else {
+                        Column() {
+                          SymbolGlyph($r('sys.symbol.music_note_list'))
+                            .fontSize(30)
+                            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+                        }
+                        .width('100%')
+                        .aspectRatio(1.25)
+                        .borderRadius(12)
+                        .justifyContent(FlexAlign.Center)
+                        .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                      }
 
-          ListItem() {
-            Column().height(150)
+                      Column({ space: 2 }) {
+                        Text(pl.name)
+                          .fontSize(14)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(`共 ${pl.track_count} 首歌曲`)
+                          .fontSize(12)
+                          .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                      }
+                      .width('100%')
+                      .alignItems(HorizontalAlign.Start)
+                    }
+                    .padding(12)
+                    .backgroundColor(ImmersiveLight.SURFACE_CARD)
+                    .borderRadius(ImmersiveLight.RADIUS_CARD)
+                    .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
+                    .scale({
+                      x: this.pressedKey === `pl_${pl.id}` ? 0.96 : 1,
+                      y: this.pressedKey === `pl_${pl.id}` ? 0.96 : 1
+                    })
+                    .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+                    .onTouch((ev: TouchEvent) => {
+                      const key = `pl_${pl.id}`;
+                      if (ev.type === TouchType.Down) {
+                        this.pressedKey = key;
+                      } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+                        this.pressedKey = '';
+                      }
+                    })
+                    .onClick(() => {
+                      this.openPlaylist(pl);
+                    })
+                  }
+                }, (pl: Playlist) => `${pl.id}_${pl.track_count}`)
+              }
+              .columnsTemplate(this.gridColumnsTemplate())
+              .columnsGap(12)
+              .rowsGap(12)
+              .padding({ left: 16, right: 16 })
+            }
           }
+
+          Blank().height(165)
         }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
       }
+      .width('100%')
+      .layoutWeight(1)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .width('100%')
     .height('100%')

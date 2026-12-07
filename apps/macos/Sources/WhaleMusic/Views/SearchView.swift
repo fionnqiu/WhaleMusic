@@ -1,16 +1,17 @@
 import SwiftUI
 import WhaleCoreBindings
 
-/// Multi-source or single-plugin search view supporting music tracks, artists, albums, and sheets.
+/// Multi-source or single-plugin search view integrated globally across all macOS pages.
 struct SearchView: View {
     @Bindable var appState: AppState
+    var isGlobalOverlay: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             searchHeader
                 .padding(.horizontal, 24)
-                .padding(.top, 20)
+                .padding(.top, isGlobalOverlay ? 16 : 20)
                 .padding(.bottom, 14)
 
             Divider()
@@ -28,12 +29,16 @@ struct SearchView: View {
                 .padding(.bottom, 86)
             }
         }
-        .navigationTitle("搜索")
+        .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: appState.searchFieldFocusTrigger) { _, _ in
-            isSearchFocused = true
+            if !isGlobalOverlay {
+                isSearchFocused = true
+            }
         }
         .onAppear {
-            isSearchFocused = true
+            if !isGlobalOverlay {
+                isSearchFocused = true
+            }
         }
         .sheet(item: $appState.openedSheetDetail) { sheet in
             VStack(alignment: .leading, spacing: 14) {
@@ -61,34 +66,36 @@ struct SearchView: View {
 
     private var searchHeader: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索歌曲、歌手、专辑或歌单 (⌘F)…", text: $appState.searchQuery)
-                        .textFieldStyle(.plain)
-                        .focused($isSearchFocused)
-                        .onSubmit {
-                            Task { await appState.performSearch() }
+            if !isGlobalOverlay {
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("搜索歌曲、歌手、专辑或歌单 (⌘F)…", text: $appState.searchQuery)
+                            .textFieldStyle(.plain)
+                            .focused($isSearchFocused)
+                            .onSubmit {
+                                Task { await appState.performSearch() }
+                            }
+                        if !appState.searchQuery.isEmpty {
+                            Button(action: { appState.searchQuery = "" }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                    if !appState.searchQuery.isEmpty {
-                        Button(action: { appState.searchQuery = "" }) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .whaleGlassCapsule(interactive: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .whaleGlassCapsule(interactive: true)
 
-                Button("搜索") {
-                    Task { await appState.performSearch() }
+                    Button("搜索") {
+                        Task { await appState.performSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: [])
+                    .disabled(appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: [])
-                .disabled(appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             HStack(spacing: 12) {
@@ -99,6 +106,11 @@ struct SearchView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 260)
+                .onChange(of: appState.searchType) { _, _ in
+                    if !appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await appState.performSearch() }
+                    }
+                }
 
                 Spacer()
 
@@ -108,7 +120,22 @@ struct SearchView: View {
                         Text(plugin.name).tag(Optional(plugin.id))
                     }
                 }
-                .frame(width: 230)
+                .frame(width: 220)
+
+                if isGlobalOverlay {
+                    Button("搜索") {
+                        Task { await appState.performSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button("返回页面 (Esc)") {
+                        appState.dismissGlobalSearch()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
     }
@@ -210,7 +237,7 @@ struct SearchView: View {
             systemImage: "magnifyingglass",
             description: Text(
                 appState.enabledPlugins.isEmpty
-                    ? "请先在「音源中心」安装并启用至少一个音源插件"
+                    ? "请先在「设置 › 音源中心」安装并启用至少一个音源插件"
                     : "支持单曲、歌手、专辑、歌单多音源聚合搜索"
             )
         )

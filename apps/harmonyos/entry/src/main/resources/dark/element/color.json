@@ -2,31 +2,31 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#000000"
+      "value": "#0D1017"
     },
     {
       "name": "page_bg",
-      "value": "#000000"
+      "value": "#0D1017"
     },
     {
       "name": "surface_elevated",
-      "value": "#1C1C1E"
+      "value": "#1C2331"
     },
     {
       "name": "surface_card",
-      "value": "#1C1C1E"
+      "value": "#171C26"
     },
     {
       "name": "surface_floating",
-      "value": "#EB1C1C1E"
+      "value": "#EB1C2331"
     },
     {
       "name": "surface_input",
-      "value": "#2C2C2E"
+      "value": "#252D3D"
     },
     {
       "name": "text_primary",
-      "value": "#FFFFFF"
+      "value": "#F3F4F6"
     },
     {
       "name": "text_secondary",
@@ -34,19 +34,35 @@
     },
     {
       "name": "text_muted",
-      "value": "#8E8E93"
+      "value": "#8E96A4"
     },
     {
       "name": "divider",
-      "value": "#24FFFFFF"
+      "value": "#22FFFFFF"
     },
     {
       "name": "accent_primary",
-      "value": "#FF375F"
+      "value": "#3B9EFF"
     },
     {
       "name": "accent_soft",
-      "value": "#26FF375F"
+      "value": "#333B9EFF"
+    },
+    {
+      "name": "card_rose_soft",
+      "value": "#2EFB7185"
+    },
+    {
+      "name": "card_teal_soft",
+      "value": "#2E38BDF8"
+    },
+    {
+      "name": "card_amber_soft",
+      "value": "#2EFBBF24"
+    },
+    {
+      "name": "card_emerald_soft",
+      "value": "#2E34D399"
     },
     {
       "name": "badge_warn_bg",

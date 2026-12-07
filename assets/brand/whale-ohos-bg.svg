@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="ohosBg" cx="32%" cy="24%" r="82%">
+      <stop offset="0%" stop-color="#34A2FF"/>
+      <stop offset="100%" stop-color="#0047CC"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#ohosBg)"/>
+</svg>

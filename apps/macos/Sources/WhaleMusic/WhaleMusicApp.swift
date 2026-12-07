@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// AppKit delegate configuring regular activation policy and releasing security-scoped
-/// bookmarks cleanly on termination, including when launched via `swift run`.
+/// AppKit delegate configuring regular activation policy, runtime Dock brand icon, and
+/// clean release of security-scoped bookmarks on termination.
 @MainActor
 final class WhaleAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.applicationIconImage = WhaleDockIconFactory.makeIconImage()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -24,14 +25,21 @@ struct WhaleMusicApp: App {
     var body: some Scene {
         WindowGroup("WhaleMusic") {
             ContentView(appState: appState)
+                .tint(WhaleTheme.accentColor)
                 .frame(minWidth: 960, minHeight: 660)
         }
         .windowStyle(.automatic)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("设置与音源…") {
+                    appState.openSettings(tab: .plugins)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
             CommandGroup(after: .textEditing) {
-                Button("搜索音乐") {
-                    appState.selectedTab = .search
-                    appState.searchFieldFocusTrigger = UUID()
+                Button("全局搜索音乐") {
+                    appState.activateGlobalSearch()
                 }
                 .keyboardShortcut("f", modifiers: .command)
             }
@@ -49,6 +57,10 @@ struct WhaleMusicApp: App {
                 }
                 .keyboardShortcut(.rightArrow, modifiers: .command)
                 Divider()
+                Button("查看下载队列与已下载") {
+                    appState.showDownloadsPopover.toggle()
+                }
+                .keyboardShortcut("j", modifiers: .command)
                 Button(appState.showNowPlaying ? "收起沉浸播放页" : "打开沉浸播放页") {
                     appState.showNowPlaying.toggle()
                 }

@@ -2,46 +2,96 @@ import AppKit
 import CoreImage
 import SwiftUI
 
+/// Unified cross-platform WhaleMusic Deep Whale Blue theme tokens and spring curves.
+enum WhaleTheme {
+    /// Adaptive Deep Whale Blue accent (`#0A66FF` light / `#3B9EFF` dark) matching HarmonyOS 7 tokens.
+    static let accentColor = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(calibratedRed: 0.231, green: 0.620, blue: 1.0, alpha: 1.0)
+            : NSColor(calibratedRed: 0.039, green: 0.400, blue: 1.0, alpha: 1.0)
+    })
+
+    static let accentSoft = accentColor.opacity(0.14)
+
+    static let brandGradient = LinearGradient(
+        colors: [
+            Color(red: 0.204, green: 0.635, blue: 1.0), // #34A2FF
+            Color(red: 0.0, green: 0.278, blue: 0.8)    // #0047CC
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    static let springTransition: Animation = .spring(response: 0.34, dampingFraction: 0.88)
+    static let springInteractive: Animation = .spring(response: 0.24, dampingFraction: 0.80)
+}
+
 /// Design constants establishing concentric corner radii across cards, sheets, and nested controls.
 enum WhaleRadius {
-    static let windowCard: CGFloat = 20
+    static let windowCard: CGFloat = 18
     static let innerControl: CGFloat = 12
     static let artworkLarge: CGFloat = 18
     static let artworkSmall: CGFloat = 10
     static let floatingPill: CGFloat = 28
 }
 
-/// Applies native macOS 26+ Liquid Glass when available, falling back to `.ultraThinMaterial`
-/// with a specular hairline border on macOS 14–15 so the UI preserves translucent depth.
+/// Content-layer surface card modifier following Apple HIG Liquid Glass layer discipline:
+/// Liquid Glass belongs solely on the floating functional layer, while content cards use clean
+/// native semantic surfaces (`controlBackgroundColor`) with optional hover/press spring response.
 struct WhaleGlassCardModifier: ViewModifier {
     let cornerRadius: CGFloat
     let interactive: Bool
 
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
-            content
-                .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
-                    in: shape
+        content
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(interactive && isHovered ? 1.0 : 0.88),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    interactive && isHovered
+                        ? WhaleTheme.accentColor.opacity(0.32)
+                        : Color.primary.opacity(0.08),
+                    lineWidth: interactive && isHovered ? 1.0 : 0.75
                 )
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(
-                    shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.16), radius: 14, x: 0, y: 6)
-        }
+            )
+            .scaleEffect(interactive && isHovered && !reduceMotion ? 1.012 : 1.0)
+            .shadow(
+                color: .black.opacity(interactive && isHovered ? 0.12 : 0.05),
+                radius: interactive && isHovered ? 12 : 6,
+                x: 0,
+                y: interactive && isHovered ? 5 : 2
+            )
+            .animation(reduceMotion ? nil : WhaleTheme.springInteractive, value: isHovered)
+            .onHover { hovering in
+                if interactive {
+                    isHovered = hovering
+                }
+            }
     }
 }
 
-/// Applies capsule-shaped Liquid Glass suited for floating toolbars and the bottom playback bar.
+/// Functional-layer capsule Liquid Glass modifier for floating toolbars, search pills,
+/// standalone download entry, and the bottom playback bar. Honors `accessibilityReduceTransparency`.
 struct WhaleGlassCapsuleModifier: ViewModifier {
     let interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.primary.opacity(0.20), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+        } else if #available(macOS 26.0, *) {
             content
                 .glassEffect(
                     interactive ? .regular.interactive() : .regular,
@@ -53,12 +103,35 @@ struct WhaleGlassCapsuleModifier: ViewModifier {
                 .overlay(
                     Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
                 )
-                .shadow(color: .black.opacity(0.22), radius: 18, x: 0, y: 8)
+                .shadow(color: .black.opacity(0.20), radius: 16, x: 0, y: 6)
         }
     }
 }
 
-/// Groups sibling glass elements into a shared `GlassEffectContainer` on macOS 26+
+/// Functional-layer rounded Liquid Glass modifier for floating overlays (e.g. search banner).
+struct WhaleFloatingGlassModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.20), lineWidth: 1))
+                .shadow(color: .black.opacity(0.16), radius: 14, x: 0, y: 6)
+        } else if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+        }
+    }
+}
+
+/// Groups sibling floating glass elements into a shared `GlassEffectContainer` on macOS 26+
 /// so adjacent pills/buttons optically merge and refract coherently.
 struct WhaleGlassContainer<Content: View>: View {
     let spacing: CGFloat
@@ -88,6 +161,10 @@ extension View {
     func whaleGlassCapsule(interactive: Bool = true) -> some View {
         modifier(WhaleGlassCapsuleModifier(interactive: interactive))
     }
+
+    func whaleFloatingGlass(cornerRadius: CGFloat = WhaleRadius.windowCard) -> some View {
+        modifier(WhaleFloatingGlassModifier(cornerRadius: cornerRadius))
+    }
 }
 
 /// Extracts primary and secondary colors from album artwork using CoreImage (`CIAreaAverage`)
@@ -97,11 +174,11 @@ enum DominantColorExtractor {
 
     static func extractColors(from image: NSImage) -> (primary: Color, secondary: Color) {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return (.accentColor.opacity(0.6), .indigo.opacity(0.45))
+            return (WhaleTheme.accentColor.opacity(0.6), Color.cyan.opacity(0.45))
         }
         let ciImage = CIImage(cgImage: cgImage)
         let extent = ciImage.extent
-        let primary = averageColor(of: ciImage, in: extent) ?? NSColor.systemIndigo
+        let primary = averageColor(of: ciImage, in: extent) ?? NSColor.systemBlue
         // Sample the upper-right quadrant for a complementary secondary gradient stop.
         let secondaryRect = CGRect(
             x: extent.midX,
@@ -159,7 +236,7 @@ enum DominantColorExtractor {
 /// Ambient dynamic aura rendered behind Now Playing and artwork headers.
 struct AlbumArtworkAura: View {
     let artworkUrl: String?
-    @State private var primaryColor: Color = .indigo
+    @State private var primaryColor: Color = WhaleTheme.accentColor
     @State private var secondaryColor: Color = .cyan
 
     var body: some View {
@@ -195,8 +272,8 @@ struct AlbumArtworkAura: View {
 
     private func loadAuraColors() async {
         guard let artworkUrl, let url = URL(string: artworkUrl) else {
-            primaryColor = .indigo
-            secondaryColor = .teal
+            primaryColor = WhaleTheme.accentColor
+            secondaryColor = .cyan
             return
         }
         do {
@@ -207,8 +284,8 @@ struct AlbumArtworkAura: View {
                 secondaryColor = extracted.secondary
             }
         } catch {
-            // Keep graceful fallback palette if cover art is unreachable.
-            primaryColor = .indigo
+            // Keep graceful Deep Whale Blue fallback palette if cover art is unreachable.
+            primaryColor = WhaleTheme.accentColor
             secondaryColor = .blue
         }
     }
@@ -248,13 +325,13 @@ struct TrackArtworkView: View {
     private var placeholder: some View {
         ZStack {
             LinearGradient(
-                colors: [.accentColor.opacity(0.32), .secondary.opacity(0.22)],
+                colors: [WhaleTheme.accentColor.opacity(0.28), Color.cyan.opacity(0.18)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             Image(systemName: "music.note")
                 .font(.system(size: max(12, size * 0.36), weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(WhaleTheme.accentColor)
         }
     }
 }

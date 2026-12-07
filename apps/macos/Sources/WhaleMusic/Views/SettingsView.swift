@@ -3,8 +3,8 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 import WhaleCoreBindings
 
-/// Application preferences covering playback quality & smart fallback, downloads & bookmarks,
-/// stream cache, macOS menu bar & desktop lyrics customization, LAN P2P sync, and `.whalebkp` backup.
+/// Unified application preferences integrating Audio Source / Plugin Hub alongside playback quality &
+/// smart fallback, download directory & bookmarks, stream cache, macOS lyrics, LAN P2P sync, and backup.
 struct SettingsView: View {
     @Bindable var appState: AppState
 
@@ -12,20 +12,63 @@ struct SettingsView: View {
     @State private var showBackupPassphraseSheet = false
     @State private var isExportingBackup = true
     @State private var backupPassphrase = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                playbackAndQualitySection
-                downloadAndCacheSection
-                macOSLyricsSection
-                lanSyncSection
-                backupSection
+        VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                WhaleBrandLockup(compact: false)
+
+                Spacer()
+
+                Picker("设置分区", selection: $appState.selectedSettingsTab) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
             }
-            .padding(24)
-            .padding(.bottom, 86)
+            .padding(.horizontal, 24)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            Divider()
+
+            Group {
+                switch appState.selectedSettingsTab {
+                case .plugins:
+                    PluginsView(appState: appState, embeddedInSettings: true)
+                case .playback:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            playbackAndQualitySection
+                        }
+                        .padding(24)
+                        .padding(.bottom, 86)
+                    }
+                case .storageLyrics:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            downloadAndCacheSection
+                            macOSLyricsSection
+                        }
+                        .padding(24)
+                        .padding(.bottom, 86)
+                    }
+                case .syncBackup:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            lanSyncSection
+                            backupSection
+                        }
+                        .padding(24)
+                        .padding(.bottom, 86)
+                    }
+                }
+            }
+            .animation(reduceMotion ? nil : WhaleTheme.springTransition, value: appState.selectedSettingsTab)
         }
-        .navigationTitle("设置")
         .sheet(isPresented: $showBackupPassphraseSheet) {
             backupPassphraseModal
         }
@@ -232,6 +275,7 @@ struct SettingsView: View {
 
                     Picker("颜色", selection: $appState.desktopLyricsColorHex) {
                         Text("纯白").tag("#FFFFFF")
+                        Text("鲸蓝").tag("#3B9EFF")
                         Text("冰蓝").tag("#7DD3FC")
                         Text("琥珀").tag("#FCD34D")
                         Text("薄荷").tag("#6EE7B7")
@@ -289,6 +333,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         Text(host.pairingPin)
                             .font(.system(size: 28, weight: .bold, design: .monospaced))
+                            .foregroundStyle(WhaleTheme.accentColor)
                             .textSelection(.enabled)
                         Text("地址：\(host.hostIp):\(host.port)")
                             .font(.caption.monospaced())

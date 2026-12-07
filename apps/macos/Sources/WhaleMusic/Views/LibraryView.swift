@@ -2,19 +2,20 @@ import SwiftUI
 import WhaleCoreBindings
 
 /// Unified music library managing Favorites, Playlists (+ external sheet URL import),
-/// Local Music scanning (via Security-Scoped Bookmarks), and Play History.
+/// Local Music scanning (via Security-Scoped Bookmarks), and Play History, driven by
+/// level-2 sidebar navigation under `我的曲库`.
 struct LibraryView: View {
     @Bindable var appState: AppState
-    @State private var section: LibrarySection = .favorites
+    let section: SidebarLibrarySection
     @State private var showCreatePlaylistSheet = false
     @State private var newPlaylistName = ""
     @State private var showImportSheetModal = false
     @State private var importPluginId = ""
     @State private var importSheetURL = ""
 
-    enum LibrarySection: String, CaseIterable, Identifiable {
-        case favorites = "我喜欢"
-        case playlists = "自建歌单"
+    enum SidebarLibrarySection: String, CaseIterable, Identifiable {
+        case favorites = "喜欢的音乐"
+        case playlists = "歌单"
         case local = "本地音乐"
         case history = "最近播放"
         var id: String { rawValue }
@@ -23,13 +24,13 @@ struct LibraryView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Picker("曲库分类", selection: $section) {
-                    ForEach(LibrarySection.allCases) { s in
-                        Text(s.rawValue).tag(s)
-                    }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(section.rawValue)
+                        .font(.title2.bold())
+                    Text(sectionSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 420)
 
                 Spacer()
 
@@ -78,12 +79,24 @@ struct LibraryView: View {
                 }
             }
         }
-        .navigationTitle("我的曲库")
         .sheet(isPresented: $showCreatePlaylistSheet) {
             createPlaylistModal
         }
         .sheet(isPresented: $showImportSheetModal) {
             importExternalSheetModal
+        }
+    }
+
+    private var sectionSubtitle: String {
+        switch section {
+        case .favorites:
+            return "已收藏 \(appState.favorites.count) 首歌曲"
+        case .playlists:
+            return "共 \(appState.playlists.count) 个自建或导入歌单"
+        case .local:
+            return "已索引 \(appState.localTracks.count) 首本地音频"
+        case .history:
+            return "最近播放记录 \(appState.playHistory.count) 首"
         }
     }
 

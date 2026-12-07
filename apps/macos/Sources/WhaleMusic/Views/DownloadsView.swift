@@ -4,41 +4,57 @@ import WhaleCoreBindings
 
 /// Displays active and completed download tasks with HTTP Range progress, live speed,
 /// pause/resume/cancel controls, Finder reveal, and expandable error diagnostics.
+/// Displays active and completed download tasks with HTTP Range progress, live speed,
+/// pause/resume/cancel controls, Finder reveal, and expandable error diagnostics.
+/// Supports both compact toolbar popover presentation and full window presentation.
 struct DownloadsView: View {
     @Bindable var appState: AppState
+    var isCompactPopover: Bool = false
     @State private var expandedErrorTaskId: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                summaryStrip
+        VStack(spacing: 0) {
+            if isCompactPopover {
+                HStack(spacing: 10) {
+                    Label("已下载与下载队列", systemImage: "arrow.down.circle.fill")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button(action: { appState.refreshDownloads() }) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("刷新队列")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-                if appState.downloads.isEmpty {
-                    ContentUnavailableView(
-                        "暂无下载任务",
-                        systemImage: "arrow.down.circle",
-                        description: Text("在发现、搜索或歌单中点击下载，支持断点续传、魔数校验与自动写入封面歌词标签。")
-                    )
-                    .padding(36)
-                    .frame(maxWidth: .infinity)
-                    .whaleGlassCard()
-                } else {
-                    LazyVStack(spacing: 10) {
-                        ForEach(appState.downloads) { task in
-                            downloadRow(task)
+                Divider()
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: isCompactPopover ? 12 : 18) {
+                    summaryStrip
+
+                    if appState.downloads.isEmpty {
+                        ContentUnavailableView(
+                            "暂无下载任务",
+                            systemImage: "arrow.down.circle",
+                            description: Text("在发现、搜索或歌单中点击下载，支持断点续传、魔数校验与自动写入封面歌词标签。")
+                        )
+                        .padding(isCompactPopover ? 22 : 36)
+                        .frame(maxWidth: .infinity)
+                        .whaleGlassCard()
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(appState.downloads) { task in
+                                downloadRow(task)
+                            }
                         }
                     }
                 }
-            }
-            .padding(24)
-            .padding(.bottom, 86)
-        }
-        .navigationTitle("下载管理")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: { appState.refreshDownloads() }) {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
+                .padding(isCompactPopover ? 16 : 24)
+                .padding(.bottom, isCompactPopover ? 12 : 86)
             }
         }
     }

@@ -1,19 +1,25 @@
 import { curves, uiMaterial } from '@kit.ArkUI';
 
 /**
- * HarmonyOS 7 (API 26) 沉浸光感 + Apple Music 风格视觉系统与动效预设。
+ * HarmonyOS 7 (API 26) 沉浸光感 + 深海鲸蓝统一视觉系统与动效预设。
  *
  * 关键对比度保障：
- * - 所有前景色与背景色均使用 `$r('app.color.*')` 自适应深浅色语义资源。
+ * - 所有前景色、背景色与卡片柔光底色均绑定 `$r('app.color.*')` 自适应深浅色语义资源。
  * - `ImmersiveMaterial` 不启用 `colorInvert: true`，防止浅色背景上文字反白导致白底白字不可见。
  */
 export class ImmersiveLight {
-  // Apple Music 风格品牌主色与辅助语义色（自适应深浅色）
+  // 多端统一主色：深海鲸蓝（浅色 #0A66FF / 深色 #3B9EFF）及衍生语义卡片色
   static readonly ACCENT_PRIMARY: Resource = $r('app.color.accent_primary');
   static readonly ACCENT_SOFT: Resource = $r('app.color.accent_soft');
-  static readonly ACCENT_CYAN: string = '#06B6D4';
+  static readonly CARD_ROSE_SOFT: Resource = $r('app.color.card_rose_soft');
+  static readonly CARD_TEAL_SOFT: Resource = $r('app.color.card_teal_soft');
+  static readonly CARD_AMBER_SOFT: Resource = $r('app.color.card_amber_soft');
+  static readonly CARD_EMERALD_SOFT: Resource = $r('app.color.card_emerald_soft');
+
+  static readonly ACCENT_CYAN: string = '#0EA5E9';
   static readonly ACCENT_EMERALD: string = '#10B981';
-  static readonly ACCENT_ROSE: string = '#FA243C';
+  static readonly ACCENT_ROSE: string = '#F43F5E';
+  static readonly ACCENT_AMBER: string = '#F59E0B';
 
   // 自适应深浅色表面与文本语义令牌
   static readonly PAGE_BG: Resource = $r('app.color.page_bg');
@@ -35,7 +41,7 @@ export class ImmersiveLight {
   static readonly RADIUS_PILL: number = 22;
   static readonly RADIUS_SHEET: number = 28;
 
-  // 阻尼比 = 1 的临界阻尼弹簧曲线
+  // 阻尼比 = 1 的临界阻尼弹簧曲线（页面过渡 / 一镜到底 / 交互跟手）
   static readonly SPRING_TRANSITION: curves.ICurve = curves.springMotion(0.4, 1);
   static readonly SPRING_GESTURE: curves.ICurve = curves.responsiveSpringMotion(0.3, 1);
 
@@ -106,18 +112,18 @@ export class ImmersiveLight {
   }
 
   /**
-   * 为播放详情页派生深邃饱满的宝石色调专辑氛围光晕，保证白色歌词与控制图标在任何主题下高对比可读。
+   * 为播放详情页派生深邃饱满的海洋/宝石色调专辑氛围光晕，保证白色歌词与控制图标高对比可读。
    */
   static deriveHaloColor(seedText: string): string {
     const palette: string[] = [
-      '#6B1830',
-      '#1E3A5F',
-      '#3B1E66',
-      '#14454A',
-      '#5C2A14',
-      '#1C3D2E',
-      '#4A1D42',
-      '#242B5E'
+      '#0A2E6E',
+      '#123D6A',
+      '#1C2B66',
+      '#0D4652',
+      '#1F345E',
+      '#242B5E',
+      '#14404A',
+      '#0E325C'
     ];
     let hash = 0;
     for (let i = 0; i < seedText.length; i++) {

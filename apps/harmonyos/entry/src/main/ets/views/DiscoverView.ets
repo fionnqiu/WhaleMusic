@@ -9,12 +9,13 @@ import {
 import { ImmersiveLight } from '../theme/ImmersiveLight';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { SheetNavParam } from '../components/SheetDetailView';
+import { SearchView } from './SearchView';
+import { SettingsNavParam } from './SettingsView';
 
 /**
- * 发现页（Apple Music 编辑式布局）：
- * - 音源切换胶囊
- * - 排行榜横向滚动方卡轮播
- * - 推荐歌单标签筛选与双列自适应方卡网格
+ * 首页（发现内容 + 顶部搜索按钮一镜到底形变搜索栏）：
+ * - 未展开搜索时，顶部右侧为沉浸光感搜索胶囊；点击后弹簧拉伸为完整搜索栏，下方平滑浮现四维搜索结果。
+ * - 空音源状态直接引导推入「设置与音源」二级页，不占用独立底部页签。
  */
 @Component
 export struct DiscoverView {
@@ -22,7 +23,12 @@ export struct DiscoverView {
   @StorageLink('wm_activePluginId') activePluginId: string = '';
   @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @Consume('navPathStack') navPathStack: NavPathStack;
-  onJumpTab?: (index: number) => void;
+
+  @State private isSearchExpanded: boolean = false;
+  @State private searchQuery: string = '';
+  @State private searchSubmitTick: number = 0;
+  @State private searchBtnPressed: boolean = false;
+  @State private pressedCardId: string = '';
 
   @State private topGroups: TopListGroup[] = [];
   @State private tags: RecommendTag[] = [];
@@ -56,6 +62,19 @@ export struct DiscoverView {
       return '1fr 1fr 1fr';
     }
     return '1fr 1fr';
+  }
+
+  private expandSearch(): void {
+    this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
+      this.isSearchExpanded = true;
+    });
+  }
+
+  private collapseSearch(): void {
+    this.getUIContext().animateTo({ curve: ImmersiveLight.SPRING_TRANSITION }, () => {
+      this.isSearchExpanded = false;
+      this.searchQuery = '';
+    });
   }
 
   private async loadDiscover(pluginId: string): Promise<void> {
@@ -124,32 +143,156 @@ export struct DiscoverView {
     this.navPathStack.pushPath({ name: 'SheetDetail', param: param });
   }
 
-  build() {
-    Column() {
-      if (this.enabledPlugins().length === 0) {
-        Column({ space: 14 }) {
-          SymbolGlyph($r('sys.symbol.music_note_list'))
-            .fontSize(48)
-            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          Text('尚未启用任何音源插件')
-            .fontSize(19)
+  @Builder
+  TopMorphBar() {
+    Row({ space: 10 }) {
+      if (!this.isSearchExpanded) {
+        Row({ space: 10 }) {
+          Image($r('app.media.whale_logo'))
+            .width(28)
+            .height(28)
+            .borderRadius(7)
+            .clip(true)
+          Text('首页')
+            .fontSize(26)
             .fontWeight(FontWeight.Bold)
             .fontColor(ImmersiveLight.TEXT_PRIMARY)
-          Text('WhaleMusic 采用纯本地空壳设计。前往「音源」页面导入兼容 MusicFree 的 JS 脚本或订阅链接，即可探索榜单与歌单。')
+        }
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: -10 })))
+
+        Blank()
+
+        // 独立搜索按钮：点击后一镜到底形变展开成完整搜索栏
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(17)
+            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+          Text('搜索')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+        }
+        .height(38)
+        .padding({ left: 14, right: 16 })
+        .backgroundColor(ImmersiveLight.SURFACE_CARD)
+        .systemMaterial(ImmersiveLight.createUltraThinMaterial())
+        .borderRadius(19)
+        .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
+        .scale({ x: this.searchBtnPressed ? 0.94 : 1, y: this.searchBtnPressed ? 0.94 : 1 })
+        .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+        .onTouch((ev: TouchEvent) => {
+          if (ev.type === TouchType.Down) {
+            this.searchBtnPressed = true;
+          } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+            this.searchBtnPressed = false;
+          }
+        })
+        .onClick(() => {
+          this.expandSearch();
+        })
+      } else {
+        // 展开后的完整沉浸式搜索栏
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(17)
+            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
+          TextInput({ text: this.searchQuery, placeholder: '搜索歌曲、歌手、专辑或歌单' })
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor(Color.Transparent)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+            .placeholderColor(ImmersiveLight.TEXT_MUTED)
+            .enterKeyType(EnterKeyType.Search)
+            .defaultFocus(true)
+            .onChange((val: string) => {
+              this.searchQuery = val;
+            })
+            .onSubmit(() => {
+              this.searchSubmitTick++;
+            })
+
+          if (this.searchQuery.length > 0) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(12)
+                .fontColor([ImmersiveLight.TEXT_SECONDARY])
+            }
+            .width(24)
+            .height(24)
+            .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
+            .onClick(() => {
+              this.searchQuery = '';
+            })
+          }
+        }
+        .layoutWeight(1)
+        .height(40)
+        .padding({ left: 14, right: 10 })
+        .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+        .borderRadius(20)
+        .border({ width: 1, color: ImmersiveLight.ACCENT_PRIMARY })
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.94, y: 0.96 })))
+
+        Text('取消')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
+          .onClick(() => {
+            this.collapseSearch();
+          })
+      }
+    }
+    .width('100%')
+    .height(54)
+    .padding({ left: 16, right: 16 })
+    .backgroundColor(ImmersiveLight.SURFACE_FLOATING)
+    .systemMaterial(ImmersiveLight.createUltraThinMaterial())
+  }
+
+  build() {
+    Column() {
+      this.TopMorphBar()
+
+      if (this.isSearchExpanded) {
+        Column() {
+          SearchView({
+            embedded: true,
+            externalQuery: this.searchQuery,
+            submitTick: this.searchSubmitTick
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .transition(
+          TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 14 }))
+            .animation({ curve: ImmersiveLight.SPRING_TRANSITION })
+        )
+      } else if (this.enabledPlugins().length === 0) {
+        Column({ space: 14 }) {
+          Image($r('app.media.whale_logo'))
+            .width(72)
+            .height(72)
+            .borderRadius(18)
+            .clip(true)
+          Text('欢迎来到鲸音 WhaleMusic')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(ImmersiveLight.TEXT_PRIMARY)
+          Text('当前未启用音源插件。前往「设置与音源」导入兼容 MusicFree 的 .js 脚本或订阅链接，即可解锁榜单与全源搜索。')
             .fontSize(13)
             .fontColor(ImmersiveLight.TEXT_SECONDARY)
             .textAlign(TextAlign.Center)
             .constraintSize({ maxWidth: 300 })
-          Button('前往音源中心')
+          Button('前往配置音源')
             .height(40)
-            .padding({ left: 24, right: 24 })
+            .padding({ left: 26, right: 26 })
             .fontColor('#FFFFFF')
             .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
             .borderRadius(20)
             .onClick(() => {
-              if (this.onJumpTab !== undefined) {
-                this.onJumpTab(3);
-              }
+              const param: SettingsNavParam = { initialTab: 0 };
+              this.navPathStack.pushPath({ name: 'Settings', param: param });
             })
         }
         .width('100%')
@@ -175,6 +318,7 @@ export struct DiscoverView {
                         : ImmersiveLight.SURFACE_CARD
                     )
                     .borderRadius(17)
+                    .animation({ curve: ImmersiveLight.SPRING_GESTURE })
                     .onClick(() => {
                       this.activePluginId = plugin.id;
                       this.selectedTagId = '';
@@ -201,11 +345,11 @@ export struct DiscoverView {
             if (this.errorMsg.length > 0) {
               Text(this.errorMsg)
                 .fontSize(12)
-                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
+                .fontColor(ImmersiveLight.ACCENT_ROSE)
                 .padding({ left: 16, right: 16 })
             }
 
-            // 排行榜横向大卡片轮播（Apple Music 风格）
+            // 排行榜横向大卡片轮播
             ForEach(this.topGroups, (group: TopListGroup) => {
               Column({ space: 10 }) {
                 Text(group.title)
@@ -217,14 +361,14 @@ export struct DiscoverView {
 
                 Scroll() {
                   Row({ space: 12 }) {
-                    ForEach(group.items, (item: TopListItem) => {
+                    ForEach(group.items, (item: TopListItem, idx: number) => {
                       Column({ space: 6 }) {
                         if (item.cover_url && item.cover_url.length > 0) {
                           Image(item.cover_url)
                             .width(148)
                             .height(148)
                             .objectFit(ImageFit.Cover)
-                            .borderRadius(12)
+                            .borderRadius(14)
                             .clip(true)
                         } else {
                           Column() {
@@ -235,8 +379,8 @@ export struct DiscoverView {
                           .width(148)
                           .height(148)
                           .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.SURFACE_CARD)
-                          .borderRadius(12)
+                          .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                          .borderRadius(14)
                           .clip(true)
                         }
                         Text(item.title)
@@ -256,6 +400,19 @@ export struct DiscoverView {
                         }
                       }
                       .alignItems(HorizontalAlign.Start)
+                      .scale({
+                        x: this.pressedCardId === `top_${item.plugin_id}_${item.raw_id}` ? 0.96 : 1,
+                        y: this.pressedCardId === `top_${item.plugin_id}_${item.raw_id}` ? 0.96 : 1
+                      })
+                      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+                      .onTouch((ev: TouchEvent) => {
+                        const key = `top_${item.plugin_id}_${item.raw_id}`;
+                        if (ev.type === TouchType.Down) {
+                          this.pressedCardId = key;
+                        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+                          this.pressedCardId = '';
+                        }
+                      })
                       .onClick(() => {
                         this.openTopList(item);
                       })
@@ -327,7 +484,7 @@ export struct DiscoverView {
                 }
 
                 Grid() {
-                  ForEach(this.sheets, (sheet: MusicSheet) => {
+                  ForEach(this.sheets, (sheet: MusicSheet, idx: number) => {
                     GridItem() {
                       Column({ space: 6 }) {
                         if (sheet.cover_url && sheet.cover_url.length > 0) {
@@ -335,7 +492,7 @@ export struct DiscoverView {
                             .width('100%')
                             .aspectRatio(1)
                             .objectFit(ImageFit.Cover)
-                            .borderRadius(12)
+                            .borderRadius(14)
                             .clip(true)
                         } else {
                           Column() {
@@ -346,8 +503,8 @@ export struct DiscoverView {
                           .width('100%')
                           .aspectRatio(1)
                           .justifyContent(FlexAlign.Center)
-                          .backgroundColor(ImmersiveLight.SURFACE_CARD)
-                          .borderRadius(12)
+                          .backgroundColor(ImmersiveLight.ACCENT_SOFT)
+                          .borderRadius(14)
                           .clip(true)
                         }
                         Text(sheet.title)
@@ -359,6 +516,19 @@ export struct DiscoverView {
                           .width('100%')
                       }
                       .alignItems(HorizontalAlign.Start)
+                      .scale({
+                        x: this.pressedCardId === `sh_${sheet.plugin_id}_${sheet.raw_id}` ? 0.96 : 1,
+                        y: this.pressedCardId === `sh_${sheet.plugin_id}_${sheet.raw_id}` ? 0.96 : 1
+                      })
+                      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
+                      .onTouch((ev: TouchEvent) => {
+                        const key = `sh_${sheet.plugin_id}_${sheet.raw_id}`;
+                        if (ev.type === TouchType.Down) {
+                          this.pressedCardId = key;
+                        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+                          this.pressedCardId = '';
+                        }
+                      })
                       .onClick(() => {
                         this.openSheet(sheet);
                       })
@@ -372,7 +542,7 @@ export struct DiscoverView {
               }
             }
 
-            Blank().height(160)
+            Blank().height(165)
           }
           .padding({ top: 10 })
         }

@@ -2,13 +2,14 @@ import Foundation
 import SwiftUI
 import WhaleCoreBindings
 
-/// Top-level navigation tabs unified across macOS, Android, and HarmonyOS.
-enum AppTab: String, CaseIterable, Identifiable {
+/// macOS sidebar destinations: 3 top-level domains (`发现`, `我的曲库` with 4 level-2 sub-items, `设置`).
+/// Search is integrated globally in the window toolbar, and Downloads lives in a standalone popover entry.
+enum SidebarDestination: String, CaseIterable, Hashable, Identifiable {
     case discover
-    case search
-    case library
-    case downloads
-    case plugins
+    case favorites
+    case playlists
+    case history
+    case localMusic
     case settings
 
     var id: String { rawValue }
@@ -16,10 +17,10 @@ enum AppTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .discover: return "发现"
-        case .search: return "搜索"
-        case .library: return "我的曲库"
-        case .downloads: return "下载管理"
-        case .plugins: return "音源中心"
+        case .favorites: return "喜欢的音乐"
+        case .playlists: return "歌单"
+        case .history: return "最近播放"
+        case .localMusic: return "本地音乐"
         case .settings: return "设置"
         }
     }
@@ -27,13 +28,23 @@ enum AppTab: String, CaseIterable, Identifiable {
     var symbolName: String {
         switch self {
         case .discover: return "sparkles.rectangle.stack"
-        case .search: return "magnifyingglass"
-        case .library: return "music.note.list"
-        case .downloads: return "arrow.down.circle"
-        case .plugins: return "puzzlepiece.extension"
+        case .favorites: return "heart.fill"
+        case .playlists: return "music.note.list"
+        case .history: return "clock"
+        case .localMusic: return "folder"
         case .settings: return "gearshape"
         }
     }
+}
+
+/// Sections inside the unified macOS Settings view (audio sources integrated directly into Settings).
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case plugins = "音源中心"
+    case playback = "播放与音质"
+    case storageLyrics = "下载与歌词"
+    case syncBackup = "同步与备份"
+
+    var id: String { rawValue }
 }
 
 /// Queue advancement modes supported by the playback engine.
@@ -207,7 +218,7 @@ extension FfiDownloadState {
     var badgeColor: Color {
         switch self {
         case .pending: return .secondary
-        case .downloading: return .accentColor
+        case .downloading: return WhaleTheme.accentColor
         case .paused: return .orange
         case .completed: return .green
         case .failed: return .red

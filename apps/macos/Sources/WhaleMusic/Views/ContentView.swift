@@ -2,19 +2,24 @@ import AppKit
 import SwiftUI
 import WhaleCoreBindings
 
-/// Root `NavigationSplitView` shell hosting the 6 unified domains, floating Liquid Glass
-/// playback capsule, global error/toast banners, and Spacebar play/pause shortcut handling.
+/// Root macOS `NavigationSplitView` shell:
+/// - Sidebar exposes 3 top-level destinations (`发现`, `我的曲库` with collapsible level-2 items, `设置`).
+/// - Window toolbar integrates global Liquid Glass search (`⌘F`) and a standalone Downloads popover entry.
+/// - Settings embeds the full Plugin/Audio-Source Hub so no extra sidebar tabs clutter navigation.
 struct ContentView: View {
     @Bindable var appState: AppState
     @State private var keyMonitor: Any?
+    @State private var isLibraryExpanded = true
+    @FocusState private var isGlobalSearchFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 260)
+                .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 270)
         } detail: {
             ZStack(alignment: .bottom) {
-                detailContent
+                detailStage
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 VStack(spacing: 10) {
@@ -29,12 +34,35 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
                 .padding(.bottom, 16)
             }
+            .navigationTitle(currentWindowTitle)
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    toolbarControls
+                }
+            }
         }
         .sheet(isPresented: $appState.showNowPlaying) {
             NowPlayingView(appState: appState)
         }
+        .onChange(of: appState.searchFieldFocusTrigger) { _, _ in
+            isGlobalSearchFocused = true
+        }
+        .onChange(of: isGlobalSearchFocused) { _, focused in
+            if focused {
+                withAnimation(reduceMotion ? nil : WhaleTheme.springTransition) {
+                    appState.isGlobalSearchActive = true
+                }
+            }
+        }
+        .onChange(of: appState.searchQuery) { _, newValue in
+            if !newValue.isEmpty && !appState.isGlobalSearchActive {
+                withAnimation(reduceMotion ? nil : WhaleTheme.springTransition) {
+                    appState.isGlobalSearchActive = true
+                }
+            }
+        }
         .onAppear {
-            installSpacebarMonitor()
+            installKeyMonitor()
         }
         .onDisappear {
             if let keyMonitor {
@@ -44,53 +72,182 @@ struct ContentView: View {
         }
     }
 
+    private var currentWindowTitle: String {
+        if appState.isGlobalSearchActive {
+            let trimmed = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "全局搜索" : "搜索：\(trimmed)"
+        }
+        return appState.selectedDestination.title
+    }
+
+    // MARK: - Sidebar (3 Top-Level Items + Collapsible Library Level-2)
     private var sidebar: some View {
         List(selection: Binding(
-            get: { appState.selectedTab },
-            set: { newTab in
-                if let newTab {
-                    appState.selectedTab = newTab
+            get: { appState.selectedDestination },
+            set: { nextDest in
+                guard let nextDest else { return }
+                withAnimation(reduceMotion ? nil : WhaleTheme.springTransition) {
+                    appState.dismissGlobalSearch()
+                    appState.selectedDestination = nextDest
                 }
             }
         )) {
-            Section("导航") {
-                ForEach(AppTab.allCases) { tab in
-                    Label(tab.title, systemImage: tab.symbolName)
-                        .tag(tab)
+            Section("浏览") {
+                Label("发现", systemImage: SidebarDestination.discover.symbolName)
+                    .tag(SidebarDestination.discover)
+            }
+
+            Section {
+                DisclosureGroup(isExpanded: $isLibraryExpanded) {
+                    Label("喜欢的音乐", systemImage: SidebarDestination.favorites.symbolName)
+                        .badge(appState.favorites.count)
+                        .tag(SidebarDestination.favorites)
+
+                    Label("歌单", systemImage: SidebarDestination.playlists.symbolName)
+                        .badge(appState.playlists.count)
+                        .tag(SidebarDestination.playlists)
+
+                    Label("最近播放", systemImage: SidebarDestination.history.symbolName)
+                        .tag(SidebarDestination.history)
+
+                    Label("本地音乐", systemImage: SidebarDestination.localMusic.symbolName)
+                        .badge(appState.localTracks.count)
+                        .tag(SidebarDestination.localMusic)
+                } label: {
+                    Label("我的曲库", systemImage: "music.note.house")
+                        .font(.subheadline.weight(.semibold))
                 }
             }
 
-            if !appState.playlists.isEmpty {
-                Section("我的歌单") {
-                    ForEach(appState.playlists) { playlist in
-                        Button(action: {
-                            appState.selectedTab = .library
-                            appState.selectPlaylist(playlist)
-                        }) {
-                            Label(playlist.name, systemImage: "music.note.list")
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+            Section("系统") {
+                Label("设置", systemImage: SidebarDestination.settings.symbolName)
+                    .tag(SidebarDestination.settings)
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                WhaleBrandLockup(compact: true)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+        }
+    }
+
+    // MARK: - Window Toolbar (Global Search + Standalone Downloads Button)
+    private var toolbarControls: some View {
+        WhaleGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appState.isGlobalSearchActive ? WhaleTheme.accentColor : .secondary)
+
+                    TextField("搜索歌曲、歌手、专辑或歌单 (⌘F)", text: $appState.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .focused($isGlobalSearchFocused)
+                        .frame(minWidth: 180, idealWidth: 230, maxWidth: 280)
+                        .onSubmit {
+                            appState.isGlobalSearchActive = true
+                            Task { await appState.performSearch() }
+                        }
+
+                    if !appState.searchQuery.isEmpty || appState.isGlobalSearchActive {
+                        Button(action: {
+                            if !appState.searchQuery.isEmpty {
+                                appState.searchQuery = ""
+                            } else {
+                                withAnimation(reduceMotion ? nil : WhaleTheme.springTransition) {
+                                    appState.dismissGlobalSearch()
+                                    isGlobalSearchFocused = false
+                                }
+                            }
+                        }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(appState.searchQuery.isEmpty ? "退出搜索 (Esc)" : "清空关键词")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .whaleGlassCapsule(interactive: true)
+
+                // Standalone Downloads popover button (excluded from sidebar tabs)
+                Button(action: {
+                    withAnimation(reduceMotion ? nil : WhaleTheme.springInteractive) {
+                        appState.showDownloadsPopover.toggle()
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(appState.activeDownloadCount > 0 ? WhaleTheme.accentColor : .primary)
+                        Text("下载")
+                            .font(.subheadline.weight(.medium))
+                        if appState.activeDownloadCount > 0 {
+                            Text("\(appState.activeDownloadCount)")
+                                .font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .foregroundStyle(.white)
+                                .background(WhaleTheme.accentColor, in: Capsule())
+                                .contentTransition(.numericText())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .whaleGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .help("已下载与下载队列 (⌘J)")
+                .popover(isPresented: $appState.showDownloadsPopover, arrowEdge: .bottom) {
+                    DownloadsView(appState: appState, isCompactPopover: true)
+                        .frame(width: 470, height: 520)
+                }
+            }
+        }
+    }
+
+    // MARK: - Detail Stage (Content Layer + Global Search Overlay)
+    @ViewBuilder
+    private var detailStage: some View {
+        ZStack {
+            detailContent
+                .opacity(appState.isGlobalSearchActive ? 0.0 : 1.0)
+                .allowsHitTesting(!appState.isGlobalSearchActive)
+
+            if appState.isGlobalSearchActive {
+                SearchView(appState: appState, isGlobalOverlay: true)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.985))
+                    )
+            }
+        }
+        .animation(reduceMotion ? nil : WhaleTheme.springTransition, value: appState.isGlobalSearchActive)
+        .animation(reduceMotion ? nil : WhaleTheme.springTransition, value: appState.selectedDestination)
     }
 
     @ViewBuilder
     private var detailContent: some View {
-        switch appState.selectedTab {
+        switch appState.selectedDestination {
         case .discover:
             DiscoverView(appState: appState)
-        case .search:
-            SearchView(appState: appState)
-        case .library:
-            LibraryView(appState: appState)
-        case .downloads:
-            DownloadsView(appState: appState)
-        case .plugins:
-            PluginsView(appState: appState)
+        case .favorites:
+            LibraryView(appState: appState, section: .favorites)
+        case .playlists:
+            LibraryView(appState: appState, section: .playlists)
+        case .history:
+            LibraryView(appState: appState, section: .history)
+        case .localMusic:
+            LibraryView(appState: appState, section: .local)
         case .settings:
             SettingsView(appState: appState)
         }
@@ -125,10 +282,21 @@ struct ContentView: View {
             .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
-    /// Intercepts Spacebar only when focus is outside text editors/fields so typing spaces remains unaffected.
-    private func installSpacebarMonitor() {
+    /// Handles global keyboard ergonomics:
+    /// - `Esc`: dismisses the active global search overlay back to the underlying view.
+    /// - `Spacebar`: toggles playback only when focus is outside text editors/fields.
+    private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak appState] event in
+            // Esc dismisses global search across any page
+            if event.keyCode == 53, let appState, appState.isGlobalSearchActive {
+                Task { @MainActor in
+                    appState.dismissGlobalSearch()
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+                return nil
+            }
+
             guard event.keyCode == 49, // Space
                   event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
                 return event

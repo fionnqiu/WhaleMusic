@@ -5,17 +5,16 @@ import { MiniPlayerBar } from '../components/MiniPlayerBar';
 import { NowPlayingSheet } from '../components/NowPlayingSheet';
 import { SheetDetailView, SheetNavParam } from '../components/SheetDetailView';
 import { DiscoverView } from '../views/DiscoverView';
-import { SearchView } from '../views/SearchView';
 import { LibraryView } from '../views/LibraryView';
+import { LibraryCategoryParam, LibraryCategoryView } from '../views/LibraryCategoryView';
 import { DownloadsView } from '../views/DownloadsView';
-import { PluginsView } from '../views/PluginsView';
-import { SettingsView } from '../views/SettingsView';
+import { SettingsNavParam, SettingsView } from '../views/SettingsView';
 
 /**
- * HarmonyOS 7 (API 26) 主壳页面，参照 Apple Music 移动端布局：
- * - 5 枚精简底部页签（发现 / 搜索 / 曲库 / 音源 / 设置），下载管理归入「曲库」一级入口。
- * - 使用显式语义色 `@Builder TabItemBuilder` 搭配无反白 `ImmersiveMaterial(THIN)`，彻底避免浅色下白底白字问题。
- * - 悬浮胶囊 `MiniPlayerBar` 与全屏暗调 `NowPlayingSheet`（`ULTRA_THICK`）。
+ * HarmonyOS 7 (API 26) 主壳页面：
+ * - 底部仅保留「首页」「我的」两枚沉浸光感胶囊页签（`ImmersiveMaterial(THIN, colorInvert: false)`）。
+ * - 隐藏根 Navigation 标题栏，由「首页」（顶部搜索形变栏）与「我的」（右上角设置按钮）各自呈现自定义顶栏。
+ * - 二级页面通过 `NavDestinationBuilder` 推入，统一保留系统返回栏与沉浸光感层次。
  */
 @Entry
 @Component
@@ -33,25 +32,27 @@ struct Index {
     WhaleStore.get().initialize();
   }
 
-  private tabTitles: string[] = [
-    '发现',
-    '搜索',
-    '曲库',
-    '音源',
-    '设置'
-  ];
-
-  // 自定义页签项显式绑定自适应文字与图标色，确保深浅色与沉浸材质层均保持清晰对比度
+  // 双页签选中态：柔光胶囊高亮 + 阻尼比 1 弹簧缩放，同时显式绑定自适应文字与图标色
   @Builder
   TabItemBuilder(index: number, normalIcon: Resource, activeIcon: Resource, title: string) {
-    Column({ space: 3 }) {
-      SymbolGlyph(this.currentTabIndex === index ? activeIcon : normalIcon)
-        .fontSize(21)
-        .fontColor([this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY])
-      Text(title)
-        .fontSize(10)
-        .fontWeight(this.currentTabIndex === index ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY)
+    Column({ space: 2 }) {
+      Column({ space: 2 }) {
+        SymbolGlyph(this.currentTabIndex === index ? activeIcon : normalIcon)
+          .fontSize(20)
+          .fontColor([this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY])
+        Text(title)
+          .fontSize(10)
+          .fontWeight(this.currentTabIndex === index ? FontWeight.Bold : FontWeight.Normal)
+          .fontColor(this.currentTabIndex === index ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY)
+      }
+      .padding({ left: 22, right: 22, top: 6, bottom: 6 })
+      .backgroundColor(this.currentTabIndex === index ? ImmersiveLight.ACCENT_SOFT : Color.Transparent)
+      .borderRadius(20)
+      .scale({
+        x: this.currentTabIndex === index ? 1.03 : 1,
+        y: this.currentTabIndex === index ? 1.03 : 1
+      })
+      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
     }
     .width('100%')
     .height('100%')
@@ -72,11 +73,25 @@ struct Index {
       }
       .title((param as SheetNavParam).title)
       .backgroundColor(ImmersiveLight.PAGE_BG)
+    } else if (name === 'LibraryCategory') {
+      NavDestination() {
+        LibraryCategoryView({ param: param as LibraryCategoryParam })
+      }
+      .title((param as LibraryCategoryParam).title)
+      .backgroundColor(ImmersiveLight.PAGE_BG)
     } else if (name === 'Downloads') {
       NavDestination() {
         DownloadsView()
       }
-      .title('下载管理')
+      .title('已下载与下载队列')
+      .backgroundColor(ImmersiveLight.PAGE_BG)
+    } else if (name === 'Settings') {
+      NavDestination() {
+        SettingsView({
+          initialTab: param !== undefined ? ((param as SettingsNavParam).initialTab ?? 0) : 0
+        })
+      }
+      .title('设置与音源')
       .backgroundColor(ImmersiveLight.PAGE_BG)
     }
   }
@@ -90,38 +105,18 @@ struct Index {
           controller: this.tabsController
         }) {
           TabContent() {
-            DiscoverView({
-              onJumpTab: (idx: number) => {
-                this.currentTabIndex = idx;
-                this.tabsController.changeIndex(idx);
-              }
-            })
+            DiscoverView()
           }
-          .tabBar(this.TabItemBuilder(0, $r('sys.symbol.discover'), $r('sys.symbol.discover_fill'), '发现'))
-
-          TabContent() {
-            SearchView()
-          }
-          .tabBar(this.TabItemBuilder(1, $r('sys.symbol.magnifyingglass'), $r('sys.symbol.magnifyingglass'), '搜索'))
+          .tabBar(this.TabItemBuilder(0, $r('sys.symbol.house'), $r('sys.symbol.house_fill'), '首页'))
 
           TabContent() {
             LibraryView()
           }
-          .tabBar(this.TabItemBuilder(2, $r('sys.symbol.music_note_list'), $r('sys.symbol.music_note_list_fill'), '曲库'))
-
-          TabContent() {
-            PluginsView()
-          }
-          .tabBar(this.TabItemBuilder(3, $r('sys.symbol.puzzle'), $r('sys.symbol.puzzle_fill'), '音源'))
-
-          TabContent() {
-            SettingsView()
-          }
-          .tabBar(this.TabItemBuilder(4, $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), '设置'))
+          .tabBar(this.TabItemBuilder(1, $r('sys.symbol.person'), $r('sys.symbol.person_fill'), '我的'))
         }
         .vertical(this.breakpoint === 'lg')
         .barMode(BarMode.Fixed)
-        .barHeight(56)
+        .barHeight(58)
         .barBackgroundColor(ImmersiveLight.SURFACE_FLOATING)
         .barOverlap(this.breakpoint !== 'lg')
         .barFloatingStyle(
@@ -129,7 +124,7 @@ struct Index {
             ? {
                 systemMaterial: ImmersiveLight.createThinMaterial(),
                 barBottomMargin: Math.max(10, this.bottomSafeVp),
-                barSideMargin: 14,
+                barSideMargin: 44,
                 adaptToHandedness: true
               }
             : undefined
@@ -141,11 +136,7 @@ struct Index {
         .width('100%')
         .height('100%')
       }
-      .title(this.tabTitles[this.currentTabIndex], {
-        systemMaterial: ImmersiveLight.createUltraThinMaterial()
-      })
-      .titleMode(NavigationTitleMode.Mini)
-      .hideBackButton(true)
+      .hideTitleBar(true)
       .navDestination(this.NavDestinationBuilder)
       .mode(NavigationMode.Stack)
       .padding({ top: this.topSafeVp })
@@ -153,7 +144,7 @@ struct Index {
       .height('100%')
       .backgroundColor(ImmersiveLight.PAGE_BG)
 
-      // Apple Music 风格悬浮迷你播控胶囊，避让底部页签安全间距
+      // 悬浮迷你播控胶囊，避让底部双页签浮条
       Column() {
         MiniPlayerBar()
       }
@@ -161,7 +152,7 @@ struct Index {
       .padding({
         left: this.breakpoint === 'lg' ? 116 : 14,
         right: 14,
-        bottom: this.breakpoint === 'lg' ? Math.max(20, this.bottomSafeVp + 10) : Math.max(78, this.bottomSafeVp + 66)
+        bottom: this.breakpoint === 'lg' ? Math.max(20, this.bottomSafeVp + 10) : Math.max(82, this.bottomSafeVp + 70)
       })
       .hitTestBehavior(HitTestMode.Transparent)
     }

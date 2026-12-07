@@ -3,8 +3,10 @@ import WhaleCoreBindings
 
 /// Plugin Hub managing MusicFree-compatible `.js` plugins, remote JSON subscriptions,
 /// `userVariables` configuration, and the live Plugin Debug Console + redacted log stream.
+/// Embedded inside SettingsView so all source management stays unified.
 struct PluginsView: View {
     @Bindable var appState: AppState
+    var embeddedInSettings: Bool = false
     @State private var selectedSection: PluginSection = .plugins
 
     // Install URL / Code modal states
@@ -61,7 +63,7 @@ struct PluginsView: View {
                 .buttonStyle(.bordered)
             }
             .padding(.horizontal, 24)
-            .padding(.top, 20)
+            .padding(.top, embeddedInSettings ? 14 : 20)
             .padding(.bottom, 14)
 
             Divider()
@@ -77,7 +79,6 @@ struct PluginsView: View {
                 }
             }
         }
-        .navigationTitle("音源中心")
         .onAppear {
             if debugPluginId.isEmpty {
                 debugPluginId = appState.plugins.first?.id ?? ""

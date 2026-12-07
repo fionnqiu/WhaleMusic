@@ -111,4 +111,27 @@ final class WhaleMusicTests: XCTestCase {
         XCTAssertEqual(LyricTimeIndex.activeLineIndex(in: lines, atTimeMs: 9_999), 1)
         XCTAssertEqual(LyricTimeIndex.activeLineIndex(in: lines, atTimeMs: 25_000), 2)
     }
+
+    @MainActor
+    func testNavigationGlobalSearchAndBrandIconFactory() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let state = AppState(dataDir: tempDir, enableSystemOverlays: false)
+        XCTAssertEqual(state.selectedDestination, .discover)
+        XCTAssertFalse(state.isGlobalSearchActive)
+
+        state.activateGlobalSearch()
+        XCTAssertTrue(state.isGlobalSearchActive)
+
+        state.openSettings(tab: .playback)
+        XCTAssertEqual(state.selectedDestination, .settings)
+        XCTAssertEqual(state.selectedSettingsTab, .playback)
+        XCTAssertFalse(state.isGlobalSearchActive)
+
+        let iconImage = WhaleDockIconFactory.makeIconImage(pixelSize: 256)
+        XCTAssertEqual(iconImage.size.width, 256)
+        XCTAssertEqual(iconImage.size.height, 256)
+        XCTAssertGreaterThan(iconImage.representations.count, 0)
+    }
 }

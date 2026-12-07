@@ -31,7 +31,10 @@ final class AppState {
     private var eventBridge: EngineEventBridge?
 
     // MARK: - Navigation & Global UI
-    var selectedTab: AppTab = .discover
+    var selectedDestination: SidebarDestination = .discover
+    var selectedSettingsTab: SettingsTab = .plugins
+    var isGlobalSearchActive = false
+    var showDownloadsPopover = false
     var searchFieldFocusTrigger = UUID()
     var showNowPlaying = false
     var showQueueDrawer = false
@@ -173,6 +176,29 @@ final class AppState {
     var isCurrentTrackFavorite: Bool {
         guard let uid = currentTrack?.uid else { return false }
         return favoriteIds.contains(uid)
+    }
+
+    var activeDownloadCount: Int {
+        downloads.filter { $0.state == .downloading || $0.state == .pending }.count
+    }
+
+    var completedDownloadCount: Int {
+        downloads.filter { $0.state == .completed }.count
+    }
+
+    func activateGlobalSearch() {
+        isGlobalSearchActive = true
+        searchFieldFocusTrigger = UUID()
+    }
+
+    func dismissGlobalSearch() {
+        isGlobalSearchActive = false
+    }
+
+    func openSettings(tab: SettingsTab = .plugins) {
+        dismissGlobalSearch()
+        selectedSettingsTab = tab
+        selectedDestination = .settings
     }
 
     // MARK: - Initialization
@@ -662,7 +688,7 @@ final class AppState {
         }
 
         guard !targets.isEmpty else {
-            errorBanner = "没有已启用且支持「\(searchType.displayName)」搜索的音源插件，请先在音源中心导入并启用插件。"
+            errorBanner = "没有已启用且支持「\(searchType.displayName)」搜索的音源插件，请先在「设置 › 音源中心」导入并启用插件。"
             return
         }
 
