@@ -17,6 +17,8 @@ apps/android/build/
 # HarmonyOS Hvigor & ohpm
 .hvigor/
 apps/harmonyos/.hvigor/
+apps/harmonyos/.idea/
+apps/harmonyos/.sign/
 apps/harmonyos/oh_modules/
 apps/harmonyos/entry/oh_modules/
 apps/harmonyos/entry/build/
