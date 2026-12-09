@@ -4,6 +4,19 @@
 
 > 当前首个版本仅包含 **HarmonyOS 7** 端。
 
+## 这是什么
+
+WhaleMusic 是一款运行在 **HarmonyOS 7（API 26）** 上的聚合音乐播放器：
+
+- 它把网易云音乐、QQ 音乐、酷狗音乐、酷我音乐四个平台的搜索、榜单、推荐歌单、歌单导入、歌词等能力，用纯 Rust 内核原生实现，并统一聚合到一个界面里——搜索与推荐会并发查询全部已启用平台并跨源去重。
+- 它内置落雪（LX Music）自定义音源运行时，可在设置里管理、启用多个音源，播放时按优先级轮询、失败自动转移，并支持跨平台智能换源。
+- 它是**本地优先**的：播放记录、歌单、下载与缓存全部保存在设备本地 SQLite，不依赖任何自建云端服务；多设备之间通过局域网直连加密同步或 `.whalebkp` 加密备份文件迁移数据。
+- 它是**原生鸿蒙应用**：界面全部使用 `@kit.ArkUI` / `@kit.UIDesignKit` 官方组件，支持沉浸材质、G2 连续曲率圆角、AVSession 实况窗播控与深浅色三档外观。
+
+简单说：**一个装在鸿蒙手机上、可以把多个音乐平台和自定义音源聚合到一起播放、下载和管理的本地音乐 App。**
+
+> 免责声明：本项目仅供个人学习与技术研究使用。应用本身不提供、不托管任何音乐内容；所有音频资源来自用户自行配置的第三方平台与音源，请在使用时遵守相关平台的服务条款并尊重音乐版权。
+
 ## 截图
 
 | 首页 | 我的 | 播放详情 |
@@ -46,7 +59,43 @@ scripts/                  构建、测试与图标生成脚本
 
 `@kit.ArkUI` / `@kit.UIDesignKit` 原生组件、G2 连续曲率圆角、沉浸材质、漏斗形变播放详情页、悬浮玻璃 Dock 播控、多选三阶段衔接动画、AVSession 实况窗循环模式切换、深浅色三档外观模式。
 
-## 快速开始
+## 安装
+
+### 方式一：直接安装发布包（推荐）
+
+1. 打开本仓库的 [**Releases**](https://github.com/fionnqiu/WhaleMusic/releases) 页面，下载最新版本的 `entry-default-signed.hap`。
+2. 用数据线或无线调试把 hap 装到 HarmonyOS 7 真机上。
+
+无线调试安装（需先在手机「设置 → 开发者选项 → 无线调试」中开启，并确保电脑与手机在同一局域网）：
+
+```zsh
+HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
+
+# 连接设备（IP:端口 取自手机无线调试页面）
+"$HDC" tconn <设备IP:端口>
+
+# 安装（-r 表示覆盖升级）
+"$HDC" -t <设备IP:端口> install -r entry-default-signed.hap
+
+# 启动
+"$HDC" -t <设备IP:端口> shell aa start -a EntryAbility -b com.whalemusic.harmony
+```
+
+USB 连接时更简单：`"$HDC" install -r entry-default-signed.hap` 即可。
+
+### 方式二：用 DevEco Studio 运行
+
+1. 用 DevEco Studio 打开 `apps/harmonyos` 目录。
+2. 在 **File > Project Structure > Signing Configs** 中勾选自动签名。
+3. 选择真机或模拟器，点击 **Run**，或执行 `./scripts/build-ohos.sh` 后手动安装 `entry/build/default/outputs/default/entry-default-signed.hap`。
+
+### 安装要求
+
+- 系统版本：**HarmonyOS 7（API 26）** 及以上，手机 / 平板 / 2in1 设备均可。
+- 架构：arm64-v8a。
+- 首次启动后，请在「我的 → 设置」中按需启用平台与 LX 音源；如需使用平台账号能力，需自行登录对应平台账号。
+
+## 快速开始（从源码构建）
 
 ### 环境要求
 
@@ -66,14 +115,7 @@ scripts/                  构建、测试与图标生成脚本
 swift scripts/generate-brand-assets.swift
 ```
 
-真机无线安装：
-
-```zsh
-HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
-"$HDC" tconn <设备IP:端口>
-"$HDC" -t <设备IP:端口> install -r apps/harmonyos/entry/build/default/outputs/default/entry-default-signed.hap
-"$HDC" -t <设备IP:端口> shell aa start -a EntryAbility -b com.whalemusic.harmony
-```
+构建产物位于 `apps/harmonyos/entry/build/default/outputs/default/entry-default-signed.hap`，安装方式见上文「安装」一节。
 
 ## 设计规范
 
