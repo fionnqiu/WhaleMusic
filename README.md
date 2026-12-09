@@ -1,6 +1,22 @@
 # WhaleMusic
 
-零云端依赖、本地优先（Local-First）的跨平台音乐播放器。采用 **「Rust 共享核心内核 + 原生端壳」** 架构：一份 Rust 内核同时驱动 HarmonyOS 7 与 macOS 两端，内嵌 QuickJS 沙箱以运行落雪（LX Music）自定义音源。
+零云端依赖、本地优先（Local-First）的 HarmonyOS 7 音乐播放器。采用 **「Rust 共享核心内核 + ArkTS 原生端壳」** 架构：Rust 内核内嵌 QuickJS 沙箱以运行落雪（LX Music）自定义音源。
+
+> 当前首个版本仅包含 **HarmonyOS 7** 端。
+
+## 截图
+
+| 首页 | 我的 | 播放详情 |
+|---|---|---|
+| ![首页](./assets/screenshots/01-home.jpg) | ![我的](./assets/screenshots/02-mine.jpg) | ![播放详情](./assets/screenshots/03-now-playing.jpg) |
+
+| 歌曲菜单 | 全源聚合搜索 | 歌单详情 |
+|---|---|---|
+| ![歌曲菜单](./assets/screenshots/04-song-menu.jpg) | ![搜索](./assets/screenshots/05-search.jpg) | ![歌单详情](./assets/screenshots/06-playlist.jpg) |
+
+| 设置 | LX 音源 |
+|---|---|
+| ![设置](./assets/screenshots/07-settings.jpg) | ![LX 音源](./assets/screenshots/08-lx-sources.jpg) |
 
 ## 特性
 
@@ -18,30 +34,24 @@
 core/
   whale-plugin-runtime/   QuickJS-NG 沙箱 + HTTP 桥接 + LX 音源运行时（shim/dist/lx-shim.js）
   whale-core/             内置平台引擎、播放解析、下载器、歌词、曲库扫描、同步、SQLite 存储
-  whale-ffi-uniffi/       面向 macOS 的 UniFFI 桥接层
   whale-ffi-ohos/         面向 HarmonyOS 7 的 napi-ohos N-API 桥接层
+  whale-ffi-uniffi/       UniFFI 桥接层（预留给后续桌面 / 移动端）
 apps/
   harmonyos/              HarmonyOS 7（API 26）ArkTS/ArkUI 原生端
-  macos/                  macOS SwiftUI 原生端（macOS 26+ 液态玻璃）
-  android/                Android 骨架（暂缓维护）
-assets/brand/             品牌标识矢量源文件
+assets/                   品牌标识矢量源文件与截图
 scripts/                  构建、测试与图标生成脚本
 ```
 
-## 端上能力
+## HarmonyOS 端能力
 
-| 端 | 说明 |
-|---|---|
-| **HarmonyOS 7** | `@kit.ArkUI` / `@kit.UIDesignKit` 原生组件、G2 连续曲率圆角、沉浸材质、漏斗形变播放页、悬浮玻璃 Dock 播控、AVSession 实况窗循环模式切换 |
-| **macOS** | SwiftUI 液态玻璃、3 项侧栏 + 折叠曲库菜单、全局搜索、菜单栏歌词与悬浮桌面歌词、下载队列 Popover |
+`@kit.ArkUI` / `@kit.UIDesignKit` 原生组件、G2 连续曲率圆角、沉浸材质、漏斗形变播放详情页、悬浮玻璃 Dock 播控、多选三阶段衔接动画、AVSession 实况窗循环模式切换、深浅色三档外观模式。
 
 ## 快速开始
 
 ### 环境要求
 
 - Rust 工具链（`cargo`、`rustup`）
-- HarmonyOS：`DevEco Studio`（含 OpenHarmony NDK），API 26
-- macOS：Xcode / Swift 工具链
+- DevEco Studio（含 OpenHarmony NDK），API 26
 
 ### 常用命令
 
@@ -49,17 +59,14 @@ scripts/                  构建、测试与图标生成脚本
 # Rust 内核测试
 ./scripts/test-core.sh
 
-# macOS 构建（--package 打包 DMG）
-./scripts/build-macos.sh [--package]
-
 # HarmonyOS 7 编译与签名打包
 ./scripts/build-ohos.sh
 
-# 重生成跨端图标与 Logo
+# 重生成图标与 Logo
 swift scripts/generate-brand-assets.swift
 ```
 
-HarmonyOS 真机无线安装：
+真机无线安装：
 
 ```zsh
 HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
@@ -70,7 +77,7 @@ HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains
 
 ## 设计规范
 
-品牌主题色为**深海鲸蓝**（浅色 `#0A66FF` / 深色 `#3B9EFF`，渐变 `#34A2FF → #0047CC`），全端界面文案统一使用简体中文。详细的工程协作与视觉规范见 [AGENTS.md](./AGENTS.md)。
+品牌主题色为**深海鲸蓝**（浅色 `#0A66FF` / 深色 `#3B9EFF`，渐变 `#34A2FF → #0047CC`），界面文案统一使用简体中文。
 
 ## 许可证
 

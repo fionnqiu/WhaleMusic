@@ -38,3 +38,9 @@ apps/android/app/src/main/jniLibs/
 *.swo
 .idea/
 .vscode/
+
+# Local-only docs & non-first-release targets (kept on disk, not pushed)
+/AGENTS.md
+/docs/
+/AgentLogs/
+/apps/macos/
