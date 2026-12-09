@@ -63,7 +63,7 @@ scripts/                  构建、测试与图标生成脚本
 
 ### 方式一：直接安装发布包（推荐）
 
-1. 打开本仓库的 [**Releases**](https://github.com/fionnqiu/WhaleMusic/releases) 页面，下载最新版本的安装包，命名格式为 `WhaleMusic.<版本号>.HarmonyOS.hap`（例如 `WhaleMusic.v1.0.0.HarmonyOS.hap`）。
+1. 打开本仓库的 [**Releases**](https://github.com/fionnqiu/WhaleMusic/releases) 页面，下载最新版本的安装包，命名格式为 `WhaleMusic_<版本号>_HarmonyOS.hap`（例如 `WhaleMusic_v1.0.0_HarmonyOS.hap`）。
 2. 用数据线或无线调试把 hap 装到 HarmonyOS 7 真机上。
 
 无线调试安装（需先在手机「设置 → 开发者选项 → 无线调试」中开启，并确保电脑与手机在同一局域网）：
@@ -75,13 +75,13 @@ HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains
 "$HDC" tconn <设备IP:端口>
 
 # 安装（-r 表示覆盖升级）
-"$HDC" -t <设备IP:端口> install -r WhaleMusic.v1.0.0.HarmonyOS.hap
+"$HDC" -t <设备IP:端口> install -r WhaleMusic_v1.0.0_HarmonyOS.hap
 
 # 启动
 "$HDC" -t <设备IP:端口> shell aa start -a EntryAbility -b com.whalemusic.harmony
 ```
 
-USB 连接时更简单：`"$HDC" install -r WhaleMusic.v1.0.0.HarmonyOS.hap` 即可。
+USB 连接时更简单：`"$HDC" install -r WhaleMusic_v1.0.0_HarmonyOS.hap` 即可。
 
 ### 方式二：用 DevEco Studio 运行
 
