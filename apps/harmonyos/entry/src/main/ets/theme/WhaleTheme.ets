@@ -1,4 +1,10 @@
 import { curves, uiMaterial } from '@kit.ArkUI';
+import { hdsMaterial } from '@kit.UIDesignKit';
+
+export interface HdsMaterialEffectConfig {
+  materialType: hdsMaterial.MaterialType;
+  materialLevel: hdsMaterial.MaterialLevel;
+}
 
 export type AppThemeMode = 'system' | 'light' | 'dark';
 export type AppMaterialLevel = 'adaptive' | 'exquisite' | 'gentle' | 'smooth';
@@ -158,11 +164,15 @@ export class WhaleTheme {
   static readonly CARD_AMBER_SOFT: Resource = $r('app.color.card_amber_soft');
   static readonly CARD_EMERALD_SOFT: Resource = $r('app.color.card_emerald_soft');
 
-  // 语义色（深浅色下保持色相一致，仅调整明度，见 dark-mode 一致性原则）
-  static readonly ACCENT_CYAN: string = '#0EA5E9';
-  static readonly ACCENT_EMERALD: string = '#10B981';
-  static readonly ACCENT_ROSE: string = '#F43F5E';
-  static readonly ACCENT_AMBER: string = '#F59E0B';
+  // 语义色（已全部收敛至 base/dark color.json 以适配深浅色明度分层）
+  static readonly ACCENT_CYAN: Resource = $r('app.color.accent_cyan');
+  static readonly ACCENT_EMERALD: Resource = $r('app.color.accent_emerald');
+  static readonly ACCENT_ROSE: Resource = $r('app.color.accent_rose');
+  static readonly ACCENT_AMBER: Resource = $r('app.color.accent_amber');
+  static readonly BUTTON_PRIMARY_BG: Resource = $r('app.color.button_primary_bg');
+  static readonly BUTTON_PRIMARY_FG: Resource = $r('app.color.button_primary_fg');
+  static readonly TRACK_SELECTED_BORDER: Resource = $r('app.color.track_selected_border');
+  static readonly REFRESH_SHADOW: Resource = $r('app.color.refresh_shadow');
 
   // 文本与图标四级（对应官方 font_primary/secondary/tertiary，浅色 90%/60%/40%，深色同）
   static readonly TEXT_PRIMARY: Resource = $r('app.color.text_primary');
@@ -300,9 +310,56 @@ export class WhaleTheme {
     return WhaleTheme.createRegularMaterial(true, materialColor);
   }
 
-  /** 默认沉浸光感强度：强档；默认材质厚度：常规 */
-  static readonly DEFAULT_MATERIAL_LEVEL: AppMaterialLevel = 'exquisite';
+  /** 默认沉浸光感强度：跟随系统自适应（符合 PC/2in1 与多档算力设备推荐）；默认材质厚度：常规 */
+  static readonly DEFAULT_MATERIAL_LEVEL: AppMaterialLevel = 'adaptive';
   static readonly DEFAULT_IMMERSIVE_STYLE: AppImmersiveStyle = 'regular';
+  private static cachedSupportsImmersiveHds: boolean | null = null;
+
+  /** 查询设备是否支持 HDS IMMERSIVE 材质（按官方指南在自定义档位前调用，结果进程级缓存）。 */
+  static supportsHdsImmersive(): boolean {
+    if (WhaleTheme.cachedSupportsImmersiveHds !== null) {
+      return WhaleTheme.cachedSupportsImmersiveHds;
+    }
+    try {
+      const types: Array<hdsMaterial.MaterialType> = hdsMaterial.getSystemMaterialTypes();
+      WhaleTheme.cachedSupportsImmersiveHds = types.indexOf(hdsMaterial.MaterialType.IMMERSIVE) >= 0;
+    } catch (_err) {
+      WhaleTheme.cachedSupportsImmersiveHds = false;
+    }
+    return WhaleTheme.cachedSupportsImmersiveHds;
+  }
+
+  /** 解析 HdsNavigation/HdsNavDestination 标题栏沉浸光感参数，自动做设备能力校验与降级。 */
+  static resolveHdsMaterialEffect(level: AppMaterialLevel): HdsMaterialEffectConfig {
+    if (level === 'adaptive') {
+      return {
+        materialType: hdsMaterial.MaterialType.ADAPTIVE,
+        materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
+      };
+    }
+    if (!WhaleTheme.supportsHdsImmersive()) {
+      return {
+        materialType: hdsMaterial.MaterialType.ADAPTIVE,
+        materialLevel: hdsMaterial.MaterialLevel.SMOOTH
+      };
+    }
+    if (level === 'exquisite') {
+      return {
+        materialType: hdsMaterial.MaterialType.IMMERSIVE,
+        materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
+      };
+    }
+    if (level === 'smooth') {
+      return {
+        materialType: hdsMaterial.MaterialType.IMMERSIVE,
+        materialLevel: hdsMaterial.MaterialLevel.SMOOTH
+      };
+    }
+    return {
+      materialType: hdsMaterial.MaterialType.IMMERSIVE,
+      materialLevel: hdsMaterial.MaterialLevel.GENTLE
+    };
+  }
   static readonly MATERIAL_COMPONENT_KEYS: AppMaterialComponentKey[] = [
     'dock',
     'titlebar',
@@ -469,7 +526,8 @@ export class WhaleTheme {
       saturation: saturation,
       brightness: brightness,
       color: WhaleTheme.hexWithAlpha(finalAlpha, rgbHex),
-      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE
+      // 跟随窗口激活态开关实时模糊，避免平板/2in1 失焦窗口持续全帧模糊耗电
+      policy: BlurStyleActivePolicy.FOLLOWS_WINDOW_ACTIVE_STATE
     };
   }
 
@@ -788,32 +846,28 @@ export class WhaleTheme {
     isLocal: boolean = false,
     isDark: boolean = true
   ): QualityIconVisual {
-    if (isLocal) {
-      return isDark
-        ? { badge: '本地', fgColor: '#86EFAC', borderColor: '#CC86EFAC', bgColor: '#1F86EFAC', fontSize: 9.5 }
-        : { badge: '本地', fgColor: '#047857', borderColor: '#B8047857', bgColor: '#1A047857', fontSize: 9.5 };
-    }
-    const key = ((qualityId !== undefined && qualityId.trim().length > 0)
-      ? qualityId
-      : (coarseQuality ?? '')
-    ).trim().toLowerCase();
+    // 真实音质优先：即使命中流缓存或已下载本地文件，也优先展示真实音质档位；仅在无有效档位时兜底显示「本地」。
+    const rawId = (qualityId ?? '').trim().toLowerCase();
+    const key = (rawId.length > 0 && rawId !== 'local')
+      ? rawId
+      : (coarseQuality ?? '').trim().toLowerCase();
 
     switch (key) {
       case 'master':
         return isDark
-          ? { badge: '母带', fgColor: '#F6C85F', borderColor: '#E0F6C85F', bgColor: '#26F6C85F', fontSize: 9.5 }
-          : { badge: '母带', fgColor: '#B45309', borderColor: '#C8B45309', bgColor: '#1FB45309', fontSize: 9.5 };
+          ? { badge: '母带', fgColor: '#F6C85F', borderColor: '#E0F6C85F', bgColor: '#26F6C85F', fontSize: 10 }
+          : { badge: '母带', fgColor: '#B45309', borderColor: '#C8B45309', bgColor: '#1FB45309', fontSize: 10 };
       case 'atmos_plus':
       case 'atmosplus':
         return isDark
-          ? { badge: '全景+', fgColor: '#93C5FD', borderColor: '#E093C5FD', bgColor: '#2693C5FD', fontSize: 9 }
-          : { badge: '全景+', fgColor: '#1D4ED8', borderColor: '#C81D4ED8', bgColor: '#1A1D4ED8', fontSize: 9 };
+          ? { badge: '全景+', fgColor: '#93C5FD', borderColor: '#E093C5FD', bgColor: '#2693C5FD', fontSize: 10 }
+          : { badge: '全景+', fgColor: '#1D4ED8', borderColor: '#C81D4ED8', bgColor: '#1A1D4ED8', fontSize: 10 };
       case 'atmos':
       case 'atmos_2':
       case 'spatial':
         return isDark
-          ? { badge: '全景', fgColor: '#67E8F9', borderColor: '#D967E8F9', bgColor: '#2267E8F9', fontSize: 9.5 }
-          : { badge: '全景', fgColor: '#0369A1', borderColor: '#C80369A1', bgColor: '#1A0369A1', fontSize: 9.5 };
+          ? { badge: '全景', fgColor: '#67E8F9', borderColor: '#D967E8F9', bgColor: '#2267E8F9', fontSize: 10 }
+          : { badge: '全景', fgColor: '#0369A1', borderColor: '#C80369A1', bgColor: '#1A0369A1', fontSize: 10 };
       case 'hires':
       case 'hi-res':
       case 'hi_res':
@@ -824,8 +878,8 @@ export class WhaleTheme {
       case 'sq24':
       case 'hr':
         return isDark
-          ? { badge: '24b', fgColor: '#FDE68A', borderColor: '#D9FDE68A', bgColor: '#20FDE68A', fontSize: 9.5 }
-          : { badge: '24b', fgColor: '#92400E', borderColor: '#B892400E', bgColor: '#1A92400E', fontSize: 9.5 };
+          ? { badge: '24b', fgColor: '#FDE68A', borderColor: '#D9FDE68A', bgColor: '#20FDE68A', fontSize: 10 }
+          : { badge: '24b', fgColor: '#92400E', borderColor: '#B892400E', bgColor: '#1A92400E', fontSize: 10 };
       case 'flac':
       case 'super':
       case 'lossless':
@@ -842,17 +896,22 @@ export class WhaleTheme {
       case '192k':
       case 'standard':
         return isDark
-          ? { badge: '高品', fgColor: '#E5FFFFFF', borderColor: '#B8FFFFFF', bgColor: '#14FFFFFF', fontSize: 9.5 }
-          : { badge: '高品', fgColor: '#1F2937', borderColor: '#8C1F2937', bgColor: '#101F2937', fontSize: 9.5 };
+          ? { badge: '高品', fgColor: '#E5FFFFFF', borderColor: '#B8FFFFFF', bgColor: '#14FFFFFF', fontSize: 10 }
+          : { badge: '高品', fgColor: '#1F2937', borderColor: '#8C1F2937', bgColor: '#101F2937', fontSize: 10 };
       case '128k':
       case 'low':
         return isDark
-          ? { badge: '标准', fgColor: '#B8FFFFFF', borderColor: '#8CFFFFFF', bgColor: '#10FFFFFF', fontSize: 9.5 }
-          : { badge: '标准', fgColor: '#4B5563', borderColor: '#7A4B5563', bgColor: '#0E4B5563', fontSize: 9.5 };
+          ? { badge: '标准', fgColor: '#B8FFFFFF', borderColor: '#8CFFFFFF', bgColor: '#10FFFFFF', fontSize: 10 }
+          : { badge: '标准', fgColor: '#4B5563', borderColor: '#7A4B5563', bgColor: '#0E4B5563', fontSize: 10 };
       default:
+        if (isLocal) {
+          return isDark
+            ? { badge: '本地', fgColor: '#86EFAC', borderColor: '#CC86EFAC', bgColor: '#1F86EFAC', fontSize: 10 }
+            : { badge: '本地', fgColor: '#047857', borderColor: '#B8047857', bgColor: '#1A047857', fontSize: 10 };
+        }
         return isDark
-          ? { badge: '音质', fgColor: '#CCFFFFFF', borderColor: '#99FFFFFF', bgColor: '#12FFFFFF', fontSize: 9.5 }
-          : { badge: '音质', fgColor: '#374151', borderColor: '#80374151', bgColor: '#0F374151', fontSize: 9.5 };
+          ? { badge: '音质', fgColor: '#CCFFFFFF', borderColor: '#99FFFFFF', bgColor: '#12FFFFFF', fontSize: 10 }
+          : { badge: '音质', fgColor: '#374151', borderColor: '#80374151', bgColor: '#0F374151', fontSize: 10 };
     }
   }
 }

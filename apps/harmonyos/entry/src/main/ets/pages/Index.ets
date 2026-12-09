@@ -1,4 +1,4 @@
-import { curves } from '@kit.ArkUI';
+import { ComponentContent, curves } from '@kit.ArkUI';
 import {
   HdsNavDestination,
   HdsNavDestinationTitleMode,
@@ -6,8 +6,7 @@ import {
   HdsNavigationMenuItemOptions,
   HdsNavigationTitleBarOptions,
   HdsNavigationTitleMode,
-  ScrollEffectType,
-  hdsMaterial
+  ScrollEffectType
 } from '@kit.UIDesignKit';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { AppMaterialLevel, WhaleTheme } from '../theme/WhaleTheme';
@@ -28,6 +27,24 @@ import {
   SettingsSectionView,
   SettingsView
 } from '../views/SettingsView';
+
+@Builder
+function buildSplitPlaceholder() {
+  Column({ space: 12 }) {
+    SymbolGlyph($r('sys.symbol.music_note_list'))
+      .fontSize(48)
+      .fontColor([$r('app.color.text_muted')])
+      .accessibilityLevel('no')
+    Text('选择歌单或歌曲开始收听')
+      .fontSize(WhaleTheme.BODY_M)
+      .fontColor($r('app.color.text_secondary'))
+  }
+  .width('100%')
+  .height('100%')
+  .justifyContent(FlexAlign.Center)
+  .alignItems(HorizontalAlign.Center)
+  .backgroundColor(WhaleTheme.PAGE_BG)
+}
 
 /**
  * HarmonyOS 7 (API 26) 主壳页面：
@@ -90,11 +107,16 @@ struct Index {
   private sheetSearchFocusTimerId: number = -1;
   private sheetSearchAnimSeq: number = 0;
   private selectionDockTimerId: number = -1;
+  private jumpSearchRestoreTimerId: number = -1;
+  private discoverScroller: ListScroller = new ListScroller();
+  private libraryScroller: Scroller = new Scroller();
+  private splitPlaceholderContent: ComponentContent<Object> | undefined = undefined;
   // 用于在主动清空路由栈跳转搜索时，避免来源播放页的详情页销毁钩子误拉起播放页
   private suppressPlayerRestoreOnClear: boolean = false;
 
   aboutToAppear(): void {
     WhaleStore.get().initialize();
+    this.splitPlaceholderContent = new ComponentContent(this.getUIContext(), wrapBuilder(buildSplitPlaceholder));
     AppStorage.setOrCreate<number>('wm_playerDragP', -1);
     if (this.mineActivePlatform === 'kg') {
       this.mineActivePlatform = '';
@@ -125,6 +147,33 @@ struct Index {
     });
   }
 
+  aboutToDisappear(): void {
+    if (this.searchCloseTimerId !== -1) {
+      clearTimeout(this.searchCloseTimerId);
+      this.searchCloseTimerId = -1;
+    }
+    if (this.searchFocusTimerId !== -1) {
+      clearTimeout(this.searchFocusTimerId);
+      this.searchFocusTimerId = -1;
+    }
+    if (this.sheetSearchCloseTimerId !== -1) {
+      clearTimeout(this.sheetSearchCloseTimerId);
+      this.sheetSearchCloseTimerId = -1;
+    }
+    if (this.sheetSearchFocusTimerId !== -1) {
+      clearTimeout(this.sheetSearchFocusTimerId);
+      this.sheetSearchFocusTimerId = -1;
+    }
+    if (this.selectionDockTimerId !== -1) {
+      clearTimeout(this.selectionDockTimerId);
+      this.selectionDockTimerId = -1;
+    }
+    if (this.jumpSearchRestoreTimerId !== -1) {
+      clearTimeout(this.jumpSearchRestoreTimerId);
+      this.jumpSearchRestoreTimerId = -1;
+    }
+  }
+
   private dockRevealForOpenP(openVal: number): number {
     // 跟手下拉时底层播控台柔和显现至 0.85，松手入槽期间补满至 1.0 形成连贯交接
     return Math.max(0, Math.min(0.85, (0.72 - openVal) / 0.62));
@@ -148,7 +197,6 @@ struct Index {
   }
 
   onShowNowPlayingChanged(): void {
-    WhaleStore.get().syncWindowStatusBar(this.showNowPlaying);
     if (this.playerDragP >= 0) {
       const clamped = Math.max(0, Math.min(1, this.playerDragP));
       this.bgOpenP = clamped;
@@ -517,22 +565,6 @@ struct Index {
     AppStorage.setOrCreate<string>('wm_sheetFilterQuery', '');
   }
 
-  private resolvedHdsMaterialLevel(): hdsMaterial.MaterialLevel {
-    const _rev = this.materialRev;
-    const cfgLevel = WhaleTheme.getComponentConfig('titlebar').materialLevel;
-    const effective = _rev >= 0 ? cfgLevel : this.materialLevel;
-    switch (effective) {
-      case 'exquisite':
-        return hdsMaterial.MaterialLevel.EXQUISITE;
-      case 'gentle':
-        return hdsMaterial.MaterialLevel.GENTLE;
-      case 'smooth':
-        return hdsMaterial.MaterialLevel.SMOOTH;
-      default:
-        return hdsMaterial.MaterialLevel.ADAPTIVE;
-    }
-  }
-
   private statusBarStyle(): SystemBarStyle {
     return {
       statusBarContentColor: this.isDarkMode ? '#E5FFFFFF' : '#E5000000'
@@ -623,13 +655,13 @@ struct Index {
           }
         },
         systemMaterialEffect: {
-          materialType: hdsMaterial.MaterialType.IMMERSIVE,
-          materialLevel: this.resolvedHdsMaterialLevel()
+          materialType: WhaleTheme.resolveHdsMaterialEffect(this.materialLevel).materialType,
+          materialLevel: WhaleTheme.resolveHdsMaterialEffect(this.materialLevel).materialLevel
         }
       },
       content: {
         title: {
-          mainTitle: this.currentTabIndex === 0 ? '首页' : '我的'
+          mainTitle: this.currentTabIndex === 0 ? $r('app.string.tab_home') : $r('app.string.tab_mine')
         },
         menu: {
           value: menus
@@ -689,8 +721,8 @@ struct Index {
           }
         },
         systemMaterialEffect: {
-          materialType: hdsMaterial.MaterialType.IMMERSIVE,
-          materialLevel: this.resolvedHdsMaterialLevel()
+          materialType: WhaleTheme.resolveHdsMaterialEffect(this.materialLevel).materialType,
+          materialLevel: WhaleTheme.resolveHdsMaterialEffect(this.materialLevel).materialLevel
         }
       },
       content: {
@@ -729,7 +761,11 @@ struct Index {
     this.suppressPlayerRestoreOnClear = true;
     this.navPathStack.clear();
     this.activeNavRoute = '';
-    setTimeout(() => {
+    if (this.jumpSearchRestoreTimerId !== -1) {
+      clearTimeout(this.jumpSearchRestoreTimerId);
+    }
+    this.jumpSearchRestoreTimerId = setTimeout(() => {
+      this.jumpSearchRestoreTimerId = -1;
       this.suppressPlayerRestoreOnClear = false;
     }, 300);
     this.openGlobalSearchFromTab(this.currentTabIndex);
@@ -864,11 +900,10 @@ struct Index {
       .onHidden(() => {
         this.syncActiveNavRoute();
       })
+      .onBackPressed((): boolean => this.handleDestinationBackPress())
     } else if (name === 'Settings') {
       HdsNavDestination() {
-        SettingsView({
-          initialTab: param !== undefined ? ((param as SettingsNavParam).initialTab ?? 0) : 0
-        })
+        SettingsView()
       }
       .titleMode(HdsNavDestinationTitleMode.MINI)
       .titleBar(this.subPageTitleBar('设置'))
@@ -881,6 +916,7 @@ struct Index {
       .onHidden(() => {
         this.syncActiveNavRoute();
       })
+      .onBackPressed((): boolean => this.handleDestinationBackPress())
     } else if (name === 'SettingsSection') {
       HdsNavDestination() {
         SettingsSectionView({ param: param as SettingsSectionParam })
@@ -901,6 +937,7 @@ struct Index {
       .onHidden(() => {
         this.syncActiveNavRoute();
       })
+      .onBackPressed((): boolean => this.handleDestinationBackPress())
     } else if (name === 'AppearanceComponent') {
       HdsNavDestination() {
         ComponentMaterialDetailView({ param: param as AppearanceComponentParam })
@@ -916,6 +953,7 @@ struct Index {
       .onHidden(() => {
         this.syncActiveNavRoute();
       })
+      .onBackPressed((): boolean => this.handleDestinationBackPress())
     }
   }
 
@@ -925,7 +963,7 @@ struct Index {
         // 常驻双页同轨连续滑动舞台：首页与「我的」始终保持挂载与滚动位置，切换时肩并肩滑过配轻景深微缩放，零白屏闪烁
         Stack({ alignContent: Alignment.TopStart }) {
           Column() {
-            DiscoverView()
+            DiscoverView({ scroller: this.discoverScroller })
           }
           .width('100%')
           .height('100%')
@@ -939,7 +977,7 @@ struct Index {
           .hitTestBehavior(this.currentTabIndex === 0 ? HitTestMode.Default : HitTestMode.None)
 
           Column() {
-            LibraryView()
+            LibraryView({ scroller: this.libraryScroller })
           }
           .width('100%')
           .height('100%')
@@ -961,7 +999,11 @@ struct Index {
       .systemBarStyle(this.statusBarStyle(), this.statusBarStyle())
       .hideBackButton(true)
       .navDestination(this.NavDestinationBuilder)
-      .mode(NavigationMode.Stack)
+      .mode(NavigationMode.Auto)
+      .navBarWidthRange({ minWidth: 320, maxWidth: 420 })
+      .minContentWidth(360)
+      .splitPlaceholder(this.splitPlaceholderContent!)
+      .bindToScrollable([this.discoverScroller, this.libraryScroller])
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
       .width('100%')
       .height('100%')
@@ -972,6 +1014,11 @@ struct Index {
       })
       .translate({ y: 26 * this.effectiveSearchP() })
       .opacity(Math.max(0, 1 - this.effectiveSearchP() * 1.28))
+      .accessibilityLevel(
+        (this.showNowPlaying || (this.activeNavRoute.length === 0 && (this.isGlobalSearchOpen || this.searchOpenP > 0.05)))
+          ? 'no-hide-descendants'
+          : 'auto'
+      )
       .hitTestBehavior(
         (this.activeNavRoute.length === 0 && (this.isGlobalSearchOpen || this.searchOpenP > 0.05))
           ? HitTestMode.None
@@ -1018,7 +1065,7 @@ struct Index {
               .justifyContent(FlexAlign.Center)
 
               Row({ space: 6 }) {
-                TextInput({ text: this.searchQuery, placeholder: '搜索歌曲、歌手、专辑或歌单' })
+                TextInput({ text: this.searchQuery, placeholder: $r('app.string.search_placeholder') })
                   .layoutWeight(1)
                   .height(40)
                   .padding({ left: 0, right: 4 })
@@ -1044,6 +1091,7 @@ struct Index {
                   }
                   .width(28)
                   .height(28)
+                  .responseRegion({ x: -6, y: -6, width: 40, height: 40 })
                   .accessibilityText('清空关键词')
                   .onClick(() => {
                     this.searchQuery = '';
@@ -1056,8 +1104,9 @@ struct Index {
                   .color(WhaleTheme.DIVIDER)
                   .strokeWidth(0.7)
 
-                Button('取消', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+                Button($r('app.string.action_cancel'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
                   .height(36)
+                  .responseRegion({ x: 0, y: -2, width: '100%', height: 40 })
                   .padding({ left: 8, right: 12 })
                   .fontSize(WhaleTheme.BODY_M)
                   .fontWeight(FontWeight.Medium)
@@ -1161,6 +1210,7 @@ struct Index {
                   }
                   .width(28)
                   .height(28)
+                  .responseRegion({ x: -6, y: -6, width: 40, height: 40 })
                   .accessibilityText('清空歌单筛选')
                   .onClick(() => {
                     this.sheetSearchQuery = '';
@@ -1174,8 +1224,9 @@ struct Index {
                   .color(WhaleTheme.DIVIDER)
                   .strokeWidth(0.7)
 
-                Button('取消', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+                Button($r('app.string.action_cancel'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
                   .height(36)
+                  .responseRegion({ x: 0, y: -2, width: '100%', height: 40 })
                   .padding({ left: 8, right: 12 })
                   .fontSize(WhaleTheme.BODY_M)
                   .fontWeight(FontWeight.Medium)

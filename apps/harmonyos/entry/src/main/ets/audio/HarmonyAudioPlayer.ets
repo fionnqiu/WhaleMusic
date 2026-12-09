@@ -96,6 +96,15 @@ export class HarmonyAudioPlayer {
         return;
       }
       if (state === 'initialized') {
+        // 显式声明音乐流类型，确保音频焦点策略、音量通道与后台 AUDIO_PLAYBACK 一致性校验准确
+        try {
+          avPlayer.audioRendererInfo = {
+            usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
+            rendererFlags: 0
+          };
+        } catch (_infoErr) {
+          // Ignore if renderer info is already set or unsupported on simulator.
+        }
         avPlayer.prepare().catch((err: BusinessError) => {
           if (eventGen === this.playGeneration && !this.isResetting) {
             this.handlers?.onError(`Prepare failed: ${err.message}`);
@@ -139,6 +148,18 @@ export class HarmonyAudioPlayer {
             this.pausedByAudioInterrupt = true;
           }
           this.handlers?.onAudioInterruptState?.(false);
+        } else if (hint === audio.InterruptHint.INTERRUPT_HINT_DUCK) {
+          try {
+            avPlayer.setVolume(0.25);
+          } catch (_volErr) {
+            // Ignore volume duck failure.
+          }
+        } else if (hint === audio.InterruptHint.INTERRUPT_HINT_UNDUCK) {
+          try {
+            avPlayer.setVolume(1.0);
+          } catch (_volErr) {
+            // Ignore volume unduck failure.
+          }
         }
       } else if (interruptEvent.forceType === audio.InterruptForceType.INTERRUPT_SHARE) {
         if (hint === audio.InterruptHint.INTERRUPT_HINT_PAUSE || hint === audio.InterruptHint.INTERRUPT_HINT_STOP) {
@@ -155,6 +176,18 @@ export class HarmonyAudioPlayer {
               this.handlers?.onAudioInterruptState?.(true);
             }).catch(() => {});
           }
+        }
+      }
+    });
+
+    // 监听音频输出设备变更（如蓝牙/有线耳机断开时自动暂停，防止意外外放）
+    avPlayer.on('audioOutputDeviceChangeWithInfo', (changeInfo: audio.AudioStreamDeviceChangeInfo) => {
+      if (changeInfo.changeReason === audio.AudioStreamDeviceChangeReason.REASON_OLD_DEVICE_UNAVAILABLE) {
+        if (this.currentState === 'playing') {
+          this.pausedByAudioInterrupt = false;
+          avPlayer.pause().then(() => {
+            this.handlers?.onAudioInterruptState?.(false);
+          }).catch(() => {});
         }
       }
     });
@@ -337,6 +370,12 @@ export class HarmonyAudioPlayer {
     this.closeOpenFd();
   }
 
+  /** 当重试耗尽或不可恢复错误发生时重置 AVPlayer 脱离 error 状态并释放本地 fd。 */
+  async resetOnError(): Promise<void> {
+    this.pausedByAudioInterrupt = false;
+    await this.stop();
+  }
+
   async release(): Promise<void> {
     this.closeOpenFd();
     this.pausedByAudioInterrupt = false;
@@ -355,6 +394,7 @@ export class HarmonyAudioPlayer {
     try {
       this.player.off('stateChange');
       this.player.off('audioInterrupt');
+      this.player.off('audioOutputDeviceChangeWithInfo');
       this.player.off('timeUpdate');
       this.player.off('durationUpdate');
       this.player.off('error');

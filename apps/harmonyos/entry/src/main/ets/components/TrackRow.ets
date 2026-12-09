@@ -25,10 +25,9 @@ export struct TrackRow {
   @Prop selectionMode: boolean = false;
   @Prop isSelected: boolean = false;
   @Prop showDivider: boolean = true;
+  @Prop isFavorite: boolean = false;
   /** 深色背板模式：在播放队列等常驻深色浮层中固定高对比度浅色文字与柔和分隔线 */
   @Prop darkSurface: boolean = false;
-  @StorageProp('wm_favoriteUids') favoriteUids: string[] = [];
-  @StorageProp('wm_playlists') playlists: Playlist[] = [];
   onPlay?: () => void;
   onToggleSelect?: () => void;
   onLongPress?: () => void;
@@ -36,15 +35,15 @@ export struct TrackRow {
   onNotify?: (msg: string) => void;
   @State private rowW: number = 0;
   @State private rowH: number = 0;
-  @StorageProp('isDarkMode') isDarkMode: boolean = false;
 
   private isFav(): boolean {
-    return this.favoriteUids.indexOf(this.track.uid) !== -1;
+    return this.isFavorite;
   }
 
-  /** 仅允许写入用户自建歌单，云端歌单严格只读。 */
+  /** 按需读取歌单列表，避免每行订阅全局 `@StorageProp('wm_playlists')`。 */
   private customPlaylists(): Playlist[] {
-    return this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
+    const all = AppStorage.get<Playlist[]>('wm_playlists') ?? [];
+    return all.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
   }
 
   private emitNotice(msg: string, isError: boolean = false): void {
@@ -176,9 +175,18 @@ export struct TrackRow {
     return this.darkSurface ? '#1AFFFFFF' : WhaleTheme.DIVIDER;
   }
 
+  private rowAccessibilityLabel(): string {
+    const base = `${this.track.title}，${this.track.artist}`;
+    if (this.selectionMode) {
+      return `${base}，${this.isSelected ? '已选中' : '未选中'}`;
+    }
+    return this.isPlayingState() ? `${base}，正在播放` : base;
+  }
+
   build() {
     Column() {
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
+      // 外层使用 Row 替代 Button 以避免嵌套 Button 导致的无障碍焦点冲突
+      Row() {
         // 使用 Stack + 水平 translate 实现进入多选时全列歌曲集体平滑向右平移，零文本重排抖动
         Stack({ alignContent: Alignment.Start }) {
           // 正在播放态左侧品牌色竖条指示器（与多选态清晰区分，仅非多选且当前在播时显示）
@@ -198,7 +206,7 @@ export struct TrackRow {
               SymbolGlyph($r('sys.symbol.checkmark'))
                 .fontSize(12)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(['#FFFFFF'])
+                .fontColor([WhaleTheme.BUTTON_PRIMARY_FG])
             }
           }
           .width(22)
@@ -270,51 +278,49 @@ export struct TrackRow {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
+            Text(WhaleTheme.formatDurationSec(this.track.duration_sec))
+              .fontSize(WhaleTheme.CAPTION_L)
+              .fontColor(
+                (this.isSelectedState() || this.isPlayingState())
+                  ? this.accentColor()
+                  : this.mutedTextColor()
+              )
+              .margin({ right: 2 })
+              // 多选态淡出右侧操作按钮后，时长向右柔和补位但保留充足右内边距，避免被圆角边界裁切
+              .translate({ x: this.selectionMode ? 48 : 0 })
+              .animation({ curve: curves.springMotion(0.34, 0.96) })
+
             Row({ space: 2 }) {
-              Text(WhaleTheme.formatDurationSec(this.track.duration_sec))
-                .fontSize(WhaleTheme.CAPTION_L)
-                .fontColor(
-                  (this.isSelectedState() || this.isPlayingState())
-                    ? this.accentColor()
-                    : this.mutedTextColor()
-                )
-                .margin({ right: 2 })
-                // 多选态淡出右侧操作按钮后，时长向右柔和补位但保留充足右内边距，避免被圆角边界裁切
-                .translate({ x: this.selectionMode ? 48 : 0 })
-                .animation({ curve: curves.springMotion(0.34, 0.96) })
-
-              Row({ space: 2 }) {
-                Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-                  SymbolGlyph(this.isFav() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
-                    .fontSize(17)
-                    .fontColor([this.isFav() ? WhaleTheme.ACCENT_ROSE : this.secondaryTextColor()])
-                }
-                .width(WhaleTheme.TOUCH_MIN)
-                .height(WhaleTheme.TOUCH_MIN)
-                .accessibilityText(this.isFav() ? '取消收藏' : '收藏')
-                .onClick(() => {
-                  WhaleStore.get().toggleFavorite(this.track);
-                })
-
-                Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-                  SymbolGlyph($r('sys.symbol.ellipsis_circle'))
-                    .fontSize(18)
-                    .fontColor([this.secondaryTextColor()])
-                }
-                .width(WhaleTheme.TOUCH_MIN)
-                .height(WhaleTheme.TOUCH_MIN)
-                .accessibilityText('更多操作')
-                .bindMenu(this.TrackContextMenu(), {
-                  placement: Placement.BottomRight,
-                  offset: { x: -4, y: 2 },
-                  systemMaterial: WhaleTheme.createThickMaterial()
-                })
+              Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                SymbolGlyph(this.isFav() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
+                  .fontSize(17)
+                  .fontColor([this.isFav() ? WhaleTheme.ACCENT_ROSE : this.secondaryTextColor()])
               }
-              .opacity(this.selectionMode ? 0 : 1)
-              .scale({ x: this.selectionMode ? 0.72 : 1, y: this.selectionMode ? 0.72 : 1 })
-              .animation({ duration: 180, curve: Curve.EaseOut })
-              .hitTestBehavior(this.selectionMode ? HitTestMode.None : HitTestMode.Default)
+              .width(WhaleTheme.TOUCH_MIN)
+              .height(WhaleTheme.TOUCH_MIN)
+              .accessibilityText(this.isFav() ? '取消收藏' : '收藏')
+              .onClick(() => {
+                WhaleStore.get().toggleFavorite(this.track);
+              })
+
+              Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+                  .fontSize(18)
+                  .fontColor([this.secondaryTextColor()])
+              }
+              .width(WhaleTheme.TOUCH_MIN)
+              .height(WhaleTheme.TOUCH_MIN)
+              .accessibilityText('更多操作')
+              .bindMenu(this.TrackContextMenu(), {
+                placement: Placement.BottomRight,
+                offset: { x: -4, y: 2 },
+                systemMaterial: WhaleTheme.createThickMaterial()
+              })
             }
+            .opacity(this.selectionMode ? 0 : 1)
+            .scale({ x: this.selectionMode ? 0.72 : 1, y: this.selectionMode ? 0.72 : 1 })
+            .animation({ duration: 180, curve: Curve.EaseOut })
+            .hitTestBehavior(this.selectionMode ? HitTestMode.None : HitTestMode.Default)
           }
           .width('100%')
           .constraintSize({ minHeight: WhaleTheme.LIST_ROW_MEDIA - 16 })
@@ -327,7 +333,6 @@ export struct TrackRow {
       .width('100%')
       .padding({ left: 10, right: 8, top: 8, bottom: 8 })
       .margin({ top: 1, bottom: 1 })
-      // 独立设计播放态（柔和品牌柔光底）与多选选中态（品牌柔光底 + 细轮廓环），对称留白杜绝左右裁切
       .backgroundColor(
         (this.isSelectedState() || this.isPlayingState())
           ? this.activeBgColor()
@@ -335,7 +340,7 @@ export struct TrackRow {
       )
       .border(
         this.isSelectedState()
-          ? { width: 0.8, color: this.isDarkMode ? '#4D3B9EFF' : '#380A66FF' }
+          ? { width: 0.8, color: WhaleTheme.TRACK_SELECTED_BORDER }
           : { width: 0, color: Color.Transparent }
       )
       .borderRadius(WhaleTheme.RADIUS_MD)
@@ -349,6 +354,8 @@ export struct TrackRow {
         }
       })
       .animation({ duration: 180, curve: Curve.EaseOut })
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(this.rowAccessibilityLabel())
       .onClick(() => {
         if (this.selectionMode) {
           if (this.onToggleSelect !== undefined) {

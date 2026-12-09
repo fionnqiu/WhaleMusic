@@ -137,9 +137,10 @@ export struct G2Artwork {
         .width('100%')
         .height('100%')
         .objectFit(ImageFit.Cover)
+        .interpolation(ImageInterpolation.Medium)
         .backgroundColor(this.placeholderBg)
         .borderRadius(this.resolvedRadius())
-        .clip(true)
+        .clip(this.isCircle || this.resolvedSide() <= 0)
         .clipShape(
           this.isCircle
             ? undefined
@@ -159,7 +160,7 @@ export struct G2Artwork {
       .justifyContent(FlexAlign.Center)
       .backgroundColor(this.placeholderBg)
       .borderRadius(this.resolvedRadius())
-      .clip(true)
+      .clip(this.isCircle || this.resolvedSide() <= 0)
       .clipShape(
         this.isCircle
           ? undefined

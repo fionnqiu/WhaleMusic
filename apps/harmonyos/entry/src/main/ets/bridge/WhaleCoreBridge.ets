@@ -417,6 +417,20 @@ interface DirPathPayload {
   dirPath: string;
 }
 
+interface TrackUidPayload {
+  trackUid: string;
+}
+
+interface RemoveLocalTrackPayload {
+  filePath: string;
+  deleteFile: boolean;
+}
+
+interface DeleteDownloadTaskPayload {
+  taskId: string;
+  deleteFile: boolean;
+}
+
 interface EnqueueDownloadPayload {
   tracks: Track[];
   quality: AudioQuality;
@@ -459,11 +473,11 @@ export class WhaleCoreBridge {
     return whaleCore.version();
   }
 
-  static initEngine(dataDir: string): string {
+  static async initEngine(dataDir: string, secretKeyHex?: string): Promise<string> {
     if (WhaleCoreBridge.initialized) {
       return whaleCore.version();
     }
-    const ver = whaleCore.initEngine(dataDir);
+    const ver = await whaleCore.initEngine(dataDir, secretKeyHex);
     WhaleCoreBridge.initialized = true;
     return ver;
   }
@@ -765,6 +779,16 @@ export class WhaleCoreBridge {
     return await WhaleCoreBridge.callJson<LocalTrack[]>('listLocalTracks');
   }
 
+  static async getTrack(trackUid: string): Promise<Track | null> {
+    const payload: TrackUidPayload = { trackUid };
+    return await WhaleCoreBridge.callJson<Track | null>('getTrack', payload);
+  }
+
+  static async removeLocalTrack(filePath: string, deleteFile: boolean = false): Promise<void> {
+    const payload: RemoveLocalTrackPayload = { filePath, deleteFile };
+    await WhaleCoreBridge.callVoid('removeLocalTrack', payload);
+  }
+
   // --- Downloads & Cache ---
 
   static async enqueueDownload(
@@ -789,6 +813,11 @@ export class WhaleCoreBridge {
   static async cancelDownload(taskId: string): Promise<void> {
     const payload: TaskIdPayload = { taskId };
     await WhaleCoreBridge.callVoid('cancelDownload', payload);
+  }
+
+  static async deleteDownloadTask(taskId: string, deleteFile: boolean = false): Promise<void> {
+    const payload: DeleteDownloadTaskPayload = { taskId, deleteFile };
+    await WhaleCoreBridge.callVoid('deleteDownloadTask', payload);
   }
 
   static async listDownloads(): Promise<DownloadTask[]> {

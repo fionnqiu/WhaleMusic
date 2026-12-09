@@ -2644,3 +2644,133 @@ send(EVENT_NAMES.inited, {{
     }
     assert!(hit_cache, "常规按默认音质档位二次播放应命中本地 stream_cache 毫秒起播");
 }
+
+#[tokio::test]
+async fn test_remove_local_track_keep_or_delete_file() {
+    let tmp = TempDir::new().unwrap();
+    let engine = new_engine(tmp.path(), 5000);
+    let music_dir = tmp.path().join("local_music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+
+    let mp3_keep = music_dir.join("keep_me.mp3");
+    let mp3_del = music_dir.join("delete_me.mp3");
+    std::fs::write(&mp3_keep, build_minimal_mp3_bytes()).unwrap();
+    std::fs::write(&mp3_del, build_minimal_mp3_bytes()).unwrap();
+
+    let scanned = engine
+        .scan_local_directory(music_dir.to_str().unwrap())
+        .unwrap();
+    assert_eq!(scanned.len(), 2);
+
+    // 仅移除数据库记录时保留原文件
+    engine
+        .remove_local_track(mp3_keep.to_str().unwrap(), false)
+        .unwrap();
+    assert!(mp3_keep.exists(), "delete_file=false 时应保留磁盘文件");
+    assert_eq!(engine.list_local_tracks().unwrap().len(), 1);
+
+    // 同步删除文件时应同时移除磁盘文件与记录
+    engine
+        .remove_local_track(mp3_del.to_str().unwrap(), true)
+        .unwrap();
+    assert!(!mp3_del.exists(), "delete_file=true 时应删除磁盘文件");
+    assert!(engine.list_local_tracks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_delete_download_task_keep_or_delete_file() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let mp3_bytes = build_minimal_mp3_bytes();
+    Mock::given(method("GET"))
+        .and(path("/dl/song.mp3"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(mp3_bytes)
+                .insert_header("content-type", "audio/mpeg"),
+        )
+        .mount(&server)
+        .await;
+
+    let engine = new_engine(tmp.path(), 5000);
+    let lx_code = format!(
+        r#"
+/**
+ * @name DLTestLX
+ * @version 1.0.0
+ * @author Test
+ */
+const {{ EVENT_NAMES, on, send }} = globalThis.lx;
+on(EVENT_NAMES.request, async () => "{base}/dl/song.mp3");
+send(EVENT_NAMES.inited, {{
+  openDevTools: false,
+  sources: {{ wy: {{ name: "网易云", type: "music", actions: ["musicUrl"], qualitys: ["128k"] }} }}
+}});
+"#
+    );
+    engine.install_plugin_from_code(&lx_code, None).await.unwrap();
+
+    let t1 = Track {
+        uid: "wy:dl_del_1".to_string(),
+        plugin_id: "wy".to_string(),
+        raw_id: "dl_del_1".to_string(),
+        title: "KeepFileSong".to_string(),
+        artist: "Tester".to_string(),
+        album: Some("Album".to_string()),
+        artwork_url: None,
+        duration_sec: Some(120.0),
+        extra_json: "{}".to_string(),
+    };
+    let t2 = Track {
+        uid: "wy:dl_del_2".to_string(),
+        plugin_id: "wy".to_string(),
+        raw_id: "dl_del_2".to_string(),
+        title: "DeleteFileSong".to_string(),
+        artist: "Tester".to_string(),
+        album: Some("Album".to_string()),
+        artwork_url: None,
+        duration_sec: Some(120.0),
+        extra_json: "{}".to_string(),
+    };
+
+    let dl_dir = tmp.path().join("downloads");
+    let tasks = engine
+        .enqueue_download(
+            vec![t1.clone(), t2.clone()],
+            AudioQuality::Low,
+            Some(dl_dir.to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 2);
+
+    // 等待两首下载全部完成
+    let mut final_tasks = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let list = engine.list_downloads().unwrap();
+        if list.len() == 2 && list.iter().all(|d| d.state == DownloadState::Completed) {
+            final_tasks = list;
+            break;
+        }
+    }
+    assert_eq!(final_tasks.len(), 2);
+
+    let d1 = final_tasks.iter().find(|d| d.track_uid == t1.uid).unwrap();
+    let d2 = final_tasks.iter().find(|d| d.track_uid == t2.uid).unwrap();
+    let p1 = Path::new(d1.final_path.as_deref().unwrap()).to_path_buf();
+    let p2 = Path::new(d2.final_path.as_deref().unwrap()).to_path_buf();
+    assert!(p1.exists() && p2.exists());
+
+    // 1. 仅删下载记录：保留文件与 tracks 表元数据
+    engine.delete_download_task(&d1.id, false).await.unwrap();
+    assert!(p1.exists(), "delete_file=false 时应保留已下载音频");
+    assert!(engine.get_track(&t1.uid).unwrap().is_some());
+
+    // 2. 删除记录与文件：删除音频文件但仍保留 tracks 表元数据供歌单/收藏引用
+    engine.delete_download_task(&d2.id, true).await.unwrap();
+    assert!(!p2.exists(), "delete_file=true 时应删除已下载音频");
+    assert!(engine.get_track(&t2.uid).unwrap().is_some());
+    assert!(engine.list_downloads().unwrap().is_empty());
+}

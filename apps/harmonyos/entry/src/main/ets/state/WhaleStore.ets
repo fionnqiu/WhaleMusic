@@ -32,6 +32,8 @@ import {
 import { HarmonyAudioPlayer } from '../audio/HarmonyAudioPlayer';
 import { AVMetadataPayload, AVPlaybackStatePayload, AVSessionManager } from '../audio/AVSessionManager';
 import { BackgroundTaskHelper } from '../audio/BackgroundTaskHelper';
+import { CredentialKeyStore } from '../storage/CredentialKeyStore';
+import { WhaleEventListener } from '../bridge/WhaleCoreBridge';
 
 const DOMAIN = 0x0026;
 
@@ -116,6 +118,29 @@ export class WhaleStore {
   private currentRawLyricUid: string = '';
   private currentRawLyric: string = '';
   private lastSentMetaKey: string = '';
+  private engineEventListener: WhaleEventListener | null = null;
+  private diskWriteChain: Promise<void> = Promise.resolve();
+
+  /** 串行异步写入沙箱文件，避免 UI 主线程同步写盘及并发写同一路径引发截断竞态。 */
+  private enqueueAsyncFileWrite(path: string, content: string): void {
+    this.diskWriteChain = this.diskWriteChain.then(async () => {
+      let f: fileIo.File | null = null;
+      try {
+        f = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+        await fileIo.write(f.fd, content);
+      } catch (_err) {
+        // Ignore non-fatal sandbox write failures.
+      } finally {
+        if (f !== null) {
+          try {
+            await fileIo.close(f.fd);
+          } catch (_closeErr) {
+            // Ignore close failure.
+          }
+        }
+      }
+    });
+  }
 
   static get(): WhaleStore {
     if (WhaleStore.instance === null) {
@@ -222,22 +247,13 @@ export class WhaleStore {
     if (filesDir.length === 0) {
       return;
     }
-    try {
-      const path = `${filesDir}/theme_mode.json`;
-      const f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, JSON.stringify({
-          mode: AppStorage.get<AppThemeMode>('wm_themeMode') ?? 'system',
-          components: AppStorage.get<Record<string, ComponentMaterialConfig>>('wm_componentMaterials')
-            ?? WhaleTheme.defaultComponentMaterials()
-        }));
-        fileIo.fsyncSync(f.fd);
-      } finally {
-        fileIo.closeSync(f.fd);
-      }
-    } catch (_err) {
-      // Ignore non-fatal persistence errors.
-    }
+    const path = `${filesDir}/theme_mode.json`;
+    const body = JSON.stringify({
+      mode: AppStorage.get<AppThemeMode>('wm_themeMode') ?? 'system',
+      components: AppStorage.get<Record<string, ComponentMaterialConfig>>('wm_componentMaterials')
+        ?? WhaleTheme.defaultComponentMaterials()
+    });
+    this.enqueueAsyncFileWrite(path, body);
   }
 
   /** 实时切换应用外观模式（跟随系统 / 浅色模式 / 深色模式）并持久化到本地文件 */
@@ -325,16 +341,8 @@ export class WhaleStore {
     this.setComponentImmersiveStyle('dock', style);
   }
 
-  /** 根据深浅色模式同步顶部系统状态栏图标及文字颜色（播放页已跟随系统深浅色） */
+  /** 状态栏样式由 HdsNavigation/HdsNavDestination 的 systemBarStyle 统一接管，不再混用 setWindowSystemBarProperties（避免转场闪烁）。 */
   syncWindowStatusBar(_forceDarkOverlay?: boolean): void {
-    const win = AppStorage.get<window.Window | null>('mainWindow');
-    if (win === null || win === undefined) {
-      return;
-    }
-    const isDark = AppStorage.get<boolean>('isDarkMode') ?? false;
-    win.setWindowSystemBarProperties({
-      statusBarContentColor: isDark ? '#E5FFFFFF' : '#E5000000'
-    }).catch(() => {});
   }
 
   /** 弹出鸿蒙原生沉浸光感顶部即时反馈（PromptAction.showToast，自动适配系统光感厚度）。 */
@@ -399,14 +407,18 @@ export class WhaleStore {
         AppStorage.get<boolean>('wm_mixWithOthers') ?? false,
         AppStorage.get<boolean>('wm_autoResumeAfterInterrupt') ?? true
       );
-      const ver = WhaleCoreBridge.initEngine(filesDir);
+      const secretKeyHex = await CredentialKeyStore.getOrCreateSecretKeyHex(filesDir);
+      const ver = await WhaleCoreBridge.initEngine(filesDir, secretKeyHex);
       AppStorage.setOrCreate<string>('wm_engineVersion', ver);
       AppStorage.setOrCreate<boolean>('wm_engineReady', true);
       this.initialized = true;
 
-      WhaleCoreBridge.addEventListener((ev: WhaleEventEnvelope) => {
-        this.handleEngineEvent(ev);
-      });
+      if (this.engineEventListener === null) {
+        this.engineEventListener = (ev: WhaleEventEnvelope) => {
+          this.handleEngineEvent(ev);
+        };
+        WhaleCoreBridge.addEventListener(this.engineEventListener);
+      }
 
       const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
       await this.avSessionMgr.init(ctx, {
@@ -959,6 +971,7 @@ export class WhaleStore {
           this.playTrackInternal(track, undefined, qualityIdOverride, attemptCount + 1, reqId, requestedQualityLabel).catch(() => {});
           return;
         }
+        this.audioPlayer.resetOnError().catch(() => {});
         AppStorage.setOrCreate<boolean>('wm_isBuffering', false);
         AppStorage.setOrCreate<boolean>('wm_isPlaying', false);
         AppStorage.setOrCreate<string>('wm_playbackError', reason);
@@ -1037,9 +1050,14 @@ export class WhaleStore {
             return;
           }
           AppStorage.setOrCreate<boolean>('wm_isPlaying', isPlaying);
+          const abilityCtx = AppStorage.get<common.UIAbilityContext>('abilityContext');
           if (isPlaying) {
+            // 系统打断恢复续播时重新申请 AUDIO_PLAYBACK 长时任务，防止退后台静音
+            this.bgTaskHelper.start(abilityCtx).catch(() => {});
             this.avSessionMgr.ensureActivated();
             this.syncAVSessionMetadata();
+          } else {
+            this.bgTaskHelper.stop(abilityCtx).catch(() => {});
           }
           this.syncAVSessionState();
         }
@@ -1135,12 +1153,7 @@ export class WhaleStore {
         durationMs: AppStorage.get<number>('wm_durationMs') ?? 0,
         loopMode: AppStorage.get<number>('wm_loopMode') ?? LOOP_LIST
       };
-      const file = fileIo.openSync(
-        path,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
-      fileIo.writeSync(file.fd, JSON.stringify(payload));
-      fileIo.closeSync(file);
+      this.enqueueAsyncFileWrite(path, JSON.stringify(payload));
     } catch (_err) {
       // Ignore transient sandbox write error.
     }
@@ -1248,21 +1261,11 @@ export class WhaleStore {
     if (path.length === 0) {
       return;
     }
-    try {
-      const payload: AudioFocusPrefsPayload = {
-        mixWithOthers: AppStorage.get<boolean>('wm_mixWithOthers') ?? false,
-        autoResumeAfterInterrupt: AppStorage.get<boolean>('wm_autoResumeAfterInterrupt') ?? true
-      };
-      const f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, JSON.stringify(payload));
-        fileIo.fsyncSync(f.fd);
-      } finally {
-        fileIo.closeSync(f.fd);
-      }
-    } catch (_err) {
-      // Ignore write failures for audio focus prefs.
-    }
+    const payload: AudioFocusPrefsPayload = {
+      mixWithOthers: AppStorage.get<boolean>('wm_mixWithOthers') ?? false,
+      autoResumeAfterInterrupt: AppStorage.get<boolean>('wm_autoResumeAfterInterrupt') ?? true
+    };
+    this.enqueueAsyncFileWrite(path, JSON.stringify(payload));
   }
 
   /** 设置是否允许与其他应用同时播放音频，并即时同步底层 AudioSession 混音策略。 */
@@ -1483,6 +1486,9 @@ export class WhaleStore {
     await this.audioPlayer.pause();
     AppStorage.setOrCreate<boolean>('wm_isPlaying', false);
     this.saveLastPlaybackState(true);
+    // 遵循后台长时任务一致性规范：用户主动暂停时及时取消 AUDIO_PLAYBACK 任务
+    const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
+    await this.bgTaskHelper.stop(ctx);
     this.syncAVSessionState();
   }
 
@@ -1796,10 +1802,24 @@ export class WhaleStore {
   }
 
   async release(): Promise<void> {
+    this.clearBufferingWatchdog();
+    if (this.sleepTimerInterval !== -1) {
+      clearInterval(this.sleepTimerInterval);
+      this.sleepTimerInterval = -1;
+    }
+    if (this.toastTimer !== -1) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
+    if (this.engineEventListener !== null) {
+      WhaleCoreBridge.removeEventListener(this.engineEventListener);
+      this.engineEventListener = null;
+    }
     await this.audioPlayer.release();
     await this.avSessionMgr.release();
     const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
-    await this.bgTaskHelper.stop(ctx);
+    await this.bgTaskHelper.release(ctx);
+    this.initialized = false;
   }
 
   // ───────────────────────── 歌单排序持久化 ─────────────────────────
@@ -1934,25 +1954,10 @@ export class WhaleStore {
       return;
     }
     if (this.cloudCache === null) {
-      try {
-        if (fileIo.accessSync(path)) {
-          fileIo.unlinkSync(path);
-        }
-      } catch (_err) {
-        // Ignore cleanup errors.
-      }
+      fileIo.unlink(path).catch(() => {});
       return;
     }
-    try {
-      const f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, JSON.stringify(this.cloudCache));
-      } finally {
-        fileIo.closeSync(f.fd);
-      }
-    } catch (_err) {
-      // Ignore non-fatal cache write errors.
-    }
+    this.enqueueAsyncFileWrite(path, JSON.stringify(this.cloudCache));
   }
 
   getCachedCloudPlaylists(platformId: string, userId: string): MusicSheet[] | null {

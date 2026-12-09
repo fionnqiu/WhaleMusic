@@ -1,4 +1,4 @@
-import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, common, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
@@ -9,6 +9,7 @@ import {
   ComponentMaterialConfig,
   WhaleTheme
 } from '../theme/WhaleTheme';
+import { SmoothCorner } from '../theme/SmoothCorner';
 import { WhaleStore } from '../state/WhaleStore';
 
 const DOMAIN = 0x0026;
@@ -139,40 +140,39 @@ export default class EntryAbility extends UIAbility {
         ? false
         : newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
     AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
-    this.applyStatusBarColor(isDark);
   }
 
   onDestroy(): void {
-    if (this.mainWindow !== null) {
-      try {
-        this.mainWindow.off('windowSizeChange');
-        this.mainWindow.off('avoidAreaChange');
-      } catch (_err) {
-        // Ignore teardown race when window is already destroyed.
-      }
-      this.mainWindow = null;
-    }
+    // 销毁期彻底释放播放器、AVSession、长时任务、定时器与事件监听
+    WhaleStore.get().release().catch(() => {});
+    AppStorage.setOrCreate<common.UIAbilityContext | undefined>('abilityContext', undefined);
     AppStorage.setOrCreate<window.Window | null>('mainWindow', null);
     hilog.info(DOMAIN, 'WhaleEntry', 'Ability onDestroy');
   }
 
   /**
-   * 同步状态栏与底部导航条避让区高度到 AppStorage（单位 vp）。
-   * 必须在 `windowStage.loadContent` 完成后调用，确保 `win.getUIContext()` 已就绪而不抛异常。
+   * 同步状态栏、底部导航条与横屏挖孔区（left/right）避让区高度到 AppStorage（单位 vp），
+   * 并同步屏幕虚拟像素比到 SmoothCorner 缓存，避免调用已废弃的全局 vp2px()。
    */
   private syncSafeAreas(win: window.Window): void {
     try {
       const uiCtx = win.getUIContext();
+      SmoothCorner.setDensity(uiCtx.vp2px(1));
       const avoidTop = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const avoidBottom = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const avoidCutout = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const topVp = uiCtx.px2vp(avoidTop.topRect.height);
       const bottomVp = uiCtx.px2vp(avoidBottom.bottomRect.height);
+      const leftVp = uiCtx.px2vp(avoidCutout.leftRect.width);
+      const rightVp = uiCtx.px2vp(avoidCutout.rightRect.width);
       if (topVp >= 0) {
         AppStorage.setOrCreate<number>('topSafeVp', topVp);
       }
       if (bottomVp >= 0) {
         AppStorage.setOrCreate<number>('bottomSafeVp', bottomVp);
       }
+      AppStorage.setOrCreate<number>('leftSafeVp', leftVp >= 0 ? leftVp : 0);
+      AppStorage.setOrCreate<number>('rightSafeVp', rightVp >= 0 ? rightVp : 0);
     } catch (_err) {
       // Fallback safely before UIContext is ready.
     }
@@ -241,6 +241,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    if (this.mainWindow !== null) {
+      try {
+        this.mainWindow.off('windowSizeChange');
+        this.mainWindow.off('avoidAreaChange');
+      } catch (_err) {
+        // Ignore teardown race when window is already destroyed.
+      }
+      this.mainWindow = null;
+    }
     hilog.info(DOMAIN, 'WhaleEntry', 'Ability onWindowStageDestroy');
   }
 

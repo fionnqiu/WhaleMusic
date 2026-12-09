@@ -1,10 +1,4 @@
-import {
-  curves,
-  ItemRestriction,
-  SegmentButton,
-  SegmentButtonOptions,
-  SegmentButtonTextItem
-} from '@kit.ArkUI';
+import { curves } from '@kit.ArkUI';
 import {
   AlbumItem,
   AppSettings,
@@ -20,7 +14,6 @@ import {
   WhaleCoreBridge
 } from '../bridge/WhaleCoreBridge';
 import { QualityIconVisual, WhaleTheme } from '../theme/WhaleTheme';
-import { SmoothCorner } from '../theme/SmoothCorner';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import {
   defaultAppSettings,
@@ -33,10 +26,17 @@ import {
 } from '../state/WhaleStore';
 import { isBuiltinPlatformId, PlatformLogo } from './PlatformLogo';
 import { G2Artwork } from './G2Container';
-import { TrackRow } from './TrackRow';
 import { SheetNavParam } from './SheetDetailView';
-
-type ActionDrawerSubPage = 'root' | 'artist' | 'playlist' | 'download' | 'quality' | 'sleepTimer';
+import { NowPlayingBlurBackdrop } from './nowplaying/NowPlayingBlurBackdrop';
+import { NowPlayingProgressBar } from './nowplaying/NowPlayingProgressBar';
+import { NowPlayingLyricsPanel } from './nowplaying/NowPlayingLyricsPanel';
+import {
+  ActionDrawerSubPage,
+  NowPlayingActionDrawer,
+  NowPlayingLyricSettingsDrawer,
+  NowPlayingQueueDrawer,
+  ResolvedArtistTarget
+} from './nowplaying/NowPlayingDrawers';
 
 interface TrackExtraArtist {
   name?: string;
@@ -57,18 +57,13 @@ interface TrackExtraPayload {
   artists?: TrackExtraArtist[];
 }
 
-interface ResolvedArtistTarget {
-  name: string;
-  id: string;
-}
-
 /**
  * HarmonyOS 7 华为音乐式一镜到底全屏播放页：
  * - 展开/收起：以底部 Dock 播控区域（`wm_dockPlayX/Y/W/H`）为精确起点与终点，
  *   整页画布（含封面、歌名、内联歌词、进度条与控制栏）随外框容器等比居中缩放并连续淡入淡出，形成流畅漏斗吸入动效；
  * - 封面主页 ↔ 歌词页（`sm`）：单一水平进度 `pageP`（0 → 1）实时驱动顶栏双点指示器拉伸、
  *   大封面缩小锚定至歌词页左上角 `46vp` 迷你封面、内联歌词淡出，以及底部主播控自然下沉释放歌词空间；
- * - 封面页信息层级：歌名与进度条之间展示 1–2 行实时同步歌词，底部 5 键播控与 3 枚纯图标拉开舒适间距并整体上移；
+ * - 封面页信息层级：歌名与进度条之间展示 1–2 行实时同步歌词，底部 5 键播控与 4 枚工具图标（音质 · 下载 · 加歌单 · 更多操作）拉开舒适间距并整体上移；
  * - 歌词页右下角合并为单一「词」按钮（`lyrics_square`），点击呼出歌词设置底部抽屉（大小 / 双语翻译 / 快慢调节）。
  */
 @Component
@@ -80,8 +75,6 @@ export struct NowPlayingSheet {
   @StorageProp('wm_currentSource') currentSource: PlayableSource | null = null;
   @StorageProp('wm_isPlaying') isPlaying: boolean = false;
   @StorageProp('wm_isBuffering') isBuffering: boolean = false;
-  @StorageProp('wm_positionMs') positionMs: number = 0;
-  @StorageProp('wm_durationMs') durationMs: number = 0;
   @StorageProp('wm_loopMode') loopMode: number = LOOP_LIST;
   @StorageProp('wm_sleepTimerMode') sleepTimerMode: SleepTimerMode = 'off';
   @StorageProp('wm_sleepTimerRemainSec') sleepTimerRemainSec: number = 0;
@@ -93,16 +86,16 @@ export struct NowPlayingSheet {
   @StorageProp('wm_playerBackPressTick') @Watch('onPlayerBackPressTick') playerBackPressTick: number = 0;
   @StorageProp('wm_availableQualities') availableQualities: QualityOption[] = [];
   @StorageProp('wm_lyricLines') lyricLines: LyricLine[] = [];
-  @StorageProp('wm_activeLyricIdx') @Watch('onActiveLyricChanged') activeLyricIdx: number = -1;
+  @StorageProp('wm_activeLyricIdx') activeLyricIdx: number = -1;
   @StorageProp('wm_lyricOffsetMs') lyricOffsetMs: number = 0;
-  @StorageProp('wm_lyricSizeLevel') @Watch('onLyricSizeStoreChanged') lyricSizeLevel: number = 1;
+  @StorageProp('wm_lyricSizeLevel') lyricSizeLevel: number = 1;
   @StorageProp('wm_showTranslation') showTranslation: boolean = true;
   @StorageProp('wm_favoriteUids') favoriteUids: string[] = [];
   @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
   @StorageProp('wm_playlists') playlists: Playlist[] = [];
   @StorageProp('wm_queue') queue: Track[] = [];
   @StorageProp('wm_queueIndex') queueIndex: number = -1;
-  @StorageProp('isDarkMode') @Watch('onDarkModeChanged') isDarkMode: boolean = false;
+  @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @StorageProp('topSafeVp') topSafeVp: number = 36;
   @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
@@ -119,9 +112,8 @@ export struct NowPlayingSheet {
 
   /** 容器从播控台原地展开至全屏的连续进度：0 = 播控台胶囊，1 = 全屏 */
   @State private openP: number = 0;
-  /** 独立透明度与动态模糊轨道：与几何弹簧解耦，使松手后 RenderService 按真实「前慢后快」曲线提前溶解，避免末尾模糊盖住播控台再突跳 */
+  /** 独立透明度轨道：与几何弹簧解耦，避免收口阶段拖尾残影 */
   @State private cardOpacity: number = 0;
-  @State private cardBlur: number = 0;
   /** 缩小过程中歌曲封面的额外通透系数（1 = 全屏实色，收拢过程适度加大透明度让封面更轻盈通透） */
   @State private coverShrinkOpacity: number = 1;
   /** 封面主页与歌词页切换的连续进度：0 = 封面主页，1 = 歌词页 */
@@ -132,47 +124,19 @@ export struct NowPlayingSheet {
   @State private showLyricDrawer: boolean = false;
   @State private showActionDrawer: boolean = false;
   @State private actionSubPage: ActionDrawerSubPage = 'root';
-  @State private customSleepMinText: string = '';
   // 从歌手/专辑详情直返播放页时的轻量水平入场位移（全屏背景保持不透明以防透出「我的」页）
   @State private directRestoreSlideX: number = 0;
-  // 实测底部抽屉真实高度用于顶部双角 G2 裁剪，避免写死高度误裁切底边内容
-  @State private queueDrawerH: number = 0;
-  @State private lyricDrawerH: number = 0;
-  @State private actionDrawerH: number = 0;
-  // 抽屉顶栏下拉跟手压回位移
-  @State private queueDragY: number = 0;
-  @State private lyricDragY: number = 0;
-  @State private actionDragY: number = 0;
+  @State private cachedParsedArtists: ResolvedArtistTarget[] = [];
+
   // 播控按钮交互动效状态（按压弹性缩放 & 符号轻弹触发计数）
   @State private playBtnPressed: boolean = false;
   @State private loopBounceTick: number = 0;
   @State private prevBounceTick: number = 0;
   @State private nextBounceTick: number = 0;
   @State private queueBounceTick: number = 0;
-  @State private isSeeking: boolean = false;
-  @State private seekDraftMs: number = 0;
   @State private coverLoadFailed: boolean = false;
   @State private hostW: number = 0;
   @State private hostH: number = 0;
-
-  @State @Watch('onLyricSizeIndexChanged') lyricSizeIndexes: number[] = [1];
-  @State private lyricSizeSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [
-      { text: '小' },
-      { text: '标准' },
-      { text: '大' },
-      { text: '特大' }
-    ] as ItemRestriction<SegmentButtonTextItem>,
-    multiply: false,
-    fontColor: '#CCFFFFFF',
-    selectedFontColor: '#FFFFFF',
-    fontSize: 12,
-    selectedFontSize: 12,
-    fontWeight: FontWeight.Medium,
-    selectedFontWeight: FontWeight.Bold,
-    backgroundColor: '#26FFFFFF',
-    selectedBackgroundColor: '#3B9EFF'
-  });
 
   private dragStartPageP: number = 0;
   private dragStartOpenP: number = 1;
@@ -180,16 +144,12 @@ export struct NowPlayingSheet {
   private openAnimSeq: number = 0;
   private allowHorizontalSwipe: boolean = false;
   private allowVerticalDismiss: boolean = false;
-  private syncingSizeSeg: boolean = false;
   private navLookupBusy: boolean = false;
-  private lyricScroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
-    this.syncSizeIndexFromStore();
-    this.syncLyricSegmentTheme();
+    this.cachedParsedArtists = this.computeParsedTrackArtists();
     this.openP = this.showNowPlaying ? 1 : 0;
     this.cardOpacity = this.showNowPlaying ? 1 : 0;
-    this.cardBlur = 0;
     this.coverShrinkOpacity = 1;
     this.isClosedIdle = !this.showNowPlaying;
     this.pageP = 0;
@@ -204,33 +164,9 @@ export struct NowPlayingSheet {
     AppStorage.setOrCreate<number>('wm_playerDragP', -1);
   }
 
-  onDarkModeChanged(): void {
-    this.syncLyricSegmentTheme();
-  }
-
-  /** 根据深浅色模式同步歌词字号分段按钮颜色，确保浅色抽屉下对比度清晰。 */
-  private syncLyricSegmentTheme(): void {
-    this.lyricSizeSegmentOptions = SegmentButtonOptions.capsule({
-      buttons: [
-        { text: '小' },
-        { text: '标准' },
-        { text: '大' },
-        { text: '特大' }
-      ] as ItemRestriction<SegmentButtonTextItem>,
-      multiply: false,
-      fontColor: this.isDarkMode ? '#CCFFFFFF' : '#B3111827',
-      selectedFontColor: '#FFFFFF',
-      fontSize: 12,
-      selectedFontSize: 12,
-      fontWeight: FontWeight.Medium,
-      selectedFontWeight: FontWeight.Bold,
-      backgroundColor: this.isDarkMode ? '#26FFFFFF' : '#14111827',
-      selectedBackgroundColor: this.isDarkMode ? '#3B9EFF' : '#0A66FF'
-    });
-  }
-
   onTrackChanged(): void {
     this.coverLoadFailed = false;
+    this.cachedParsedArtists = this.computeParsedTrackArtists();
   }
 
   onShowChanged(): void {
@@ -244,11 +180,9 @@ export struct NowPlayingSheet {
         this.openAnimSeq++;
         this.openP = 1;
         this.cardOpacity = 1;
-        this.cardBlur = 0;
         this.coverShrinkOpacity = 1;
         this.directRestoreSlideX = -24;
         if (restoreDrawer) {
-          this.actionDragY = 0;
           this.actionSubPage = 'root';
           this.showActionDrawer = true;
         }
@@ -273,7 +207,6 @@ export struct NowPlayingSheet {
         this.openAnimSeq++;
         this.openP = 0;
         this.cardOpacity = 0;
-        this.cardBlur = 0;
         this.coverShrinkOpacity = 1;
         this.isClosedIdle = true;
         return;
@@ -305,30 +238,10 @@ export struct NowPlayingSheet {
     this.showNowPlaying = false;
   }
 
-  onLyricSizeStoreChanged(): void {
-    this.syncSizeIndexFromStore();
-  }
-
-  onLyricSizeIndexChanged(): void {
-    if (this.syncingSizeSeg || this.lyricSizeIndexes.length === 0) {
-      return;
-    }
-    WhaleStore.get().setLyricSizeLevel(this.lyricSizeIndexes[0]);
-  }
-
-  private syncSizeIndexFromStore(): void {
-    this.syncingSizeSeg = true;
-    const clamped = Math.max(0, Math.min(3, this.lyricSizeLevel));
-    this.lyricSizeIndexes = [clamped];
-    this.syncingSizeSeg = false;
-  }
-
   private animateOpenTo(target: number): void {
     const seq = ++this.openAnimSeq;
-    // 从播控台展开时给轻微初始柔焦，随后平滑锐化显现
     if (this.openP < 0.05) {
       this.cardOpacity = 0;
-      this.cardBlur = 8;
     }
     this.getUIContext().animateTo({ curve: curves.springMotion(0.46, 1.0) }, () => {
       if (this.openAnimSeq === seq) {
@@ -341,7 +254,6 @@ export struct NowPlayingSheet {
     }, () => {
       if (this.openAnimSeq === seq) {
         this.cardOpacity = 1;
-        this.cardBlur = 0;
         this.coverShrinkOpacity = 1;
       }
     });
@@ -349,8 +261,6 @@ export struct NowPlayingSheet {
 
   private animateCloseToDock(): void {
     const seq = ++this.openAnimSeq;
-    // 总时长对齐展开动画（response=0.46），微留 1.02 阻尼缓冲使后半段依然舒缓平顺，
-    // 卡片溶解与封面通透同步落在 220–380ms 区间自然入槽
     const o = this.clampedOpen();
     const dissolveDuration = Math.max(260, Math.round(380 * Math.pow(Math.max(0.08, o), 0.40)));
     const coverFadeDuration = Math.max(220, Math.round(320 * Math.pow(Math.max(0.08, o), 0.40)));
@@ -361,7 +271,6 @@ export struct NowPlayingSheet {
         if (this.openAnimSeq === seq && !this.showNowPlaying) {
           this.isClosedIdle = true;
           this.pageP = 0;
-          this.cardBlur = 0;
           this.coverShrinkOpacity = 1;
           if (this.onCollapsed !== undefined) {
             this.onCollapsed();
@@ -380,11 +289,9 @@ export struct NowPlayingSheet {
     }, () => {
       if (this.openAnimSeq === seq) {
         this.cardOpacity = 0;
-        this.cardBlur = 10;
       }
     });
 
-    // 歌曲封面在缩小飞行期间额外适度提高透明度（不透明度柔和降至 0.25，叠乘外层 cardOpacity 顺滑消融）
     this.getUIContext().animateTo({
       duration: coverFadeDuration,
       curve: curves.cubicBezierCurve(0.45, 0.0, 0.55, 1.0)
@@ -393,17 +300,6 @@ export struct NowPlayingSheet {
         this.coverShrinkOpacity = 0.25;
       }
     });
-  }
-
-  onActiveLyricChanged(): void {
-    const lyricsVisible = this.breakpoint !== 'sm' || this.pageP >= 0.5;
-    if (this.activeLyricIdx >= 0 && lyricsVisible) {
-      try {
-        this.lyricScroller.scrollToIndex(this.activeLyricIdx, true, ScrollAlign.CENTER);
-      } catch (_err) {
-        // 切歌瞬间索引尚未对齐时安全忽略
-      }
-    }
   }
 
   private switchPage(targetPage: number, gestureVelocityX: number = 0): void {
@@ -416,7 +312,6 @@ export struct NowPlayingSheet {
       normVel = Math.max(-3, Math.min(8, rawVelP / remaining));
     }
     this.isPageTransitioning = true;
-    // 采用继承松手速度的临界阻尼弹簧（2 * sqrt(228) ≈ 30.2），确保滑手衔接平滑、零过冲回弹
     this.getUIContext().animateTo({
       curve: curves.interpolatingSpring(normVel, 1, 228, 30.2),
       onFinish: () => {
@@ -427,9 +322,6 @@ export struct NowPlayingSheet {
     }, () => {
       this.pageP = targetPage;
     });
-    if (targetPage === 1) {
-      this.onActiveLyricChanged();
-    }
   }
 
   // ───────────────────────── 几何与连续动画插值计算 ─────────────────────────
@@ -499,54 +391,15 @@ export struct NowPlayingSheet {
     return Math.max(0, Math.min(1, (this.clampedOpen() - 0.22) / 0.78));
   }
 
-  private miniPreviewOpacity(): number {
-    // 末段由底层真实播控台提前清晰承接，禁用播放页内迷你预览文字避免双层叠影
-    return 0;
-  }
-
-  /**
-   * 跟手下拉阶段的不透明度（前慢后快三次缓入）：
-   * - 即使拉到最小卡片态（openP = 0.18）仍保留约 0.72 实体感，绝不在手中提前凭空消失；
-   * - 真正溶解交由松手飞入播控台过程顺滑完成。
-   */
   private dragOpacityForOpen(openVal: number): number {
     const collapse = Math.max(0, Math.min(1, 1 - openVal));
     return Math.max(0.72, 1 - 0.34 * collapse * collapse * collapse);
-  }
-
-  /**
-   * 跟手下拉阶段的轻微柔焦（前慢后快三次缓入）：
-   * - 接近全屏返回 0 跳过模糊通道；下拉至最小卡片仅轻微柔焦至 4.5vp，保持自然实体观感。
-   */
-  private dragBlurForOpen(openVal: number): number {
-    const collapse = Math.max(0, Math.min(1, 1 - openVal));
-    if (collapse <= 0.04) {
-      return 0;
-    }
-    return 5.5 * collapse * collapse * collapse;
   }
 
   /** 跟手下拉过程中歌曲封面的额外通透度：适度提高透明度（不透明度平滑降至约 0.62），减轻大封面的遮挡厚重感。 */
   private dragCoverOpacityForOpen(openVal: number): number {
     const collapse = Math.max(0, Math.min(1, 1 - openVal));
     return Math.max(0.58, 1 - 0.52 * Math.pow(collapse, 1.8));
-  }
-
-  private miniPreviewX(): number {
-    const relCoverX = this.sharedCoverX() - this.morphBoxX();
-    return relCoverX + this.sharedCoverSize() + 10;
-  }
-
-  private miniPreviewY(): number {
-    return this.sharedCoverY() - this.morphBoxY();
-  }
-
-  private miniPreviewWidth(): number {
-    return Math.max(80, this.morphBoxW() - this.miniPreviewX() - 10);
-  }
-
-  private miniPreviewHeight(): number {
-    return Math.max(36, this.sharedCoverSize());
   }
 
   private sharedCoverX(): number {
@@ -758,40 +611,6 @@ export struct NowPlayingSheet {
     return `${mins}:${ss}`;
   }
 
-  private sleepTimerSummary(): string {
-    if (this.sleepTimerMode === 'waiting_track_end') {
-      return '播完当前歌曲关闭';
-    }
-    if (this.sleepTimerMode === 'countdown' && this.sleepTimerRemainSec > 0) {
-      return `剩余 ${this.formatRemainMMSS(this.sleepTimerRemainSec)}`;
-    }
-    return '未开启';
-  }
-
-  private isCustomSleepActive(): boolean {
-    if (this.sleepTimerMode === 'off' || this.sleepTimerSelectedMin <= 0) {
-      return false;
-    }
-    return [15, 30, 45, 60].indexOf(this.sleepTimerSelectedMin) === -1;
-  }
-
-  private applyCustomSleepTimer(): void {
-    const raw = this.customSleepMinText.trim();
-    const mins = parseInt(raw, 10);
-    if (isNaN(mins) || mins < 1) {
-      WhaleStore.get().showToast('请输入至少 1 分钟的定时时长');
-      return;
-    }
-    const clamped = Math.min(1440, mins);
-    this.customSleepMinText = String(clamped);
-    WhaleStore.get().setSleepTimerMinutes(clamped);
-    try {
-      this.getUIContext().getFocusController().clearFocus();
-    } catch (_err) {
-      // Ignore focus clear failures.
-    }
-  }
-
   private isFavorite(): boolean {
     if (this.currentTrack === null) {
       return false;
@@ -805,7 +624,14 @@ export struct NowPlayingSheet {
 
   private resolvedSourceDisplayName(): string {
     if (this.currentSource?.is_local) {
-      return '本地文件直读';
+      const localSid = this.currentSource.resolved_plugin_id ?? '';
+      if (localSid === 'stream_cache') {
+        return '本地缓存';
+      }
+      if (localSid === 'local_download') {
+        return '已下载';
+      }
+      return '本地音频';
     }
     const sid = this.resolvedSourceId();
     if (sid.length === 0) {
@@ -1129,6 +955,13 @@ export struct NowPlayingSheet {
   }
 
   private parsedTrackArtists(): ResolvedArtistTarget[] {
+    if (this.cachedParsedArtists.length > 0 || this.currentTrack === null) {
+      return this.cachedParsedArtists;
+    }
+    return this.computeParsedTrackArtists();
+  }
+
+  private computeParsedTrackArtists(): ResolvedArtistTarget[] {
     const track = this.currentTrack;
     if (track === null) {
       return [];
@@ -1355,9 +1188,13 @@ export struct NowPlayingSheet {
           MenuItem({ content: pl.name })
             .onClick(async () => {
               if (this.currentTrack !== null) {
-                await WhaleCoreBridge.addTracksToPlaylist(pl.id, [this.currentTrack]);
-                WhaleStore.get().refreshPlaylists();
-                WhaleStore.get().showSuccess(`已添加到歌单「${pl.name}」`);
+                try {
+                  await WhaleCoreBridge.addTracksToPlaylist(pl.id, [this.currentTrack]);
+                  WhaleStore.get().refreshPlaylists();
+                  WhaleStore.get().showSuccess(`已添加到歌单「${pl.name}」`);
+                } catch (err) {
+                  WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                }
               }
             })
         }, (pl: Playlist) => pl.id)
@@ -1369,7 +1206,7 @@ export struct NowPlayingSheet {
 
   @Builder
   TopHeaderBar() {
-    // 顶部栏：左 ∨ 收起 | 中 弹性拉伸双点指示器 | 右 更多菜单（唤出底部操作抽屉）
+    // 顶部栏：左 ∨ 收起 | 中 弹性拉伸双点指示器 | 右 对称透明占位（操作抽屉入口已移至底部操作栏）
     Row() {
       Button({ type: ButtonType.Circle, stateEffect: true }) {
         SymbolGlyph($r('sys.symbol.chevron_down'))
@@ -1403,6 +1240,7 @@ export struct NowPlayingSheet {
             .opacity(0.4 + 0.6 * this.clampedPage())
         }
         .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+        .responseRegion({ x: -6, y: -12, width: 64, height: 48 })
         .accessibilityText('切换封面与歌词')
         .onClick(() => {
           this.switchPage(this.pageP < 0.5 ? 1 : 0);
@@ -1416,18 +1254,9 @@ export struct NowPlayingSheet {
 
       Blank()
 
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.dot_grid_1x2_circle'))
-          .fontSize(22)
-          .fontColor([this.showActionDrawer ? this.npAccent() : this.npIconPrimary()])
-      }
-      .width(40)
-      .height(40)
-      .backgroundColor(this.showActionDrawer ? this.npIconActiveBg() : Color.Transparent)
-      .accessibilityText('更多操作')
-      .onClick(() => {
-        this.setActionDrawerOpen(true);
-      })
+      Column()
+        .width(40)
+        .height(40)
     }
     .width('100%')
     .height(42)
@@ -1463,10 +1292,19 @@ export struct NowPlayingSheet {
           .borderRadius(this.sharedCoverRadius())
         }
 
-        // 封面左下角低对比音质/音源角标：切入歌词或缩回 Dock 时自然消隐
-        if (this.currentTrack !== null && this.breakpoint === 'sm' && this.clampedPage() <= 0.4) {
-          Row({ space: 6 }) {
-            Text(this.currentQualityDisplayLabel())
+        // 封面左下角低对比音质/音源角标：切入歌词或缩回 Dock 时通过 visibility 平滑隐去，避免频繁增删节点
+        Row({ space: 6 }) {
+          Text(this.currentQualityDisplayLabel())
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#E6FFFFFF')
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+            .backgroundColor('#73000000')
+            .borderRadius(6)
+            .border({ width: 0.5, color: '#33FFFFFF' })
+
+          if (!this.currentSource?.is_local) {
+            Text(this.resolvedSourceDisplayName())
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
               .fontColor('#E6FFFFFF')
@@ -1474,21 +1312,15 @@ export struct NowPlayingSheet {
               .backgroundColor('#73000000')
               .borderRadius(6)
               .border({ width: 0.5, color: '#33FFFFFF' })
-
-            if (!this.currentSource?.is_local) {
-              Text(this.resolvedSourceDisplayName())
-                .fontSize(10)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#E6FFFFFF')
-                .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-                .backgroundColor('#73000000')
-                .borderRadius(6)
-                .border({ width: 0.5, color: '#33FFFFFF' })
-            }
           }
-          .padding({ left: 12, bottom: 12 })
-          .opacity(Math.max(0, (1 - this.clampedPage() * 2.8) * this.playerCanvasOpacity()))
         }
+        .padding({ left: 12, bottom: 12 })
+        .opacity(Math.max(0, (1 - this.clampedPage() * 2.8) * this.playerCanvasOpacity()))
+        .visibility(
+          this.currentTrack !== null && this.breakpoint === 'sm' && this.clampedPage() <= 0.4
+            ? Visibility.Visible
+            : Visibility.Hidden
+        )
       }
       .width('100%')
       .height('100%')
@@ -1521,38 +1353,6 @@ export struct NowPlayingSheet {
         }
       }
     })
-  }
-
-  @Builder
-  MiniMorphPreview() {
-    // 当播放页接近收进 Dock 时实时锚定在共享封面右侧与同高位置，确保最小卡片上方并排展示封面、歌名/歌手与播放暂停
-    Row({ space: 8 }) {
-      Column({ space: 2 }) {
-        Text(this.currentTrack?.title ?? 'WhaleMusic')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.npTextPrimary())
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.currentTrack?.artist ?? '')
-          .fontSize(11)
-          .fontColor(this.npTextSecondary())
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
-        .fontSize(19)
-        .fontColor([this.npTextPrimary()])
-    }
-    .position({ x: this.miniPreviewX(), y: this.miniPreviewY() })
-    .width(this.miniPreviewWidth())
-    .height(this.miniPreviewHeight())
-    .alignItems(VerticalAlign.Center)
-    .opacity(this.miniPreviewOpacity())
-    .hitTestBehavior(HitTestMode.None)
   }
 
   @Builder
@@ -1616,7 +1416,8 @@ export struct NowPlayingSheet {
               .constraintSize({
                 maxWidth: (this.currentTrack.album ?? '').trim().length > 0 ? '54%' : '92%'
               })
-              .padding({ top: 3, bottom: 3 })
+              .padding({ top: 8, bottom: 8 })
+              .responseRegion({ x: 0, y: -6, width: '100%', height: 40 })
               .accessibilityText(`查看歌手 ${this.currentTrack.artist}`)
               .bindMenu(this.ArtistPickerMenu(), {
                 systemMaterial: WhaleTheme.createThickMaterial()
@@ -1631,7 +1432,8 @@ export struct NowPlayingSheet {
               .constraintSize({
                 maxWidth: (this.currentTrack.album ?? '').trim().length > 0 ? '54%' : '92%'
               })
-              .padding({ top: 3, bottom: 3 })
+              .padding({ top: 8, bottom: 8 })
+              .responseRegion({ x: 0, y: -6, width: '100%', height: 40 })
               .accessibilityText(`查看歌手 ${this.currentTrack.artist}`)
               .onClick(() => {
                 this.openArtistPage();
@@ -1650,7 +1452,8 @@ export struct NowPlayingSheet {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
-              .padding({ top: 3, bottom: 3 })
+              .padding({ top: 8, bottom: 8 })
+              .responseRegion({ x: 0, y: -6, width: '100%', height: 40 })
               .accessibilityText(`查看专辑 ${this.currentTrack.album!.trim()}`)
               .onClick(() => {
                 this.openAlbumPage();
@@ -1683,30 +1486,23 @@ export struct NowPlayingSheet {
     .alignItems(VerticalAlign.Center)
   }
 
-  /** 统一打开/收起播放队列抽屉，打开前重置拖拽位移以从底边完整拉起。 */
+  /** 统一打开/收起播放队列抽屉，打开前重置状态。 */
   private setQueueDrawerOpen(open: boolean): void {
-    if (open) {
-      this.queueDragY = 0;
-    }
     this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_TRANSITION }, () => {
       this.showQueuePanel = open;
     });
   }
 
-  /** 统一打开/收起歌词设置抽屉，打开前重置拖拽位移以从底边完整拉起。 */
+  /** 统一打开/收起歌词设置抽屉。 */
   private setLyricDrawerOpen(open: boolean): void {
-    if (open) {
-      this.lyricDragY = 0;
-    }
     this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_TRANSITION }, () => {
       this.showLyricDrawer = open;
     });
   }
 
-  /** 统一打开/收起歌曲更多操作底部抽屉，每次打开自动回到主菜单并清零拖拽位移。 */
+  /** 统一打开/收起歌曲更多操作底部抽屉，每次打开自动回到主菜单。 */
   private setActionDrawerOpen(open: boolean): void {
     if (open) {
-      this.actionDragY = 0;
       this.actionSubPage = 'root';
     }
     this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_TRANSITION }, () => {
@@ -1714,7 +1510,7 @@ export struct NowPlayingSheet {
     });
   }
 
-  /** 操作抽屉一级菜单 ↔ 二级子页切换，使用临界阻尼弹簧平滑过渡高度与左右滑入滑出。 */
+  /** 操作抽屉一级菜单 ↔ 二级子页切换，使用临界阻尼弹簧平滑过渡。 */
   private navigateActionSubPage(target: ActionDrawerSubPage): void {
     if (this.actionSubPage === target) {
       return;
@@ -1733,6 +1529,20 @@ export struct NowPlayingSheet {
     );
   }
 
+  private buildDownloadStatesMap(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const opts = this.displayedDownloadOptions();
+    for (let i = 0; i < opts.length; i++) {
+      out[opts[i].tier] = this.downloadStateForTier(opts[i].tier);
+    }
+    return out;
+  }
+
+  private wideHeroCoverSize(): number {
+    const h = this.resolvedHostH();
+    return Math.max(176, Math.min(264, Math.round(h * 0.31)));
+  }
+
   private currentQualityA11yLabel(): string {
     if (this.currentSource === null) {
       return '切换音质';
@@ -1746,6 +1556,25 @@ export struct NowPlayingSheet {
   }
 
   @Builder
+  QualityBadgeBody(vis: QualityIconVisual) {
+    Row() {
+      Text(vis.badge)
+        .fontSize(vis.fontSize)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(vis.fgColor)
+        .maxLines(1)
+    }
+    .constraintSize({ minWidth: 30 })
+    .height(21)
+    .padding({ left: 5.5, right: 5.5 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(vis.bgColor)
+    .borderRadius(6)
+    .border({ width: 1.35, color: vis.borderColor })
+  }
+
+  @Builder
   QualityBadgeIcon() {
     // 不同音质档位使用独立徽章文字与深浅色自适应配色，未解析完成时展示声波占位图标
     if (this.currentSource === null) {
@@ -1753,27 +1582,13 @@ export struct NowPlayingSheet {
         .fontSize(22)
         .fontColor([this.npIconPrimary()])
     } else {
-      Row() {
-        Text(this.currentQualityVisual().badge)
-          .fontSize(this.currentQualityVisual().fontSize)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.currentQualityVisual().fgColor)
-          .maxLines(1)
-      }
-      .constraintSize({ minWidth: 30 })
-      .height(21)
-      .padding({ left: 5.5, right: 5.5 })
-      .justifyContent(FlexAlign.Center)
-      .alignItems(VerticalAlign.Center)
-      .backgroundColor(this.currentQualityVisual().bgColor)
-      .borderRadius(6)
-      .border({ width: 1.35, color: this.currentQualityVisual().borderColor })
+      this.QualityBadgeBody(this.currentQualityVisual())
     }
   }
 
   @Builder
-  BottomThreeIconBar() {
-    // 播放页底部保留 3 个核心快捷操作：分档位音质徽章图标、下载（arrow_down_circle）、加歌单（plus_square）
+  BottomActionIconBar() {
+    // 播放页底部操作栏：音质 · 下载 · 添加到歌单 · 唤出操作抽屉
     Row() {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         this.QualityBadgeIcon()
@@ -1812,105 +1627,33 @@ export struct NowPlayingSheet {
       .bindMenu(this.PlaylistAddMenu(), {
         systemMaterial: WhaleTheme.createThickMaterial()
       })
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.dot_grid_1x2_circle'))
+          .fontSize(22)
+          .fontColor([this.showActionDrawer ? this.npAccent() : this.npIconPrimary()])
+      }
+      .width(44)
+      .height(44)
+      .backgroundColor(this.showActionDrawer ? this.npIconActiveBg() : Color.Transparent)
+      .accessibilityText('更多操作')
+      .onClick(() => {
+        this.setActionDrawerOpen(true);
+      })
     }
     .width('100%')
-    .padding({ left: 26, right: 26 })
+    .padding({ left: 22, right: 22 })
     .justifyContent(FlexAlign.SpaceBetween)
-  }
-
-  @Builder
-  LyricsScrollArea() {
-    if (this.lyricLines.length === 0) {
-      Column({ space: 12 }) {
-        SymbolGlyph($r('sys.symbol.lyrics_square'))
-          .fontSize(40)
-          .fontColor([this.npTextMuted()])
-        Text('当前歌曲暂无同步歌词')
-          .fontSize(WhaleTheme.BODY_M)
-          .fontColor(this.npTextSecondary())
-      }
-      .width('100%')
-      .height('100%')
-      .justifyContent(FlexAlign.Center)
-    } else {
-      List({ space: 16, scroller: this.lyricScroller }) {
-        ForEach(this.lyricLines, (line: LyricLine, idx: number) => {
-          ListItem() {
-            Column({ space: 4 }) {
-              Text(line.text)
-                .fontSize(idx === this.activeLyricIdx ? this.lyricActiveFontSize() : this.lyricNormalFontSize())
-                .fontWeight(idx === this.activeLyricIdx ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(idx === this.activeLyricIdx ? this.npTextPrimary() : this.npTextMuted())
-                .lineHeight((idx === this.activeLyricIdx ? this.lyricActiveFontSize() : this.lyricNormalFontSize()) * 1.42)
-                .textAlign(TextAlign.Start)
-                .animation({ curve: WhaleTheme.SPRING_TRANSITION })
-
-              if (this.showTranslation && line.translation && line.translation.length > 0) {
-                Text(line.translation)
-                  .fontSize(this.lyricTransFontSize(idx === this.activeLyricIdx))
-                  .fontColor(idx === this.activeLyricIdx ? this.npTextSecondary() : this.npTextMuted())
-                  .textAlign(TextAlign.Start)
-              }
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().seekTo(Math.max(0, line.time_ms - this.lyricOffsetMs));
-            })
-          }
-        }, (line: LyricLine, idx: number) => `${line.time_ms}_${idx}_${this.lyricSizeLevel}_${this.showTranslation}_${this.isDarkMode}`)
-      }
-      .width('100%')
-      .height('100%')
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
-      .contentStartOffset(16)
-      .contentEndOffset(36)
-    }
   }
 
   @Builder
   PlaybackControlsSection() {
     Column({ space: 14 }) {
-      Column({ space: 2 }) {
-        // 保持足够高度（36vp）并固定 trackThickness 与 blockSize，防止拖动过程中因按压态或动态重设属性触发 ArkUI 回退至 4vp 默认细条
-        Slider({
-          value: this.isSeeking ? this.seekDraftMs : this.positionMs,
-          min: 0,
-          max: this.durationMs > 0 ? this.durationMs : 1000,
-          style: SliderStyle.OutSet
-        })
-          .width('100%')
-          .height(36)
-          .trackThickness(8)
-          .blockSize({ width: 15, height: 15 })
-          .selectedColor(this.npTextPrimary())
-          .trackColor(this.npSliderTrack())
-          .blockColor(this.npTextPrimary())
-          .onChange((value: number, mode: SliderChangeMode) => {
-            if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
-              this.isSeeking = true;
-              this.seekDraftMs = value;
-            } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-              this.isSeeking = false;
-              WhaleStore.get().seekTo(Math.round(value));
-            }
-          })
-
-        Row() {
-          Text(WhaleTheme.formatDurationMs(this.isSeeking ? this.seekDraftMs : this.positionMs))
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextSecondary())
-          Blank()
-          Text(WhaleTheme.formatDurationMs(this.durationMs))
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextSecondary())
-        }
-        .width('100%')
-      }
-      .width('100%')
+      NowPlayingProgressBar({
+        textPrimary: this.npTextPrimary(),
+        textSecondary: this.npTextSecondary(),
+        sliderTrackColor: this.npSliderTrack()
+      })
 
       // 优化后的 5 键主播控区：播放顺序（去背景底色、全状态统一图标色） | 上一首 | 光学居中悬浮播放/暂停 | 下一首 | 音乐队列（music_note_list）
       Row() {
@@ -2015,1580 +1758,512 @@ export struct NowPlayingSheet {
     .width('100%')
   }
 
-  @Builder
-  LyricSettingsDrawer() {
-    Column({ space: 14 }) {
-      // 顶栏手势区支持下拉跟手压回底部收起
-      Column({ space: 10 }) {
-        Column()
-          .width(36)
-          .height(4)
-          .borderRadius(2)
-          .backgroundColor(this.npDrawerHandle())
-          .alignSelf(ItemAlign.Center)
-
-        Row() {
-          Text('歌词设置')
-            .fontSize(WhaleTheme.SUBTITLE_L)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.npTextPrimary())
-          Blank()
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([this.npTextPrimary()])
-          }
-          .width(34)
-          .height(34)
-          .backgroundColor(this.npIconSoftBg())
-          .accessibilityText('关闭歌词设置')
-          .onClick(() => {
-            this.setLyricDrawerOpen(false);
-          })
-        }
-        .width('100%')
-      }
-      .width('100%')
-      .gesture(
-        PanGesture({ direction: PanDirection.Down, distance: 6 })
-          .onActionUpdate((event: GestureEvent) => {
-            this.lyricDragY = Math.max(0, event.offsetY);
-          })
-          .onActionEnd((event: GestureEvent) => {
-            if (this.lyricDragY > 84 || event.velocityY > 560) {
-              this.setLyricDrawerOpen(false);
-            } else {
-              this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_GESTURE }, () => {
-                this.lyricDragY = 0;
-              });
-            }
-          })
-      )
-
-      // 1. 调节歌词大小
-      Column({ space: 10 }) {
-        Row() {
-          Text('歌词大小')
-            .fontSize(WhaleTheme.BODY_M)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.npTextPrimary())
-          Blank()
-          Text(this.lyricSizeLabel())
-            .fontSize(WhaleTheme.BODY_S)
-            .fontColor(this.npTextSecondary())
-        }
-        .width('100%')
-
-        SegmentButton({
-          options: this.lyricSizeSegmentOptions,
-          selectedIndexes: $lyricSizeIndexes
-        })
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor(this.npDrawerCardBg())
-      .borderRadius(WhaleTheme.RADIUS_MD)
-
-      // 2. 开启和关闭双语翻译
-      Row() {
-        Column({ space: 2 }) {
-          Text('双语翻译歌词')
-            .fontSize(WhaleTheme.BODY_M)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.npTextPrimary())
-          Text('开启后在原词下方显示译文')
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextSecondary())
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.showTranslation })
-          .selectedColor(this.npAccent())
-          .onChange((isOn: boolean) => {
-            WhaleStore.get().setShowTranslation(isOn);
-          })
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor(this.npDrawerCardBg())
-      .borderRadius(WhaleTheme.RADIUS_MD)
-
-      // 3. 调节歌词快慢
-      Column({ space: 10 }) {
-        Row() {
-          Text('歌词快慢调节')
-            .fontSize(WhaleTheme.BODY_M)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.npTextPrimary())
-          Blank()
-          Text('点中间重置')
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextSecondary())
-        }
-        .width('100%')
-
-        Row({ space: 6 }) {
-          Button('慢0.5s')
-            .height(36)
-            .layoutWeight(1)
-            .padding({ left: 4, right: 4 })
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextPrimary())
-            .backgroundColor(this.npIconSoftBg())
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().adjustLyricOffset(-500);
-            })
-          Button('-0.1s')
-            .height(36)
-            .layoutWeight(1)
-            .padding({ left: 4, right: 4 })
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextPrimary())
-            .backgroundColor(this.npIconSoftBg())
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().adjustLyricOffset(-100);
-            })
-          Button(this.lyricOffsetLabel())
-            .height(36)
-            .layoutWeight(1.35)
-            .padding({ left: 4, right: 4 })
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.lyricOffsetMs === 0 ? this.npTextPrimary() : this.npAccent())
-            .backgroundColor(this.npIconActiveBg())
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().resetLyricOffset();
-              WhaleStore.get().showToast('已重置歌词同步偏移');
-            })
-          Button('+0.1s')
-            .height(36)
-            .layoutWeight(1)
-            .padding({ left: 4, right: 4 })
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextPrimary())
-            .backgroundColor(this.npIconSoftBg())
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().adjustLyricOffset(100);
-            })
-          Button('快0.5s')
-            .height(36)
-            .layoutWeight(1)
-            .padding({ left: 4, right: 4 })
-            .fontSize(WhaleTheme.CAPTION_L)
-            .fontColor(this.npTextPrimary())
-            .backgroundColor(this.npIconSoftBg())
-            .borderRadius(WhaleTheme.RADIUS_SM)
-            .onClick(() => {
-              WhaleStore.get().adjustLyricOffset(500);
-            })
-        }
-        .width('100%')
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor(this.npDrawerCardBg())
-      .borderRadius(WhaleTheme.RADIUS_MD)
-    }
-    .width('100%')
-    .padding({
-      left: 20,
-      right: 20,
-      top: 10,
-      bottom: Math.max(22, this.bottomSafeVp + 14)
-    })
-    .backgroundColor(Color.Transparent)
-    .backgroundEffect(
-      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('sheet', this.isDarkMode) : undefined
-    )
-    .borderRadius({ topLeft: WhaleTheme.RADIUS_XL, topRight: WhaleTheme.RADIUS_XL })
-    .border(
-      this.materialRev >= 0 ? this.sheetDrawerBorder() : { width: { top: 0.5 }, color: this.npDrawerBorder() }
-    )
-    .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('sheet', this.isDarkMode) : undefined)
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      const h = Number(newVal.height);
-      if (h > 0 && Math.abs(h - this.lyricDrawerH) > 0.5) {
-        this.lyricDrawerH = h;
-      }
-    })
-    .clipShape(
-      SmoothCorner.createTopClipShape(
-        this.resolvedHostW(),
-        this.lyricDrawerH > 0 ? this.lyricDrawerH : 440,
-        WhaleTheme.RADIUS_XL
-      )
-    )
-    .translate({ y: Math.max(0, this.lyricDragY) })
-    .transition(WhaleTheme.bottomDrawerTransition())
-  }
-
-  @Builder
-  QueueOverlay() {
-    Column({ space: 10 }) {
-      // 顶栏手势区：与歌词设置抽屉统一的拖拽提示条，并支持向下拖拉跟手压回底部收起
-      Column({ space: 10 }) {
-        Column()
-          .width(36)
-          .height(4)
-          .borderRadius(2)
-          .backgroundColor(this.npDrawerHandle())
-          .alignSelf(ItemAlign.Center)
-
-        Row() {
-          Text(`播放队列（${this.queue.length}）`)
-            .fontSize(WhaleTheme.SUBTITLE_L)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.npTextPrimary())
-          Blank()
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(16)
-              .fontColor([this.npTextPrimary()])
-          }
-          .width(WhaleTheme.TOUCH_MIN)
-          .height(WhaleTheme.TOUCH_MIN)
-          .backgroundColor(this.npIconSoftBg())
-          .accessibilityText('关闭播放队列')
-          .onClick(() => {
-            this.setQueueDrawerOpen(false);
-          })
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20 })
-      }
-      .width('100%')
-      .gesture(
-        PanGesture({ direction: PanDirection.Down, distance: 6 })
-          .onActionUpdate((event: GestureEvent) => {
-            this.queueDragY = Math.max(0, event.offsetY);
-          })
-          .onActionEnd((event: GestureEvent) => {
-            if (this.queueDragY > 84 || event.velocityY > 560) {
-              this.setQueueDrawerOpen(false);
-            } else {
-              this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_GESTURE }, () => {
-                this.queueDragY = 0;
-              });
-            }
-          })
-      )
-
-      if (this.queue.length === 0) {
-        Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.music_note_list'))
-            .fontSize(36)
-            .fontColor([this.npTextMuted()])
-          Text('当前播放队列为空')
-            .fontSize(WhaleTheme.BODY_M)
-            .fontColor(this.npTextSecondary())
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20, bottom: Math.max(20, this.bottomSafeVp + 10) })
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else {
-        // 移除外层底部空白内边距，列表直达屏幕底边并通过 contentEndOffset 保证末曲滚出避让区
-        List({ space: 0, initialIndex: Math.max(0, this.queueIndex - 2) }) {
-          ForEach(this.queue, (item: Track, index: number) => {
-            ListItem() {
-              TrackRow({
-                track: item,
-                isActive: index === this.queueIndex,
-                showDivider: index < this.queue.length - 1,
-                darkSurface: this.isDarkMode,
-                onPlay: () => {
-                  WhaleStore.get().playTrack(item, this.queue);
-                }
-              })
-            }
-          }, (item: Track, index: number) => `${item.uid}_${index}_${this.isDarkMode}`)
-        }
-        .width('100%')
-        .padding({ left: 10, right: 10 })
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
-        .contentEndOffset(Math.max(20, this.bottomSafeVp + 10))
-      }
-    }
-    .width('100%')
-    .height('72%')
-    .padding({ top: 10 })
-    .backgroundColor(Color.Transparent)
-    .backgroundEffect(
-      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('sheet', this.isDarkMode) : undefined
-    )
-    .borderRadius({ topLeft: WhaleTheme.RADIUS_XL, topRight: WhaleTheme.RADIUS_XL })
-    .border(
-      this.materialRev >= 0 ? this.sheetDrawerBorder() : { width: { top: 0.5 }, color: this.npDrawerBorder() }
-    )
-    .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('sheet', this.isDarkMode) : undefined)
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      const h = Number(newVal.height);
-      if (h > 0 && Math.abs(h - this.queueDrawerH) > 0.5) {
-        this.queueDrawerH = h;
-      }
-    })
-    .clipShape(
-      SmoothCorner.createTopClipShape(
-        this.resolvedHostW(),
-        this.queueDrawerH > 0 ? this.queueDrawerH : Math.ceil(this.resolvedHostH() * 0.72),
-        WhaleTheme.RADIUS_XL
-      )
-    )
-    .translate({ y: Math.max(0, this.queueDragY) })
-    .transition(WhaleTheme.bottomDrawerTransition())
-  }
-
-  private actionDrawerSubTitle(): string {
-    switch (this.actionSubPage) {
-      case 'artist':
-        return '选择歌手';
-      case 'playlist':
-        return '添加到歌单';
-      case 'download':
-        return '选择下载音质';
-      case 'quality':
-        return '音质';
-      case 'sleepTimer':
-        return '定时关闭';
-      default:
-        return '';
-    }
-  }
-
-  @Builder
-  ActionDrawerMenuRow(
-    icon: Resource,
-    title: string,
-    trailing: string,
-    enabled: boolean,
-    highlightTrailing: boolean,
-    onTap: () => void
-  ) {
-    Button({ type: ButtonType.Normal, stateEffect: enabled }) {
-      Row({ space: 12 }) {
-        Row() {
-          SymbolGlyph(icon)
-            .fontSize(20)
-            .fontColor([enabled ? this.npIconPrimary() : this.npTextMuted()])
-        }
-        .width(34)
-        .height(34)
-        .borderRadius(10)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.npIconSoftBg())
-
-        Text(title)
-          .fontSize(WhaleTheme.BODY_L)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(enabled ? this.npTextPrimary() : this.npTextMuted())
-          .layoutWeight(1)
-          .maxLines(1)
-
-        if (trailing.length > 0) {
-          Text(trailing)
-            .fontSize(WhaleTheme.BODY_S)
-            .fontWeight(highlightTrailing ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(highlightTrailing ? this.npAccent() : this.npTextSecondary())
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: 140 })
-        }
-
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(14)
-          .fontColor([this.npTextMuted()])
-      }
-      .width('100%')
-      .height(54)
-      .padding({ left: 14, right: 14 })
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .backgroundColor(Color.Transparent)
-    .enabled(enabled)
-    .onClick(() => {
-      onTap();
-    })
-  }
-
-  @Builder
-  TrackActionDrawer() {
-    Column({ space: 12 }) {
-      // 顶栏手势区：支持跟手向下拖拉压回底部收起
-      Column({ space: 10 }) {
-        Column()
-          .width(36)
-          .height(4)
-          .borderRadius(2)
-          .backgroundColor(this.npDrawerHandle())
-          .alignSelf(ItemAlign.Center)
-
-        Stack({ alignContent: Alignment.Center }) {
-          if (this.actionSubPage === 'root') {
-            Row({ space: 12 }) {
-              G2Artwork({
-                imageUrl: this.normalizedArtworkUrl(),
-                fixedSize: 44,
-                radius: 10,
-                placeholderIcon: $r('sys.symbol.music_fill'),
-                iconSize: 20,
-                withShadow: false,
-                placeholderBg: this.npIconSoftBg(),
-                placeholderTint: this.npTextMuted()
-              })
-
-              Column({ space: 2 }) {
-                Text(this.currentTrack?.title ?? '暂无播放曲目')
-                  .fontSize(WhaleTheme.BODY_L)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.npTextPrimary())
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(
-                  this.currentTrack !== null
-                    ? ((this.currentTrack.album ?? '').trim().length > 0
-                      ? `${this.currentTrack.artist} · ${this.currentTrack.album!.trim()}`
-                      : this.currentTrack.artist)
-                    : '选择歌曲后可查看更多操作'
-                )
-                  .fontSize(WhaleTheme.BODY_S)
-                  .fontColor(this.npTextSecondary())
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(15)
-                  .fontColor([this.npTextPrimary()])
-              }
-              .width(34)
-              .height(34)
-              .backgroundColor(this.npIconSoftBg())
-              .accessibilityText('关闭菜单')
-              .onClick(() => {
-                this.setActionDrawerOpen(false);
-              })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ x: -18 }))
-                .animation({ curve: curves.springMotion(0.36, 1.0) })
-            )
-          } else {
-            Row({ space: 10 }) {
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph($r('sys.symbol.chevron_backward'))
-                  .fontSize(17)
-                  .fontColor([this.npTextPrimary()])
-              }
-              .width(34)
-              .height(34)
-              .backgroundColor(this.npIconSoftBg())
-              .accessibilityText('返回菜单')
-              .onClick(() => {
-                this.navigateActionSubPage('root');
-              })
-
-              Text(this.actionDrawerSubTitle())
-                .fontSize(WhaleTheme.SUBTITLE_L)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.npTextPrimary())
-                .layoutWeight(1)
-
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(15)
-                  .fontColor([this.npTextPrimary()])
-              }
-              .width(34)
-              .height(34)
-              .backgroundColor(this.npIconSoftBg())
-              .accessibilityText('关闭菜单')
-              .onClick(() => {
-                this.setActionDrawerOpen(false);
-              })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ x: 24 }))
-                .animation({ curve: curves.springMotion(0.36, 1.0) })
-            )
-          }
-        }
-        .width('100%')
-        .clip(true)
-      }
-      .width('100%')
-      .gesture(
-        PanGesture({ direction: PanDirection.Down, distance: 6 })
-          .onActionUpdate((event: GestureEvent) => {
-            this.actionDragY = Math.max(0, event.offsetY);
-          })
-          .onActionEnd((event: GestureEvent) => {
-            if (this.actionDragY > 84 || event.velocityY > 560) {
-              this.setActionDrawerOpen(false);
-            } else {
-              this.getUIContext().animateTo({ curve: WhaleTheme.SPRING_GESTURE }, () => {
-                this.actionDragY = 0;
-              });
-            }
-          })
-      )
-
-      // 一级/二级内容容器统一启用裁剪与定向滑动过渡，进出二级抽屉页面流畅衔接
-      Column() {
-        if (this.actionSubPage === 'root') {
-          Column() {
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.person'),
-              '歌手信息',
-              this.currentTrack !== null ? this.currentTrack.artist : '',
-              this.currentTrack !== null,
-              false,
-              () => {
-                const artists = this.parsedTrackArtists();
-                if (artists.length > 1) {
-                  this.navigateActionSubPage('artist');
-                } else {
-                  this.openArtistPage(undefined, undefined, true);
-                }
-              }
-            )
-
-            Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 60, right: 14 })
-
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.opticaldisc'),
-              '专辑信息',
-              (this.currentTrack?.album ?? '').trim().length > 0 ? this.currentTrack!.album!.trim() : '暂无专辑',
-              this.currentTrack !== null && (this.currentTrack.album ?? '').trim().length > 0,
-              false,
-              () => {
-                this.openAlbumPage(true);
-              }
-            )
-
-            Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 60, right: 14 })
-
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.plus_square'),
-              '添加到歌单',
-              this.customPlaylists().length > 0 ? `${this.customPlaylists().length} 个歌单` : '暂无歌单',
-              this.currentTrack !== null,
-              false,
-              () => {
-                this.navigateActionSubPage('playlist');
-              }
-            )
-
-            Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 60, right: 14 })
-
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.arrow_down_circle'),
-              '下载',
-              this.downloadRowSummary(),
-              this.currentTrack !== null,
-              this.highestDownloadedTier() !== null,
-              () => {
-                this.navigateActionSubPage('download');
-              }
-            )
-
-            Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 60, right: 14 })
-
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.waveform_circle'),
-              '音质',
-              this.currentQualityDisplayLabel(),
-              this.currentTrack !== null && !this.currentSource?.is_local,
-              true,
-              () => {
-                this.navigateActionSubPage('quality');
-              }
-            )
-
-            Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 60, right: 14 })
-
-            this.ActionDrawerMenuRow(
-              $r('sys.symbol.clock'),
-              '定时关闭',
-              this.sleepTimerSummary(),
-              true,
-              this.sleepTimerMode !== 'off',
-              () => {
-                this.navigateActionSubPage('sleepTimer');
-              }
-            )
-          }
-          .width('100%')
-          .backgroundColor(this.npDrawerCardBg())
-          .borderRadius(WhaleTheme.RADIUS_MD)
-          .clip(true)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: -34 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        } else if (this.actionSubPage === 'artist') {
-          Column() {
-            ForEach(this.parsedTrackArtists(), (target: ResolvedArtistTarget, idx: number) => {
-              Column() {
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
-                  Row({ space: 12 }) {
-                    SymbolGlyph($r('sys.symbol.person'))
-                      .fontSize(18)
-                      .fontColor([this.npIconPrimary()])
-                    Text(target.name)
-                      .fontSize(WhaleTheme.BODY_L)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.npTextPrimary())
-                      .layoutWeight(1)
-                      .maxLines(1)
-                    SymbolGlyph($r('sys.symbol.chevron_right'))
-                      .fontSize(14)
-                      .fontColor([this.npTextMuted()])
-                  }
-                  .width('100%')
-                  .height(52)
-                  .padding({ left: 16, right: 16 })
-                }
-                .width('100%')
-                .backgroundColor(Color.Transparent)
-                .onClick(() => {
-                  this.openArtistPage(target.name, target.id, true);
-                })
-
-                if (idx < this.parsedTrackArtists().length - 1) {
-                  Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 16, right: 16 })
-                }
-              }
-            }, (target: ResolvedArtistTarget, idx: number) => `${target.name}_${idx}`)
-          }
-          .width('100%')
-          .backgroundColor(this.npDrawerCardBg())
-          .borderRadius(WhaleTheme.RADIUS_MD)
-          .clip(true)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 46 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        } else if (this.actionSubPage === 'playlist') {
-          Column() {
-            if (this.customPlaylists().length === 0) {
-              Column({ space: 6 }) {
-                Text('暂无自定义歌单')
-                  .fontSize(WhaleTheme.BODY_L)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.npTextPrimary())
-                Text('请先在「我的」页新建歌单后再收藏曲目')
-                  .fontSize(WhaleTheme.BODY_S)
-                  .fontColor(this.npTextSecondary())
-              }
-              .width('100%')
-              .padding(24)
-              .backgroundColor(this.npDrawerCardBg())
-              .borderRadius(WhaleTheme.RADIUS_MD)
-            } else {
-              List() {
-                ForEach(this.customPlaylists(), (pl: Playlist, idx: number) => {
-                  ListItem() {
-                    Column() {
-                      Button({ type: ButtonType.Normal, stateEffect: true }) {
-                        Row({ space: 12 }) {
-                          SymbolGlyph($r('sys.symbol.music_note_list'))
-                            .fontSize(18)
-                            .fontColor([this.npAccent()])
-                          Text(pl.name)
-                            .fontSize(WhaleTheme.BODY_L)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(this.npTextPrimary())
-                            .layoutWeight(1)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(`${pl.track_count} 首`)
-                            .fontSize(WhaleTheme.BODY_S)
-                            .fontColor(this.npTextSecondary())
-                        }
-                        .width('100%')
-                        .height(52)
-                        .padding({ left: 16, right: 16 })
-                      }
-                      .width('100%')
-                      .backgroundColor(Color.Transparent)
-                      .onClick(async () => {
-                        if (this.currentTrack !== null) {
-                          await WhaleCoreBridge.addTracksToPlaylist(pl.id, [this.currentTrack]);
-                          WhaleStore.get().refreshPlaylists();
-                          WhaleStore.get().showSuccess(`已添加到歌单「${pl.name}」`);
-                        }
-                        this.setActionDrawerOpen(false);
-                      })
-
-                      if (idx < this.customPlaylists().length - 1) {
-                        Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 16, right: 16 })
-                      }
-                    }
-                  }
-                }, (pl: Playlist) => pl.id)
-              }
-              .width('100%')
-              .constraintSize({ maxHeight: 280 })
-              .scrollBar(BarState.Off)
-              .edgeEffect(EdgeEffect.Spring)
-              .backgroundColor(this.npDrawerCardBg())
-              .borderRadius(WhaleTheme.RADIUS_MD)
-            }
-          }
-          .width('100%')
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 46 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        } else if (this.actionSubPage === 'download') {
-          // 下载提供标准 / 高品质 / 极高 / 无损 4 档，已下载档位清晰标注，下载更高档位时自动升级并删除低音质旧文件
-          Column() {
-            ForEach(this.displayedDownloadOptions(), (opt: QualityOption, idx: number) => {
-              Column() {
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
-                  Row({ space: 10 }) {
-                    Text(opt.label)
-                      .fontSize(WhaleTheme.BODY_L)
-                      .fontWeight(
-                        this.downloadStateForTier(opt.tier) === 'completed' ? FontWeight.Bold : FontWeight.Medium
-                      )
-                      .fontColor(
-                        this.downloadStateForTier(opt.tier) === 'completed' ? this.npAccent() : this.npTextPrimary()
-                      )
-                      .layoutWeight(1)
-
-                    if (this.downloadStateForTier(opt.tier) === 'completed') {
-                      Row({ space: 6 }) {
-                        Text('已下载')
-                          .fontSize(WhaleTheme.BODY_S)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(this.npAccent())
-                        SymbolGlyph($r('sys.symbol.checkmark'))
-                          .fontSize(16)
-                          .fontColor([this.npAccent()])
-                      }
-                      .alignItems(VerticalAlign.Center)
-                    } else if (this.downloadStateForTier(opt.tier) === 'active') {
-                      Text('下载中')
-                        .fontSize(WhaleTheme.BODY_S)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.npAccent())
-                    } else {
-                      Row({ space: 6 }) {
-                        if (
-                          this.highestDownloadedTier() !== null
-                          && this.downloadQualityRank(opt.tier) > this.downloadQualityRank(this.highestDownloadedTier()!)
-                        ) {
-                          Text('升级')
-                            .fontSize(WhaleTheme.CAPTION_L)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(this.npAccent())
-                        }
-                        SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                          .fontSize(18)
-                          .fontColor([this.npAccent()])
-                      }
-                      .alignItems(VerticalAlign.Center)
-                    }
-                  }
-                  .width('100%')
-                  .height(52)
-                  .padding({ left: 16, right: 16 })
-                }
-                .width('100%')
-                .backgroundColor(Color.Transparent)
-                .onClick(() => {
-                  const st = this.downloadStateForTier(opt.tier);
-                  this.downloadCurrentWithQuality(opt.tier, opt.label);
-                  if (st === 'none') {
-                    this.setActionDrawerOpen(false);
-                  }
-                })
-
-                if (idx < this.displayedDownloadOptions().length - 1) {
-                  Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 16, right: 16 })
-                }
-              }
-            }, (opt: QualityOption) => `act_dl_${opt.id}_${this.downloadStateForTier(opt.tier)}_${this.highestDownloadedTier() ?? ''}`)
-          }
-          .width('100%')
-          .backgroundColor(this.npDrawerCardBg())
-          .borderRadius(WhaleTheme.RADIUS_MD)
-          .clip(true)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 46 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        } else if (this.actionSubPage === 'quality') {
-          // 单曲音质选择保留动态细粒度可用档位，允许切换更高音质并自动匹配对应播放源
-          List() {
-            ForEach(this.displayedQualityOptions(), (opt: QualityOption, idx: number) => {
-              ListItem() {
-                Column() {
-                  Button({ type: ButtonType.Normal, stateEffect: true }) {
-                    Row({ space: 12 }) {
-                      Text(opt.label)
-                        .fontSize(WhaleTheme.BODY_L)
-                        .fontWeight(this.isCurrentQualityOption(opt) ? FontWeight.Bold : FontWeight.Medium)
-                        .fontColor(this.isCurrentQualityOption(opt) ? this.npAccent() : this.npTextPrimary())
-                        .layoutWeight(1)
-                      if (this.isCurrentQualityOption(opt)) {
-                        SymbolGlyph($r('sys.symbol.checkmark'))
-                          .fontSize(17)
-                          .fontColor([this.npAccent()])
-                      }
-                    }
-                    .width('100%')
-                    .height(52)
-                    .padding({ left: 16, right: 16 })
-                  }
-                  .width('100%')
-                  .backgroundColor(Color.Transparent)
-                  .onClick(() => {
-                    this.setActionDrawerOpen(false);
-                    WhaleStore.get().switchQuality(opt.id, opt.label);
-                  })
-
-                  if (idx < this.displayedQualityOptions().length - 1) {
-                    Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 16, right: 16 })
-                  }
-                }
-              }
-            }, (opt: QualityOption) => `act_q_${opt.id}_${this.currentSource?.quality_id ?? this.appSettings.preferred_quality}`)
-          }
-          .width('100%')
-          .constraintSize({ maxHeight: 300 })
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-          .backgroundColor(this.npDrawerCardBg())
-          .borderRadius(WhaleTheme.RADIUS_MD)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 46 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        } else if (this.actionSubPage === 'sleepTimer') {
-          Scroll() {
-            Column({ space: 10 }) {
-              // 7.1 顶部实时剩余倒计时状态条
-              if (this.sleepTimerMode !== 'off') {
-                Row({ space: 8 }) {
-                  SymbolGlyph($r('sys.symbol.clock'))
-                    .fontSize(16)
-                    .fontColor([this.npAccent()])
-                  Text(
-                    this.sleepTimerMode === 'waiting_track_end'
-                      ? '倒计时已结束，等待当前歌曲播完后关闭应用'
-                      : (this.sleepTimerFinishTrack
-                        ? `剩余 ${this.formatRemainMMSS(this.sleepTimerRemainSec)} · 播完当前歌曲后关闭`
-                        : `剩余 ${this.formatRemainMMSS(this.sleepTimerRemainSec)} 后关闭应用`)
-                  )
-                    .fontSize(WhaleTheme.BODY_S)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.npAccent())
-                    .layoutWeight(1)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .width('100%')
-                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-                .backgroundColor(this.npIconActiveBg())
-                .borderRadius(WhaleTheme.RADIUS_MD)
-              }
-
-              // 预设时长选项（含实时剩余时长标注）
-              Column() {
-                ForEach([0, 15, 30, 45, 60], (preset: number, idx: number) => {
-                  Column() {
-                    Button({ type: ButtonType.Normal, stateEffect: true }) {
-                      Row({ space: 10 }) {
-                        Text(preset === 0 ? '关闭定时' : `${preset} 分钟后关闭`)
-                          .fontSize(WhaleTheme.BODY_L)
-                          .fontWeight(
-                            (preset === 0 && this.sleepTimerMode === 'off')
-                              || (preset > 0 && this.sleepTimerMode !== 'off' && this.sleepTimerSelectedMin === preset)
-                              ? FontWeight.Bold
-                              : FontWeight.Medium
-                          )
-                          .fontColor(
-                            (preset === 0 && this.sleepTimerMode === 'off')
-                              || (preset > 0 && this.sleepTimerMode !== 'off' && this.sleepTimerSelectedMin === preset)
-                              ? this.npAccent()
-                              : this.npTextPrimary()
-                          )
-                          .layoutWeight(1)
-
-                        if (preset > 0 && this.sleepTimerMode !== 'off' && this.sleepTimerSelectedMin === preset) {
-                          Text(
-                            this.sleepTimerMode === 'waiting_track_end'
-                              ? '等待播完'
-                              : `剩余 ${this.formatRemainMMSS(this.sleepTimerRemainSec)}`
-                          )
-                            .fontSize(WhaleTheme.BODY_S)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(this.npAccent())
-                        }
-
-                        if (
-                          (preset === 0 && this.sleepTimerMode === 'off')
-                          || (preset > 0 && this.sleepTimerMode !== 'off' && this.sleepTimerSelectedMin === preset)
-                        ) {
-                          SymbolGlyph($r('sys.symbol.checkmark'))
-                            .fontSize(17)
-                            .fontColor([this.npAccent()])
-                        }
-                      }
-                      .width('100%')
-                      .height(48)
-                      .padding({ left: 16, right: 16 })
-                    }
-                    .width('100%')
-                    .backgroundColor(Color.Transparent)
-                    .onClick(() => {
-                      if (preset === 0) {
-                        WhaleStore.get().cancelSleepTimer();
-                      } else {
-                        WhaleStore.get().setSleepTimerMinutes(preset);
-                      }
-                    })
-
-                    if (idx < 4) {
-                      Divider().color(this.npDrawerDivider()).strokeWidth(0.5).margin({ left: 16, right: 16 })
-                    }
-                  }
-                }, (preset: number) => `sleep_${preset}`)
-              }
-              .width('100%')
-              .backgroundColor(this.npDrawerCardBg())
-              .borderRadius(WhaleTheme.RADIUS_MD)
-              .clip(true)
-
-              // 7.2 独立开关：「播完当前歌曲后关闭」
-              Row({ space: 12 }) {
-                Column({ space: 2 }) {
-                  Text('播完当前歌曲后关闭')
-                    .fontSize(WhaleTheme.BODY_M)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.npTextPrimary())
-                  Text('定时结束时若正在播歌，播完当前歌曲后再关闭应用')
-                    .fontSize(WhaleTheme.CAPTION_L)
-                    .fontColor(this.npTextSecondary())
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Toggle({ type: ToggleType.Switch, isOn: this.sleepTimerFinishTrack })
-                  .selectedColor(this.npAccent())
-                  .onChange((isOn: boolean) => {
-                    WhaleStore.get().setSleepTimerFinishTrack(isOn);
-                  })
-              }
-              .width('100%')
-              .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-              .backgroundColor(this.npDrawerCardBg())
-              .borderRadius(WhaleTheme.RADIUS_MD)
-              .alignItems(VerticalAlign.Center)
-
-              // 7.3 底部「自定义」分钟输入行（键盘回车立即生效倒计时）
-              Row({ space: 10 }) {
-                Column({ space: 2 }) {
-                  Text('自定义')
-                    .fontSize(WhaleTheme.BODY_L)
-                    .fontWeight(this.isCustomSleepActive() ? FontWeight.Bold : FontWeight.Medium)
-                    .fontColor(this.isCustomSleepActive() ? this.npAccent() : this.npTextPrimary())
-                  if (this.isCustomSleepActive()) {
-                    Text(
-                      this.sleepTimerMode === 'waiting_track_end'
-                        ? `${this.sleepTimerSelectedMin} 分钟 · 等待播完`
-                        : `剩余 ${this.formatRemainMMSS(this.sleepTimerRemainSec)}`
-                    )
-                      .fontSize(WhaleTheme.CAPTION_L)
-                      .fontColor(this.npAccent())
-                  } else {
-                    Text('输入时间后按回车立即生效')
-                      .fontSize(WhaleTheme.CAPTION_L)
-                      .fontColor(this.npTextSecondary())
-                  }
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Row({ space: 6 }) {
-                  TextInput({ placeholder: '时长', text: this.customSleepMinText })
-                    .width(78)
-                    .height(36)
-                    .type(InputType.Number)
-                    .enterKeyType(EnterKeyType.Done)
-                    .textAlign(TextAlign.End)
-                    .fontSize(WhaleTheme.BODY_M)
-                    .fontColor(this.npTextPrimary())
-                    .placeholderColor(this.npTextMuted())
-                    .backgroundColor(this.npIconSoftBg())
-                    .borderRadius(WhaleTheme.RADIUS_SM)
-                    .padding({ left: 10, right: 10 })
-                    .onChange((val: string) => {
-                      this.customSleepMinText = val.replace(/[^0-9]/g, '').slice(0, 4);
-                    })
-                    .onSubmit(() => {
-                      this.applyCustomSleepTimer();
-                    })
-
-                  Text('分钟')
-                    .fontSize(WhaleTheme.BODY_M)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.npTextSecondary())
-                }
-                .alignItems(VerticalAlign.Center)
-              }
-              .width('100%')
-              .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-              .backgroundColor(this.npDrawerCardBg())
-              .borderRadius(WhaleTheme.RADIUS_MD)
-              .alignItems(VerticalAlign.Center)
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .constraintSize({ maxHeight: Math.min(440, this.resolvedHostH() * 0.62) })
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 46 }))
-              .animation({ curve: curves.springMotion(0.36, 1.0) })
-          )
-        }
-      }
-      .width('100%')
-      .clip(true)
-    }
-    .width('100%')
-    .padding({
-      left: 20,
-      right: 20,
-      top: 10,
-      bottom: Math.max(22, this.bottomSafeVp + 14)
-    })
-    .backgroundColor(Color.Transparent)
-    .backgroundEffect(
-      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('sheet', this.isDarkMode) : undefined
-    )
-    .borderRadius({ topLeft: WhaleTheme.RADIUS_XL, topRight: WhaleTheme.RADIUS_XL })
-    .border(
-      this.materialRev >= 0 ? this.sheetDrawerBorder() : { width: { top: 0.5 }, color: this.npDrawerBorder() }
-    )
-    .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('sheet', this.isDarkMode) : undefined)
-    .clip(true)
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      const h = Number(newVal.height);
-      if (h > 0 && Math.abs(h - this.actionDrawerH) > 0.5) {
-        this.actionDrawerH = h;
-      }
-    })
-    .translate({ y: Math.max(0, this.actionDragY) })
-    .transition(WhaleTheme.bottomDrawerTransition())
-  }
-
   // ───────────────────────── 主渲染入口 ─────────────────────────
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      // 深色纵深背景遮罩：绑定独立 cardOpacity 随卡片溶解同步清退，不拖尾遮暗底层页面
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#000000')
-        .opacity((this.isDarkMode ? 0.44 : 0.24) * Math.max(0, Math.min(1, this.cardOpacity)))
-        .hitTestBehavior(HitTestMode.None)
+      if (!(this.isClosedIdle && !this.showNowPlaying)) {
+        // 深色纵深背景遮罩：绑定独立 cardOpacity 随卡片溶解同步清退，不拖尾遮暗底层页面
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#000000')
+          .opacity((this.isDarkMode ? 0.44 : 0.24) * Math.max(0, Math.min(1, this.cardOpacity)))
+          .hitTestBehavior(HitTestMode.None)
 
-      // 以 Dock 播控区为起点与终点的可形变容器壳
-      Stack({ alignContent: Alignment.TopStart }) {
-        // 1. 封面柔焦弥散流光 + 深浅色自适应背景（复用封面内存缓存、纯 GPU 模糊合成，兼顾色系氛围与 120fps 性能）
-        Stack() {
-          Column()
-            .width('100%')
-            .height('100%')
-            .backgroundColor(this.isDarkMode ? '#0A0C12' : '#EEF2F7')
+        // 以 Dock 播控区为起点与终点的可形变容器壳
+        Stack({ alignContent: Alignment.TopStart }) {
+          // 1. 静态下采样柔焦流光背景（替换全屏实时 .blur(90)，释放显存且保证文字可读性）
+          NowPlayingBlurBackdrop({
+            artworkUrl: this.coverLoadFailed ? '' : this.normalizedArtworkUrl(),
+            isDarkMode: this.isDarkMode,
+            haloColor: this.haloColor()
+          })
 
-          if (this.normalizedArtworkUrl().length > 0 && !this.coverLoadFailed) {
-            Image(this.normalizedArtworkUrl())
-              .width('100%')
-              .height('100%')
-              .objectFit(ImageFit.Cover)
-              .scale({ x: 1.65, y: 1.65 })
-              .blur(90)
-              .saturate(this.isDarkMode ? 1.25 : 1.18)
-              .opacity(this.isDarkMode ? 0.56 : 0.30)
-              .hitTestBehavior(HitTestMode.None)
-          } else {
-            Column()
-              .width('100%')
-              .height('100%')
-              .linearGradient({
-                angle: 170,
-                colors: this.isDarkMode
-                  ? [[this.haloColor(), 0.0], ['#141824', 0.56], ['#090B12', 1.0]]
-                  : [['#DCE9FA', 0.0], ['#EEF3FA', 0.52], ['#F4F6FA', 1.0]]
-              })
-              .hitTestBehavior(HitTestMode.None)
-          }
-
-          // 深浅色对比度保护柔雾层：确保任意亮/饱和封面下文字、歌词与图标始终清晰可读
-          Column()
-            .width('100%')
-            .height('100%')
-            .linearGradient({
-              angle: 180,
-              colors: this.isDarkMode
-                ? [['#5C0A0D14', 0.0], ['#9E0C0F18', 0.52], ['#E6090B12', 1.0]]
-                : [['#94FFFFFF', 0.0], ['#C7F2F5FA', 0.52], ['#EBF2F5FA', 1.0]]
-            })
-            .hitTestBehavior(HitTestMode.None)
-        }
-        .width('100%')
-        .height('100%')
-        .clip(true)
-
-        // 2. 贴近 Dock 形态时的横向迷你播控渐变层
-        this.MiniMorphPreview()
-
-        // 3. 内部宽度对齐缩放画布（左右始终贴边铺满容器，绝无空边或文字裁切）
-        Stack({ alignContent: Alignment.Bottom }) {
-          if (this.breakpoint === 'sm') {
-            // ── 窄屏（华为音乐式封面页 ↔ 歌词页同轴共享元素布局）──
-            Stack({ alignContent: Alignment.TopStart }) {
-              // 顶部固定导航行
-              Column() {
-                this.TopHeaderBar()
-              }
-              .width('100%')
-              .position({ x: 0, y: this.headerTop() })
-              .zIndex(10)
-
-              // A. 封面主页信息行（大封面下方；非当前页彻底隐藏以防子节点截获点击）
-              Column() {
-                this.CoverTrackMetaRow()
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20 })
-              .position({ x: 0, y: this.coverMetaY() })
-              .opacity(Math.max(0, 1 - this.clampedPage() * 1.9))
-              .translate({ x: -this.clampedPage() * 110 })
-              .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
-              .zIndex(this.pageP < 0.5 ? 6 : 1)
-              .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
-
-              // A2. 封面与进度条之间的 1–2 行实时同步歌词（点击切至完整歌词页）
-              Column() {
-                this.CoverInlineLyricsRow()
-              }
-              .width('100%')
-              .height(this.coverInlineLyricsH())
-              .padding({ left: 20, right: 20 })
-              .justifyContent(FlexAlign.Center)
-              .position({ x: 0, y: this.coverInlineLyricsY() })
-              .opacity(Math.max(0, 1 - this.clampedPage() * 2.2))
-              .translate({ x: -this.clampedPage() * 96 })
-              .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
-              .zIndex(this.pageP < 0.5 ? 5 : 1)
-              .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
-              .onClick(() => {
-                if (this.breakpoint === 'sm') {
-                  this.switchPage(1);
-                }
-              })
-
-              // B. 歌词页迷你头部信息（缩小后 46vp 封面右侧；处于封面页时彻底 Visibility.None 防止吃掉红心点击）
-              Row({ space: 10 }) {
-                Column({ space: 2 }) {
-                  Text(this.currentTrack?.title ?? '歌词')
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.npTextPrimary())
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .onClick(() => {
-                      this.switchPage(0);
-                    })
-                  if (this.currentTrack !== null && this.parsedTrackArtists().length > 1) {
-                    Text(this.currentTrack.artist)
-                      .fontSize(12)
-                      .fontColor(this.npTextSecondary())
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .padding({ top: 2, bottom: 2 })
-                      .bindMenu(this.ArtistPickerMenu(), {
-                        systemMaterial: WhaleTheme.createThickMaterial()
-                      })
-                  } else {
-                    Text(this.currentTrack?.artist ?? '')
-                      .fontSize(12)
-                      .fontColor(this.npTextSecondary())
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .padding({ top: 2, bottom: 2 })
-                      .onClick(() => {
-                        this.openArtistPage();
-                      })
-                  }
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  SymbolGlyph(this.isFavorite() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
-                    .fontSize(20)
-                    .fontColor([this.isFavorite() ? '#F43F5E' : this.npIconPrimary()])
-                }
-                .width(40)
-                .height(40)
-                .backgroundColor(Color.Transparent)
-                .accessibilityText(this.isFavorite() ? '取消喜欢' : '喜欢')
-                .onClick(() => {
-                  if (this.currentTrack !== null) {
-                    WhaleStore.get().toggleFavorite(this.currentTrack);
-                  }
-                })
-              }
-              .position({ x: 82, y: this.miniCoverY() + 3 })
-              .width(Math.max(160, this.resolvedHostW() - 104))
-              .opacity(Math.max(0, (this.clampedPage() - 0.2) / 0.8))
-              .translate({ x: (1 - this.clampedPage()) * 90 })
-              .visibility(!this.isPageTransitioning && this.pageP < 0.02 ? Visibility.None : Visibility.Visible)
-              .zIndex(this.pageP >= 0.5 ? 6 : 1)
-              .hitTestBehavior(this.pageP >= 0.5 ? HitTestMode.Default : HitTestMode.None)
-
-              // C. 歌词主阅读视口 + 右下角合并的单一「词」按钮（封面页时设为 Visibility.None 避免内部 List 拦截收藏按钮点击）
-              Stack({ alignContent: Alignment.BottomEnd }) {
+          // 2. 内部宽度对齐缩放画布（任一抽屉展开时隔离底层焦点与无障碍焦点）
+          Stack({ alignContent: Alignment.Bottom }) {
+            if (this.breakpoint === 'sm') {
+              // ── 窄屏（华为音乐式封面页 ↔ 歌词页同轴共享元素布局）──
+              Stack({ alignContent: Alignment.TopStart }) {
+                // 顶部固定导航行
                 Column() {
-                  this.LyricsScrollArea()
+                  this.TopHeaderBar()
                 }
                 .width('100%')
-                .height('100%')
-                .padding({ left: 16, right: 16 })
+                .position({ x: 0, y: this.headerTop() })
+                .zIndex(10)
 
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
-                  SymbolGlyph($r('sys.symbol.lyrics_square'))
-                    .fontSize(21)
-                    .fontColor([this.showLyricDrawer ? this.npAccent() : this.npIconPrimary()])
+                // A. 封面主页信息行（大封面下方；非当前页彻底隐藏以防子节点截获点击）
+                Column() {
+                  this.CoverTrackMetaRow()
                 }
-                .width(38)
-                .height(38)
-                .padding(0)
-                .backgroundColor(this.showLyricDrawer ? this.npIconActiveBg() : this.npIconSoftBg())
-                .borderRadius(10)
-                .clipShape(SmoothCorner.createClipShape(38, 38, 10))
-                .margin({ right: 22, bottom: 10 })
-                .accessibilityText('歌词设置')
+                .width('100%')
+                .padding({ left: 20, right: 20 })
+                .position({ x: 0, y: this.coverMetaY() })
+                .opacity(Math.max(0, 1 - this.clampedPage() * 1.9))
+                .translate({ x: -this.clampedPage() * 110 })
+                .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
+                .zIndex(this.pageP < 0.5 ? 6 : 1)
+                .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
+
+                // A2. 封面与进度条之间的 1–2 行实时同步歌词（点击切至完整歌词页）
+                Column() {
+                  this.CoverInlineLyricsRow()
+                }
+                .width('100%')
+                .height(this.coverInlineLyricsH())
+                .padding({ left: 20, right: 20 })
+                .justifyContent(FlexAlign.Center)
+                .position({ x: 0, y: this.coverInlineLyricsY() })
+                .opacity(Math.max(0, 1 - this.clampedPage() * 2.2))
+                .translate({ x: -this.clampedPage() * 96 })
+                .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
+                .zIndex(this.pageP < 0.5 ? 5 : 1)
+                .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
                 .onClick(() => {
-                  this.setLyricDrawerOpen(true);
+                  if (this.breakpoint === 'sm') {
+                    this.switchPage(1);
+                  }
                 })
-              }
-              .width('100%')
-              .height(
-                Math.max(
-                  180,
-                  (this.controlsCoverY() + this.CONTROLS_LYRICS_SHIFT) - 12 - (this.miniCoverY() + this.miniCoverSize() + 12)
+
+                // B. 歌词页迷你头部信息（缩小后 46vp 封面右侧；处于封面页时彻底 Visibility.None 防止吃掉红心点击）
+                Row({ space: 10 }) {
+                  Column({ space: 2 }) {
+                    Text(this.currentTrack?.title ?? '歌词')
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.npTextPrimary())
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .onClick(() => {
+                        this.switchPage(0);
+                      })
+                    if (this.currentTrack !== null && this.parsedTrackArtists().length > 1) {
+                      Text(this.currentTrack.artist)
+                        .fontSize(12)
+                        .fontColor(this.npTextSecondary())
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .padding({ top: 4, bottom: 4 })
+                        .responseRegion({ x: 0, y: -6, width: '100%', height: 36 })
+                        .bindMenu(this.ArtistPickerMenu(), {
+                          systemMaterial: WhaleTheme.createThickMaterial()
+                        })
+                    } else {
+                      Text(this.currentTrack?.artist ?? '')
+                        .fontSize(12)
+                        .fontColor(this.npTextSecondary())
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .padding({ top: 4, bottom: 4 })
+                        .responseRegion({ x: 0, y: -6, width: '100%', height: 36 })
+                        .onClick(() => {
+                          this.openArtistPage();
+                        })
+                    }
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Button({ type: ButtonType.Circle, stateEffect: true }) {
+                    SymbolGlyph(this.isFavorite() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
+                      .fontSize(20)
+                      .fontColor([this.isFavorite() ? '#F43F5E' : this.npIconPrimary()])
+                  }
+                  .width(40)
+                  .height(40)
+                  .backgroundColor(Color.Transparent)
+                  .accessibilityText(this.isFavorite() ? '取消喜欢' : '喜欢')
+                  .onClick(() => {
+                    if (this.currentTrack !== null) {
+                      WhaleStore.get().toggleFavorite(this.currentTrack);
+                    }
+                  })
+                }
+                .position({ x: 82, y: this.miniCoverY() + 3 })
+                .width(Math.max(160, this.resolvedHostW() - 104))
+                .opacity(Math.max(0, (this.clampedPage() - 0.2) / 0.8))
+                .translate({ x: (1 - this.clampedPage()) * 90 })
+                .visibility(!this.isPageTransitioning && this.pageP < 0.02 ? Visibility.None : Visibility.Visible)
+                .zIndex(this.pageP >= 0.5 ? 6 : 1)
+                .hitTestBehavior(this.pageP >= 0.5 ? HitTestMode.Default : HitTestMode.None)
+
+                // C. 歌词主阅读视口 + 右下角合并的单一「词」按钮（封面页时设为 Visibility.None 避免内部 List 拦截收藏按钮点击）
+                Column() {
+                  NowPlayingLyricsPanel({
+                    lyricLines: this.lyricLines,
+                    activeLyricIdx: this.activeLyricIdx,
+                    lyricOffsetMs: this.lyricOffsetMs,
+                    lyricSizeLevel: this.lyricSizeLevel,
+                    showTranslation: this.showTranslation,
+                    showLyricDrawer: this.showLyricDrawer,
+                    isVisibleOnScreen: this.pageP >= 0.5,
+                    textPrimary: this.npTextPrimary(),
+                    textSecondary: this.npTextSecondary(),
+                    textMuted: this.npTextMuted(),
+                    iconPrimary: this.npIconPrimary(),
+                    iconSoftBg: this.npIconSoftBg(),
+                    iconActiveBg: this.npIconActiveBg(),
+                    accentColor: this.npAccent(),
+                    buttonMarginRight: 22,
+                    buttonMarginBottom: 10,
+                    onOpenSettings: () => {
+                      this.setLyricDrawerOpen(true);
+                    }
+                  })
+                }
+                .width('100%')
+                .height(
+                  Math.max(
+                    180,
+                    (this.controlsCoverY() + this.CONTROLS_LYRICS_SHIFT) - 12 - (this.miniCoverY() + this.miniCoverSize() + 12)
+                  )
                 )
-              )
-              .position({ x: 0, y: this.miniCoverY() + this.miniCoverSize() + 12 })
-              .opacity(Math.max(0, (this.clampedPage() - 0.2) / 0.8))
-              .translate({ x: (1 - this.clampedPage()) * 90 })
-              .visibility(!this.isPageTransitioning && this.pageP < 0.02 ? Visibility.None : Visibility.Visible)
-              .zIndex(this.pageP >= 0.5 ? 5 : 1)
-              .hitTestBehavior(this.pageP >= 0.5 ? HitTestMode.Default : HitTestMode.None)
+                .padding({ left: 16, right: 16 })
+                .position({ x: 0, y: this.miniCoverY() + this.miniCoverSize() + 12 })
+                .opacity(Math.max(0, (this.clampedPage() - 0.2) / 0.8))
+                .translate({ x: (1 - this.clampedPage()) * 90 })
+                .visibility(!this.isPageTransitioning && this.pageP < 0.02 ? Visibility.None : Visibility.Visible)
+                .zIndex(this.pageP >= 0.5 ? 5 : 1)
+                .hitTestBehavior(this.pageP >= 0.5 ? HitTestMode.Default : HitTestMode.None)
 
-              // D. 公共底部主播控（封面页与底栏保持 28vp 间距；歌词页平滑下沉释放歌词视野）
-              Column() {
-                this.PlaybackControlsSection()
+                // D. 公共底部主播控（封面页与底栏保持 28vp 间距；歌词页平滑下沉释放歌词视野）
+                Column() {
+                  this.PlaybackControlsSection()
+                }
+                .width('100%')
+                .padding({ left: 20, right: 20 })
+                .position({
+                  x: 0,
+                  y: this.controlsCoverY() + this.clampedPage() * this.CONTROLS_LYRICS_SHIFT
+                })
+                .zIndex(7)
+
+                // E. 封面主页底部 4 枚工具图标（音质 · 下载 · 加歌单 · 更多操作，整体上移）
+                Column() {
+                  this.BottomActionIconBar()
+                }
+                .width('100%')
+                .position({
+                  x: 0,
+                  y: this.bottomThreeBarY()
+                })
+                .opacity(Math.max(0, 1 - this.clampedPage() * 2.1))
+                .translate({ x: -this.clampedPage() * 90 })
+                .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
+                .zIndex(this.pageP < 0.5 ? 7 : 1)
+                .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
               }
               .width('100%')
-              .padding({ left: 20, right: 20 })
-              .position({
-                x: 0,
-                y: this.controlsCoverY() + this.clampedPage() * this.CONTROLS_LYRICS_SHIFT
-              })
-              .zIndex(7)
+              .height('100%')
+            } else {
+              // ── 宽屏（左右分栏：左侧按视口高度动态计算封面与播控，右侧大视野歌词不重复显示内联歌词）──
+              Column({ space: 12 }) {
+                Column() {
+                  this.TopHeaderBar()
+                }
+                .width('100%')
+                .padding({ top: this.headerTop() })
 
-              // E. 封面主页底部 3 枚纯图标工具（音质 · 下载 · 加歌单，整体上移）
-              Column() {
-                this.BottomThreeIconBar()
-              }
-              .width('100%')
-              .position({
-                x: 0,
-                y: this.bottomThreeBarY()
-              })
-              .opacity(Math.max(0, 1 - this.clampedPage() * 2.1))
-              .translate({ x: -this.clampedPage() * 90 })
-              .visibility(!this.isPageTransitioning && this.pageP > 0.98 ? Visibility.None : Visibility.Visible)
-              .zIndex(this.pageP < 0.5 ? 7 : 1)
-              .hitTestBehavior(this.pageP < 0.5 ? HitTestMode.Default : HitTestMode.None)
-            }
-            .width('100%')
-            .height('100%')
-          } else {
-            // ── 宽屏（左右分栏：左侧封面与播控，右侧大视野歌词与「词」设置按钮）──
-            Column({ space: 12 }) {
-              Column() {
-                this.TopHeaderBar()
-              }
-              .width('100%')
-              .padding({ top: this.headerTop() })
+                Row({ space: 28 }) {
+                  Column({ space: 20 }) {
+                    Blank().layoutWeight(1)
+                    Column() {
+                      G2Artwork({
+                        imageUrl: this.normalizedArtworkUrl(),
+                        fixedSize: this.wideHeroCoverSize(),
+                        radius: WhaleTheme.RADIUS_HERO_COVER,
+                        placeholderIcon: $r('sys.symbol.music_fill'),
+                        iconSize: 72,
+                        withShadow: true,
+                        placeholderBg: this.npIconSoftBg(),
+                        placeholderTint: this.npTextMuted()
+                      })
+                    }
+                    .accessibilityText('打开歌曲操作菜单')
+                    .onClick(() => {
+                      this.setActionDrawerOpen(true);
+                    })
+                    Blank().layoutWeight(1)
+                    this.CoverTrackMetaRow()
+                    this.PlaybackControlsSection()
+                    this.BottomActionIconBar()
+                  }
+                  .layoutWeight(1)
+                  .height('100%')
+                  .padding({ bottom: this.bottomBarPadding() })
 
-              Row({ space: 28 }) {
-                Column({ space: 20 }) {
-                  Blank().layoutWeight(1)
                   Column() {
-                    G2Artwork({
-                      imageUrl: this.normalizedArtworkUrl(),
-                      fixedSize: 244,
-                      radius: WhaleTheme.RADIUS_HERO_COVER,
-                      placeholderIcon: $r('sys.symbol.music_fill'),
-                      iconSize: 80,
-                      withShadow: true,
-                      placeholderBg: this.npIconSoftBg(),
-                      placeholderTint: this.npTextMuted()
+                    NowPlayingLyricsPanel({
+                      lyricLines: this.lyricLines,
+                      activeLyricIdx: this.activeLyricIdx,
+                      lyricOffsetMs: this.lyricOffsetMs,
+                      lyricSizeLevel: this.lyricSizeLevel,
+                      showTranslation: this.showTranslation,
+                      showLyricDrawer: this.showLyricDrawer,
+                      isVisibleOnScreen: true,
+                      textPrimary: this.npTextPrimary(),
+                      textSecondary: this.npTextSecondary(),
+                      textMuted: this.npTextMuted(),
+                      iconPrimary: this.npIconPrimary(),
+                      iconSoftBg: this.npIconSoftBg(),
+                      iconActiveBg: this.npIconActiveBg(),
+                      accentColor: this.npAccent(),
+                      buttonMarginRight: 8,
+                      buttonMarginBottom: 8,
+                      onOpenSettings: () => {
+                        this.setLyricDrawerOpen(true);
+                      }
                     })
                   }
-                  .onClick(() => {
-                    this.setActionDrawerOpen(true);
-                  })
-                  Blank().layoutWeight(1)
-                  this.CoverTrackMetaRow()
-                  this.CoverInlineLyricsRow()
-                  this.PlaybackControlsSection()
-                  this.BottomThreeIconBar()
+                  .layoutWeight(1)
+                  .height('100%')
+                  .padding({ bottom: this.bottomBarPadding() })
                 }
                 .layoutWeight(1)
-                .height('100%')
-                .padding({ bottom: this.bottomBarPadding() })
-
-                Stack({ alignContent: Alignment.BottomEnd }) {
-                  this.LyricsScrollArea()
-                  Button({ type: ButtonType.Normal, stateEffect: true }) {
-                    SymbolGlyph($r('sys.symbol.lyrics_square'))
-                      .fontSize(21)
-                      .fontColor([this.showLyricDrawer ? this.npAccent() : this.npIconPrimary()])
-                  }
-                  .width(38)
-                  .height(38)
-                  .padding(0)
-                  .backgroundColor(this.showLyricDrawer ? this.npIconActiveBg() : this.npIconSoftBg())
-                  .borderRadius(10)
-                  .clipShape(SmoothCorner.createClipShape(38, 38, 10))
-                  .margin({ right: 8, bottom: 8 })
-                  .accessibilityText('歌词设置')
-                  .onClick(() => {
-                    this.setLyricDrawerOpen(true);
-                  })
-                }
-                .layoutWeight(1)
-                .height('100%')
-                .padding({ bottom: this.bottomBarPadding() })
+                .width('100%')
+                .padding({ left: 28, right: 28 })
               }
-              .layoutWeight(1)
               .width('100%')
-              .padding({ left: 28, right: 28 })
+              .height('100%')
             }
-            .width('100%')
-            .height('100%')
+          }
+          .width(this.resolvedHostW())
+          .height(this.resolvedHostH())
+          .position({
+            x: (this.morphBoxW() - this.resolvedHostW()) / 2,
+            y: (this.morphBoxH() - this.resolvedHostH()) / 2
+          })
+          .scale({
+            x: this.widthScale(),
+            y: this.widthScale(),
+            centerX: this.resolvedHostW() / 2,
+            centerY: this.resolvedHostH() / 2
+          })
+          .translate({ x: this.directRestoreSlideX })
+          .opacity(this.playerCanvasOpacity())
+          .accessibilityLevel(
+            (this.showQueuePanel || this.showLyricDrawer || this.showActionDrawer)
+              ? 'no-hide-descendants'
+              : 'auto'
+          )
+
+          // 3. 窄屏共享专辑封面（直接从 Dock 小圆封面飞跃到居中大封面或歌词 46vp 封面）
+          if (this.breakpoint === 'sm') {
+            this.SharedCoverView()
           }
 
+          // 4. 待播队列、歌词设置与更多操作底部抽屉：保持外层 Stack 常驻，避免关闭瞬间销毁容器吞掉子抽屉压回底部的退出转场
+          Stack({ alignContent: Alignment.Bottom }) {
+            if (this.showQueuePanel) {
+              Column()
+                .width('100%')
+                .height('100%')
+                .backgroundColor('#66000000')
+                .accessibilityText('关闭播放队列')
+                .transition(WhaleTheme.bottomDrawerScrimTransition())
+                .onClick(() => {
+                  this.setQueueDrawerOpen(false);
+                })
+
+              NowPlayingQueueDrawer({
+                queue: this.queue,
+                queueIndex: this.queueIndex,
+                favoriteUids: this.favoriteUids,
+                isDarkMode: this.isDarkMode,
+                materialRev: this.materialRev,
+                bottomSafeVp: this.bottomSafeVp,
+                hostW: this.resolvedHostW(),
+                hostH: this.resolvedHostH(),
+                onClose: () => {
+                  this.setQueueDrawerOpen(false);
+                }
+              })
+            }
+
+            if (this.showLyricDrawer) {
+              Column()
+                .width('100%')
+                .height('100%')
+                .backgroundColor('#66000000')
+                .accessibilityText('关闭歌词设置')
+                .transition(WhaleTheme.bottomDrawerScrimTransition())
+                .onClick(() => {
+                  this.setLyricDrawerOpen(false);
+                })
+
+              NowPlayingLyricSettingsDrawer({
+                lyricSizeLevel: this.lyricSizeLevel,
+                showTranslation: this.showTranslation,
+                lyricOffsetMs: this.lyricOffsetMs,
+                isDarkMode: this.isDarkMode,
+                materialRev: this.materialRev,
+                bottomSafeVp: this.bottomSafeVp,
+                hostW: this.resolvedHostW(),
+                onClose: () => {
+                  this.setLyricDrawerOpen(false);
+                }
+              })
+            }
+
+            if (this.showActionDrawer) {
+              Column()
+                .width('100%')
+                .height('100%')
+                .backgroundColor('#66000000')
+                .accessibilityText('关闭更多操作菜单')
+                .transition(WhaleTheme.bottomDrawerScrimTransition())
+                .onClick(() => {
+                  this.setActionDrawerOpen(false);
+                })
+
+              NowPlayingActionDrawer({
+                currentTrack: this.currentTrack,
+                isLocalSource: this.currentSource?.is_local === true,
+                artworkUrl: this.normalizedArtworkUrl(),
+                parsedArtists: this.parsedTrackArtists(),
+                customPlaylists: this.customPlaylists(),
+                downloadOptions: this.displayedDownloadOptions(),
+                qualityOptions: this.displayedQualityOptions(),
+                currentQualityLabel: this.currentQualityDisplayLabel(),
+                currentQualityId: this.currentSource?.quality_id ?? this.appSettings.preferred_quality,
+                downloadSummary: this.downloadRowSummary(),
+                highestTier: this.highestDownloadedTier() ?? '',
+                downloadStates: this.buildDownloadStatesMap(),
+                sleepTimerMode: this.sleepTimerMode,
+                sleepTimerRemainSec: this.sleepTimerRemainSec,
+                sleepTimerSelectedMin: this.sleepTimerSelectedMin,
+                sleepTimerFinishTrack: this.sleepTimerFinishTrack,
+                actionSubPage: $actionSubPage,
+                isDarkMode: this.isDarkMode,
+                materialRev: this.materialRev,
+                bottomSafeVp: this.bottomSafeVp,
+                hostW: this.resolvedHostW(),
+                hostH: this.resolvedHostH(),
+                onClose: () => {
+                  this.setActionDrawerOpen(false);
+                },
+                onOpenArtist: (name?: string, id?: string) => {
+                  this.openArtistPage(name, id, true);
+                },
+                onOpenAlbum: () => {
+                  this.openAlbumPage(true);
+                },
+                onDownloadQuality: (tier: string, label: string) => {
+                  this.downloadCurrentWithQuality(tier as AudioQuality, label);
+                }
+              })
+            }
+          }
+          .width('100%')
+          .height('100%')
+          .zIndex(30)
+          .hitTestBehavior(
+            (this.showQueuePanel || this.showLyricDrawer || this.showActionDrawer)
+              ? HitTestMode.Default
+              : HitTestMode.None
+          )
         }
-        .width(this.resolvedHostW())
-        .height(this.resolvedHostH())
-        .position({
-          x: (this.morphBoxW() - this.resolvedHostW()) / 2,
-          y: (this.morphBoxH() - this.resolvedHostH()) / 2
+        .width(this.morphBoxW())
+        .height(this.morphBoxH())
+        // 仅使用 GPU 原生可逐帧插值的 borderRadius + clip(true)，避免 PathShape clipShape 在 animateTo 松手瞬间失效变直角
+        .borderRadius(this.morphBoxRadius())
+        .clip(true)
+        // 独立透明度轨道：移除整屏实时 .blur(cardBlur)，避免全屏容器离屏光栅化开销
+        .opacity(Math.max(0, Math.min(1, this.cardOpacity)))
+        .position({ x: this.morphBoxX(), y: this.morphBoxY() })
+        .shadow({
+          radius: 28 * Math.max(0, Math.min(1, this.cardOpacity)),
+          color: '#55000000',
+          offsetY: 12 * Math.max(0, Math.min(1, this.cardOpacity))
         })
-        .scale({
-          x: this.widthScale(),
-          y: this.widthScale(),
-          centerX: this.resolvedHostW() / 2,
-          centerY: this.resolvedHostH() / 2
-        })
-        .translate({ x: this.directRestoreSlideX })
-        .opacity(this.playerCanvasOpacity())
-
-        // 4. 窄屏共享专辑封面（直接从 Dock 小圆封面飞跃到居中大封面或歌词 46vp 封面）
-        if (this.breakpoint === 'sm') {
-          this.SharedCoverView()
-        }
-
-        // 5. 待播队列、歌词设置与更多操作底部抽屉：保持外层 Stack 常驻，避免关闭瞬间销毁容器吞掉子抽屉压回底部的退出转场
-        Stack({ alignContent: Alignment.Bottom }) {
-          if (this.showQueuePanel) {
-            Column()
-              .width('100%')
-              .height('100%')
-              .backgroundColor('#66000000')
-              .transition(WhaleTheme.bottomDrawerScrimTransition())
-              .onClick(() => {
-                this.setQueueDrawerOpen(false);
+        // 手势挂在整层 morph 外壳上，确保从大封面或信息区任意处都能跟手横滑切歌词与下拉缩回播控台，并避让底部进度条拖动区
+        .gesture(
+          GestureGroup(
+            GestureMode.Exclusive,
+            PanGesture({ direction: PanDirection.Horizontal, distance: 14 })
+              .onActionStart((event: GestureEvent) => {
+                const touchY = event.fingerList.length > 0 ? event.fingerList[0].localY : 0;
+                const sliderZoneTop = this.controlsCoverY() - 8;
+                this.allowHorizontalSwipe = this.breakpoint === 'sm'
+                  && !this.showQueuePanel
+                  && !this.showLyricDrawer
+                  && !this.showActionDrawer
+                  && touchY < sliderZoneTop;
+                this.dragStartPageP = this.pageP;
+                if (this.allowHorizontalSwipe) {
+                  this.pageAnimSeq++;
+                  this.isPageTransitioning = true;
+                }
               })
-
-            this.QueueOverlay()
-          }
-
-          if (this.showLyricDrawer) {
-            Column()
-              .width('100%')
-              .height('100%')
-              .backgroundColor('#66000000')
-              .transition(WhaleTheme.bottomDrawerScrimTransition())
-              .onClick(() => {
-                this.setLyricDrawerOpen(false);
+              .onActionUpdate((event: GestureEvent) => {
+                if (this.allowHorizontalSwipe) {
+                  const span = Math.max(200, this.resolvedHostW() * 0.72);
+                  this.pageP = Math.max(0, Math.min(1, this.dragStartPageP - event.offsetX / span));
+                }
               })
-
-            this.LyricSettingsDrawer()
-          }
-
-          if (this.showActionDrawer) {
-            Column()
-              .width('100%')
-              .height('100%')
-              .backgroundColor('#66000000')
-              .transition(WhaleTheme.bottomDrawerScrimTransition())
-              .onClick(() => {
-                this.setActionDrawerOpen(false);
+              .onActionEnd((event: GestureEvent) => {
+                if (!this.allowHorizontalSwipe) {
+                  return;
+                }
+                this.allowHorizontalSwipe = false;
+                let target = this.pageP >= 0.5 ? 1 : 0;
+                if (event.offsetX < -32 || event.velocityX < -320) {
+                  target = 1;
+                } else if (event.offsetX > 32 || event.velocityX > 320) {
+                  target = 0;
+                }
+                this.switchPage(target, event.velocityX);
               })
-
-            this.TrackActionDrawer()
-          }
-        }
-        .width('100%')
-        .height('100%')
-        .zIndex(30)
-        .hitTestBehavior(
-          (this.showQueuePanel || this.showLyricDrawer || this.showActionDrawer)
-            ? HitTestMode.Default
-            : HitTestMode.None
+              .onActionCancel(() => {
+                if (this.allowHorizontalSwipe) {
+                  this.allowHorizontalSwipe = false;
+                  this.switchPage(this.pageP >= 0.5 ? 1 : 0, 0);
+                }
+              }),
+            PanGesture({ direction: PanDirection.Down, distance: 14 })
+              .onActionStart((event: GestureEvent) => {
+                const touchY = event.fingerList.length > 0 ? event.fingerList[0].localY : 999;
+                this.allowVerticalDismiss = this.breakpoint === 'sm'
+                  && !this.showQueuePanel
+                  && !this.showLyricDrawer
+                  && !this.showActionDrawer
+                  && (this.pageP < 0.5 || touchY < this.headerBottom() + 72);
+                this.dragStartOpenP = this.openP;
+              })
+              .onActionUpdate((event: GestureEvent) => {
+                if (this.allowVerticalDismiss && event.offsetY > 0) {
+                  const ratio = event.offsetY / Math.max(360, this.resolvedHostH() * 0.62);
+                  const nextP = Math.max(0.18, Math.min(1, this.dragStartOpenP - ratio));
+                  this.openP = nextP;
+                  this.cardOpacity = this.dragOpacityForOpen(nextP);
+                  this.coverShrinkOpacity = this.dragCoverOpacityForOpen(nextP);
+                  AppStorage.setOrCreate<number>('wm_playerDragP', nextP);
+                }
+              })
+              .onActionEnd((event: GestureEvent) => {
+                if (!this.allowVerticalDismiss) {
+                  return;
+                }
+                this.allowVerticalDismiss = false;
+                if (this.openP < 0.84 || event.velocityY > 750) {
+                  this.showNowPlaying = false;
+                  AppStorage.setOrCreate<number>('wm_playerDragP', -1);
+                } else {
+                  AppStorage.setOrCreate<number>('wm_playerDragP', -1);
+                  this.animateOpenTo(1);
+                }
+              })
+              .onActionCancel(() => {
+                if (this.allowVerticalDismiss) {
+                  this.allowVerticalDismiss = false;
+                  AppStorage.setOrCreate<number>('wm_playerDragP', -1);
+                  this.animateOpenTo(1);
+                }
+              })
+          )
         )
       }
-      .width(this.morphBoxW())
-      .height(this.morphBoxH())
-      // 仅使用 GPU 原生可逐帧插值的 borderRadius + clip(true)，避免 PathShape clipShape 在 animateTo 松手瞬间失效变直角
-      .borderRadius(this.morphBoxRadius())
-      .clip(true)
-      // 独立 GPU 动画轨道：cardBlur 与 cardOpacity 按「前慢后快」曲线提前溶解至 0，收口阶段零模糊遮挡与突跳
-      .blur(this.cardBlur)
-      .opacity(Math.max(0, Math.min(1, this.cardOpacity)))
-      .position({ x: this.morphBoxX(), y: this.morphBoxY() })
-      .shadow({
-        radius: 28 * Math.max(0, Math.min(1, this.cardOpacity)),
-        color: '#55000000',
-        offsetY: 12 * Math.max(0, Math.min(1, this.cardOpacity))
-      })
-      // 手势挂在整层 morph 外壳上，确保从大封面或信息区任意处都能跟手横滑切歌词与下拉缩回播控台，并避让底部进度条拖动区
-      .gesture(
-        GestureGroup(
-          GestureMode.Exclusive,
-          PanGesture({ direction: PanDirection.Horizontal, distance: 14 })
-            .onActionStart((event: GestureEvent) => {
-              const touchY = event.fingerList.length > 0 ? event.fingerList[0].localY : 0;
-              const sliderZoneTop = this.controlsCoverY() - 8;
-              this.allowHorizontalSwipe = this.breakpoint === 'sm'
-                && !this.showQueuePanel
-                && !this.showLyricDrawer
-                && !this.showActionDrawer
-                && !this.isSeeking
-                && touchY < sliderZoneTop;
-              this.dragStartPageP = this.pageP;
-              if (this.allowHorizontalSwipe) {
-                this.pageAnimSeq++;
-                this.isPageTransitioning = true;
-              }
-            })
-            .onActionUpdate((event: GestureEvent) => {
-              if (this.allowHorizontalSwipe) {
-                const span = Math.max(200, this.resolvedHostW() * 0.72);
-                this.pageP = Math.max(0, Math.min(1, this.dragStartPageP - event.offsetX / span));
-              }
-            })
-            .onActionEnd((event: GestureEvent) => {
-              if (!this.allowHorizontalSwipe) {
-                return;
-              }
-              this.allowHorizontalSwipe = false;
-              let target = this.pageP >= 0.5 ? 1 : 0;
-              if (event.offsetX < -32 || event.velocityX < -320) {
-                target = 1;
-              } else if (event.offsetX > 32 || event.velocityX > 320) {
-                target = 0;
-              }
-              this.switchPage(target, event.velocityX);
-            })
-            .onActionCancel(() => {
-              if (this.allowHorizontalSwipe) {
-                this.allowHorizontalSwipe = false;
-                this.switchPage(this.pageP >= 0.5 ? 1 : 0, 0);
-              }
-            }),
-          PanGesture({ direction: PanDirection.Down, distance: 14 })
-            .onActionStart((event: GestureEvent) => {
-              const touchY = event.fingerList.length > 0 ? event.fingerList[0].localY : 999;
-              this.allowVerticalDismiss = this.breakpoint === 'sm'
-                && !this.showQueuePanel
-                && !this.showLyricDrawer
-                && !this.showActionDrawer
-                && (this.pageP < 0.5 || touchY < this.headerBottom() + 72);
-              this.dragStartOpenP = this.openP;
-            })
-            .onActionUpdate((event: GestureEvent) => {
-              if (this.allowVerticalDismiss && event.offsetY > 0) {
-                const ratio = event.offsetY / Math.max(360, this.resolvedHostH() * 0.62);
-                const nextP = Math.max(0.18, Math.min(1, this.dragStartOpenP - ratio));
-                this.openP = nextP;
-                this.cardOpacity = this.dragOpacityForOpen(nextP);
-                this.cardBlur = this.dragBlurForOpen(nextP);
-                this.coverShrinkOpacity = this.dragCoverOpacityForOpen(nextP);
-                AppStorage.setOrCreate<number>('wm_playerDragP', nextP);
-              }
-            })
-            .onActionEnd((event: GestureEvent) => {
-              if (!this.allowVerticalDismiss) {
-                return;
-              }
-              this.allowVerticalDismiss = false;
-              if (this.openP < 0.84 || event.velocityY > 750) {
-                this.showNowPlaying = false;
-                AppStorage.setOrCreate<number>('wm_playerDragP', -1);
-              } else {
-                AppStorage.setOrCreate<number>('wm_playerDragP', -1);
-                this.animateOpenTo(1);
-              }
-            })
-            .onActionCancel(() => {
-              if (this.allowVerticalDismiss) {
-                this.allowVerticalDismiss = false;
-                AppStorage.setOrCreate<number>('wm_playerDragP', -1);
-                this.animateOpenTo(1);
-              }
-            })
-        )
-      )
     }
     .width('100%')
     .height('100%')
@@ -3600,7 +2275,7 @@ export struct NowPlayingSheet {
         this.hostH = h;
       }
     })
-    .visibility(this.isClosedIdle && !this.showNowPlaying ? Visibility.Hidden : Visibility.Visible)
+    .visibility(this.isClosedIdle && !this.showNowPlaying ? Visibility.None : Visibility.Visible)
     .hitTestBehavior(this.isClosedIdle && !this.showNowPlaying ? HitTestMode.None : HitTestMode.Default)
   }
 }

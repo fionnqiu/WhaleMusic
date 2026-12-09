@@ -14,8 +14,13 @@ pub fn version() -> String {
 }
 
 #[napi]
-pub fn init_engine(data_dir: String) -> NapiResult<String> {
-    bridge::init_engine(&data_dir).map_err(|e| NapiError::new(Status::GenericFailure, e))
+pub async fn init_engine(data_dir: String, secret_key_hex: Option<String>) -> NapiResult<String> {
+    // 将 SQLite 打开、迁移与 4+16 内置音源注册移至 tokio 阻塞线程池，避免阻塞鸿蒙冷启动 UI 主线程
+    bridge::runtime()
+        .spawn_blocking(move || bridge::init_engine(&data_dir, secret_key_hex))
+        .await
+        .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?
+        .map_err(|e| NapiError::new(Status::GenericFailure, e))
 }
 
 #[napi]

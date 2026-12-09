@@ -1,14 +1,13 @@
 import {
-  ItemRestriction,
-  SegmentButton,
-  SegmentButtonOptions,
-  SegmentButtonTextItem
+  CapsuleSegmentButtonV2,
+  ColorMetrics,
+  LengthMetrics,
+  SegmentButtonV2Items
 } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { PluginMeta, WhaleCoreBridge } from '../bridge/WhaleCoreBridge';
 import { WhaleTheme } from '../theme/WhaleTheme';
 import { WhaleStore } from '../state/WhaleStore';
-import { GlobalToastBanner } from './GlobalToastBanner';
 import { PlatformLogo } from './PlatformLogo';
 import { G2Card, G2ClipBox } from './G2Container';
 
@@ -196,9 +195,9 @@ function collectIncognitoCookies(urls: string[]): CollectedCookies {
 
 /**
  * 平台账号登录半模态面板（遵循官方半模态沉浸光感规范）：
- * - 顶部透明透出半模态 `ULTRA_THICK` 沉浸材质，关闭按钮采用沉浸光感圆形图标按钮；
- * - 内部卡片采用 <60% 不透明度 `SURFACE_SHEET_CARD`（55%）+ G2 连续曲率圆角，无硬边框；
- * - 保留「Cookie 登录 + 4 步获取教程」与「网页 / 扫码登录」完整逻辑不变。
+ * - 顶部透明透出半模态 `ULTRA_THICK` 沉浸材质，关闭按钮采用柔和按压态圆形按钮；
+ * - 内部卡片采用 `SURFACE_SHEET_CARD`（92%/90% 不透明中性卡片）+ G2 连续曲率圆角；
+ * - 升级至 `CapsuleSegmentButtonV2`，并在 `Web` 页面事件回调中按需检查 Cookie（移除 1.5s 轮询）。
  */
 @Component
 export struct PlatformLoginSheet {
@@ -207,7 +206,7 @@ export struct PlatformLoginSheet {
   onClose: () => void = () => {};
 
   @State private loginMode: number = 0; // 0: Cookie 登录, 1: 改用扫码/网页登录
-  @State @Watch('onModeIndexesChanged') modeIndexes: number[] = [0];
+  @State private webMounted: boolean = false;
   @State private cookieDraft: string = '';
   @State private verifying: boolean = false;
   @State private verifyFailedAllowForce: boolean = false;
@@ -216,24 +215,12 @@ export struct PlatformLoginSheet {
   @State private isLoading: boolean = true;
   @State private statusTip: string = '';
 
-  @State private modeSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [
-      { text: 'Cookie 登录' },
-      { text: '改用扫码登录' }
-    ] as ItemRestriction<SegmentButtonTextItem>,
-    multiply: false,
-    fontColor: WhaleTheme.TEXT_PRIMARY,
-    selectedFontColor: '#FFFFFF',
-    fontSize: 12,
-    selectedFontSize: 12,
-    fontWeight: FontWeight.Medium,
-    selectedFontWeight: FontWeight.Bold,
-    backgroundColor: WhaleTheme.SURFACE_SHEET_CARD,
-    selectedBackgroundColor: WhaleTheme.ACCENT_PRIMARY
-  });
+  private modeSegmentItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: 'Cookie 登录' },
+    { text: '改用扫码登录' }
+  ]);
 
   private controller: webview.WebviewController = new webview.WebviewController();
-  private pollTimer: number = -1;
   private hasCaptured: boolean = false;
   private autoTriggeredForUrl: string = '';
   private initialSrc: string = 'https://music.163.com';
@@ -246,42 +233,20 @@ export struct PlatformLoginSheet {
 
     if (cfg.defaultCookieLogin) {
       this.loginMode = 0;
-      this.modeIndexes = [0];
       this.statusTip = '推荐使用 Cookie 登录，更稳定且无需频繁扫码';
     } else {
       this.loginMode = 1;
-      this.modeIndexes = [1];
+      this.webMounted = true;
       this.statusTip = cfg.tip;
       this.clearIncognitoCookies();
-      this.startPollTimer();
     }
   }
 
   aboutToDisappear(): void {
-    this.stopPollTimer();
     this.clearIncognitoCookies();
   }
 
-  private startPollTimer(): void {
-    this.stopPollTimer();
-    // 定时轮询 Cookie，捕获二维码或无跳转 AJAX 登录写入的 HttpOnly 凭据
-    this.pollTimer = setInterval(() => {
-      this.inspectCookies(false);
-    }, 1500);
-  }
-
-  private stopPollTimer(): void {
-    if (this.pollTimer !== -1) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = -1;
-    }
-  }
-
-  onModeIndexesChanged(): void {
-    if (this.modeIndexes.length === 0) {
-      return;
-    }
-    const next = this.modeIndexes[0];
+  private switchLoginMode(next: number): void {
     if (next === this.loginMode) {
       return;
     }
@@ -291,12 +256,13 @@ export struct PlatformLoginSheet {
     if (next === 1) {
       this.hasCaptured = false;
       this.autoTriggeredForUrl = '';
-      this.isLoading = true;
+      if (!this.webMounted) {
+        this.isLoading = true;
+        this.clearIncognitoCookies();
+        this.webMounted = true;
+      }
       this.statusTip = cfg.tip;
-      this.clearIncognitoCookies();
-      this.startPollTimer();
     } else {
-      this.stopPollTimer();
       this.statusTip = '按照下方 4 步获取官网 Cookie 后粘贴验证';
     }
   }
@@ -455,12 +421,10 @@ export struct PlatformLoginSheet {
     const collected = collectIncognitoCookies(urls);
     if (isPlatformAuthenticated(cfg.id, collected.map)) {
       this.hasCaptured = true;
-      this.stopPollTimer();
       this.onSuccess(collected.header);
     } else if (manual) {
       if (collected.header.length > 0) {
         this.hasCaptured = true;
-        this.stopPollTimer();
         this.onSuccess(collected.header);
       } else {
         WhaleStore.get().showError('暂未检测到有效登录 Cookie，请先完成页面登录后再试');
@@ -477,9 +441,9 @@ export struct PlatformLoginSheet {
         .borderRadius(11)
         .fontSize(WhaleTheme.CAPTION_L)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#FFFFFF')
+        .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
         .textAlign(TextAlign.Center)
-        .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+        .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
 
       Text(content)
         .fontSize(WhaleTheme.BODY_S)
@@ -489,277 +453,290 @@ export struct PlatformLoginSheet {
     }
     .width('100%')
     .alignItems(VerticalAlign.Top)
+    .accessibilityGroup(true)
   }
 
   build() {
-    Stack({ alignContent: Alignment.Top }) {
+    Column() {
+      // 顶部透明标题区：保留半模态 ULTRA_THICK 沉浸光感透出 + 40vp 圆形按钮
+      Row({ space: 10 }) {
+        if (this.plugin !== null) {
+          PlatformLogo({ platformId: this.plugin.id, logoSize: 28 })
+        }
+        Column({ space: 2 }) {
+          Text(`登录 ${getPlatformLoginConfig(this.plugin).name} 账号`)
+            .fontSize(WhaleTheme.SUBTITLE_L)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(WhaleTheme.TEXT_PRIMARY)
+            .maxLines(1)
+          Text(this.statusTip)
+            .fontSize(WhaleTheme.BODY_S)
+            .fontColor(WhaleTheme.TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(16)
+            .fontColor([WhaleTheme.TEXT_PRIMARY])
+        }
+        .width(WhaleTheme.TOUCH_MIN)
+        .height(WhaleTheme.TOUCH_MIN)
+        .backgroundColor(WhaleTheme.SURFACE_INPUT)
+        .accessibilityText('关闭登录面板')
+        .onClick(() => {
+          this.onClose();
+        })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 10 })
+
+      // 登录方式切换（升级至 CapsuleSegmentButtonV2）
       Column() {
-        // 顶部透明标题区：保留半模态 ULTRA_THICK 沉浸光感透出 + 40vp 圆形沉浸关闭按钮
-        Row({ space: 10 }) {
-          if (this.plugin !== null) {
-            PlatformLogo({ platformId: this.plugin.id, logoSize: 28 })
-          }
-          Column({ space: 2 }) {
-            Text('登录账号')
-              .fontSize(WhaleTheme.SUBTITLE_L)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(WhaleTheme.TEXT_PRIMARY)
-              .maxLines(1)
-            Text(this.statusTip)
-              .fontSize(WhaleTheme.BODY_S)
-              .fontColor(WhaleTheme.TEXT_SECONDARY)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
+        CapsuleSegmentButtonV2({
+          items: this.modeSegmentItems,
+          selectedIndex: this.loginMode,
+          $selectedIndex: (val: number) => {
+            this.switchLoginMode(val);
+          },
+          itemFontSize: LengthMetrics.vp(12),
+          itemSelectedFontSize: LengthMetrics.vp(12),
+          itemFontColor: ColorMetrics.resourceColor(WhaleTheme.TEXT_PRIMARY),
+          itemSelectedFontColor: ColorMetrics.resourceColor(WhaleTheme.BUTTON_PRIMARY_FG),
+          itemSelectedBackgroundColor: ColorMetrics.resourceColor(WhaleTheme.BUTTON_PRIMARY_BG),
+          buttonBackgroundColor: ColorMetrics.resourceColor(WhaleTheme.SURFACE_SHEET_CARD),
+          enableStateAnimation: true
+        })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 10 })
 
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(16)
-              .fontColor([WhaleTheme.TEXT_PRIMARY])
-          }
-          .width(WhaleTheme.TOUCH_MIN)
-          .height(WhaleTheme.TOUCH_MIN)
-          .backgroundColor(WhaleTheme.SURFACE_CARD)
-          .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
-          .accessibilityText('关闭登录面板')
-          .onClick(() => {
-            this.onClose();
-          })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: 14, bottom: 10 })
+      Stack({ alignContent: Alignment.Top }) {
+        // Cookie 登录教程与粘贴面板（使用 visibility 保持 Web 实例不被销毁）
+        Scroll() {
+          Column({ space: WhaleTheme.GAP_CARD }) {
+            G2Card({
+              radius: WhaleTheme.RADIUS_MD,
+              bgColor: WhaleTheme.SURFACE_SHEET_CARD,
+              cardPadding: 16
+            }) {
+              Text('如何获取官网 Cookie')
+                .fontSize(WhaleTheme.SUBTITLE_S)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(WhaleTheme.TEXT_PRIMARY)
+                .margin({ bottom: 12 })
 
-        // 登录方式切换（Cookie 登录 / 改用扫码登录）
-        Column() {
-          SegmentButton({
-            options: this.modeSegmentOptions,
-            selectedIndexes: $modeIndexes,
-            enableStateAnimation: true
-          })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, bottom: 10 })
+              this.TutorialStep(
+                '1',
+                `在电脑浏览器打开 ${getPlatformLoginConfig(this.plugin).cookieTutorialHost} 并扫码或账号登录。`
+              )
+              Row().height(12)
+              this.TutorialStep(
+                '2',
+                '按下键盘 F12 打开开发者工具，切换到顶部的「网络 / Network」面板后刷新页面。'
+              )
+              Row().height(12)
+              this.TutorialStep(
+                '3',
+                `点击任意一条发往 ${getPlatformLoginConfig(this.plugin).cookieTutorialHost} 的请求，在「请求标头 / Request Headers」中复制整段 Cookie 值。`
+              )
+              Row().height(12)
+              this.TutorialStep(
+                '4',
+                `将内容粘贴至下方输入框并点击「验证并保存」（需包含关键字段：${getPlatformLoginConfig(this.plugin).requiredKeysHint}）。`
+              )
+            }
 
-        if (this.loginMode === 0) {
-          Scroll() {
-            Column({ space: WhaleTheme.GAP_CARD }) {
-              // 4 步 Cookie 获取教程卡片（55% 半透背板，符合官方半模态 <60% 规范）
-              G2Card({
-                radius: WhaleTheme.RADIUS_MD,
-                bgColor: WhaleTheme.SURFACE_SHEET_CARD,
-                cardPadding: 16
-              }) {
-                Column({ space: 12 }) {
-                  Text('如何获取官网 Cookie')
-                    .fontSize(WhaleTheme.SUBTITLE_S)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(WhaleTheme.TEXT_PRIMARY)
+            G2Card({
+              radius: WhaleTheme.RADIUS_MD,
+              bgColor: WhaleTheme.SURFACE_SHEET_CARD,
+              cardPadding: 16
+            }) {
+              Text('粘贴 Cookie')
+                .fontSize(WhaleTheme.SUBTITLE_S)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(WhaleTheme.TEXT_PRIMARY)
+                .margin({ bottom: 10 })
 
-                  this.TutorialStep(
-                    '1',
-                    `在电脑浏览器打开 ${getPlatformLoginConfig(this.plugin).cookieTutorialHost} 并扫码或账号登录。`
-                  )
-                  this.TutorialStep(
-                    '2',
-                    '按下键盘 F12 打开开发者工具，切换到顶部的「网络 / Network」面板后刷新页面。'
-                  )
-                  this.TutorialStep(
-                    '3',
-                    `点击任意一条发往 ${getPlatformLoginConfig(this.plugin).cookieTutorialHost} 的请求，在「请求标头 / Request Headers」中复制整段 Cookie 值。`
-                  )
-                  this.TutorialStep(
-                    '4',
-                    `将内容粘贴至下方输入框并点击「验证并保存」（需包含关键字段：${getPlatformLoginConfig(this.plugin).requiredKeysHint}）。`
-                  )
-                }
-                .width('100%')
-                .alignItems(HorizontalAlign.Start)
+              G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
+                TextArea({
+                  text: this.cookieDraft,
+                  placeholder: '在此粘贴完整的 Cookie 字符串…'
+                })
+                  .width('100%')
+                  .height(116)
+                  .fontSize(WhaleTheme.BODY_S)
+                  .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                  .fontColor(WhaleTheme.TEXT_PRIMARY)
+                  .placeholderColor(WhaleTheme.TEXT_MUTED)
+                  .borderRadius(WhaleTheme.RADIUS_MD)
+                  .accessibilityText('Cookie 输入框')
+                  .onChange((val: string) => {
+                    this.cookieDraft = val;
+                    this.verifyFailedAllowForce = false;
+                  })
               }
+            }
 
-              // Cookie 输入区
-              G2Card({
-                radius: WhaleTheme.RADIUS_MD,
-                bgColor: WhaleTheme.SURFACE_SHEET_CARD,
-                cardPadding: 16
-              }) {
-                Column({ space: 10 }) {
-                  Text('粘贴 Cookie')
-                    .fontSize(WhaleTheme.SUBTITLE_S)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(WhaleTheme.TEXT_PRIMARY)
+            G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+              Button(this.verifying ? '正在验证登录态…' : '验证并保存')
+                .height(44)
+                .width('100%')
+                .fontSize(WhaleTheme.BODY_M)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
+                .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
+                .borderRadius(WhaleTheme.RADIUS_LG)
+                .enabled(!this.verifying)
+                .onClick(() => {
+                  this.verifyAndSaveCookie();
+                })
+            }
 
-                  G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
-                    TextArea({
-                      text: this.cookieDraft,
-                      placeholder: '在此粘贴完整的 Cookie 字符串…'
-                    })
+            if (this.verifyFailedAllowForce) {
+              Row({ space: 10 }) {
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                    Button('仍要保存')
                       .width('100%')
-                      .height(116)
-                      .fontSize(WhaleTheme.BODY_S)
-                      .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                      .height(42)
+                      .fontSize(WhaleTheme.BODY_M)
                       .fontColor(WhaleTheme.TEXT_PRIMARY)
-                      .placeholderColor(WhaleTheme.TEXT_MUTED)
-                      .borderRadius(WhaleTheme.RADIUS_MD)
-                      .onChange((val: string) => {
-                        this.cookieDraft = val;
-                        this.verifyFailedAllowForce = false;
+                      .backgroundColor(WhaleTheme.SURFACE_SHEET_CARD)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(() => {
+                        const trimmed = this.cookieDraft.trim();
+                        if (trimmed.length > 0) {
+                          this.onSuccess(trimmed);
+                        }
                       })
                   }
                 }
-                .width('100%')
-                .alignItems(HorizontalAlign.Start)
-              }
+                .layoutWeight(1)
 
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                    Button('改用扫码登录')
+                      .width('100%')
+                      .height(42)
+                      .fontSize(WhaleTheme.BODY_M)
+                      .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                      .backgroundColor(WhaleTheme.ACCENT_SOFT)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(() => {
+                        this.switchLoginMode(1);
+                      })
+                  }
+                }
+                .layoutWeight(1)
+              }
+              .width('100%')
+            } else {
               G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
-                Button(this.verifying ? '正在验证登录态…' : '验证并保存')
-                  .height(44)
+                Button('没有电脑方便操作？改用网页 / 扫码登录 ›')
+                  .height(WhaleTheme.TOUCH_MIN)
                   .width('100%')
-                  .fontSize(WhaleTheme.BODY_M)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                  .fontSize(WhaleTheme.BODY_S)
+                  .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                  .backgroundColor(WhaleTheme.ACCENT_SOFT)
                   .borderRadius(WhaleTheme.RADIUS_LG)
-                  .enabled(!this.verifying)
                   .onClick(() => {
-                    this.verifyAndSaveCookie();
+                    this.switchLoginMode(1);
+                  })
+              }
+            }
+          }
+          .padding(16)
+        }
+        .width('100%')
+        .height('100%')
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+        .visibility(this.loginMode === 0 ? Visibility.Visible : Visibility.None)
+
+        if (this.webMounted) {
+          Column() {
+            Row({ space: 8 }) {
+              G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                Button(this.isDesktopMode ? '切换移动版' : '切换桌面版')
+                  .height(WhaleTheme.TOUCH_MIN)
+                  .padding({ left: 14, right: 14 })
+                  .fontSize(WhaleTheme.BODY_S)
+                  .fontColor(WhaleTheme.TEXT_PRIMARY)
+                  .backgroundColor(WhaleTheme.SURFACE_SHEET_CARD)
+                  .borderRadius(WhaleTheme.RADIUS_LG)
+                  .onClick(() => {
+                    this.isDesktopMode = !this.isDesktopMode;
+                    this.applyModeAndReload();
                   })
               }
 
-              if (this.verifyFailedAllowForce) {
-                Row({ space: 10 }) {
-                  Column() {
-                    G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
-                      Button('仍要保存')
-                        .width('100%')
-                        .height(42)
-                        .fontSize(WhaleTheme.BODY_M)
-                        .fontColor(WhaleTheme.TEXT_PRIMARY)
-                        .backgroundColor(WhaleTheme.SURFACE_SHEET_CARD)
-                        .borderRadius(WhaleTheme.RADIUS_LG)
-                        .onClick(() => {
-                          const trimmed = this.cookieDraft.trim();
-                          if (trimmed.length > 0) {
-                            this.onSuccess(trimmed);
-                          }
-                        })
-                    }
-                  }
-                  .layoutWeight(1)
+              Blank()
 
-                  Column() {
-                    G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
-                      Button('改用扫码登录')
-                        .width('100%')
-                        .height(42)
-                        .fontSize(WhaleTheme.BODY_M)
-                        .fontColor(WhaleTheme.ACCENT_PRIMARY)
-                        .backgroundColor(WhaleTheme.ACCENT_SOFT)
-                        .borderRadius(WhaleTheme.RADIUS_LG)
-                        .onClick(() => {
-                          this.modeIndexes = [1];
-                        })
-                    }
-                  }
-                  .layoutWeight(1)
-                }
-                .width('100%')
-              } else {
-                G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
-                  Button('没有电脑方便操作？改用网页 / 扫码登录 ›')
-                    .height(WhaleTheme.TOUCH_MIN)
-                    .width('100%')
-                    .fontSize(WhaleTheme.BODY_S)
-                    .fontColor(WhaleTheme.ACCENT_PRIMARY)
-                    .backgroundColor(WhaleTheme.ACCENT_SOFT)
-                    .borderRadius(WhaleTheme.RADIUS_LG)
-                    .onClick(() => {
-                      this.modeIndexes = [1];
-                    })
-                }
+              G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                Button('提取 Cookie')
+                  .height(WhaleTheme.TOUCH_MIN)
+                  .padding({ left: 16, right: 16 })
+                  .fontSize(WhaleTheme.BODY_S)
+                  .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
+                  .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
+                  .borderRadius(WhaleTheme.RADIUS_LG)
+                  .onClick(() => {
+                    this.inspectCookies(true);
+                  })
               }
             }
-            .padding(16)
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-        } else {
-          Row({ space: 8 }) {
-            G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
-              Button(this.isDesktopMode ? '切换移动版' : '切换桌面版')
-                .height(WhaleTheme.TOUCH_MIN)
-                .padding({ left: 14, right: 14 })
-                .fontSize(WhaleTheme.BODY_S)
-                .fontColor(WhaleTheme.TEXT_PRIMARY)
-                .backgroundColor(WhaleTheme.SURFACE_SHEET_CARD)
-                .borderRadius(WhaleTheme.RADIUS_LG)
-                .onClick(() => {
-                  this.isDesktopMode = !this.isDesktopMode;
-                  this.applyModeAndReload();
-                })
-            }
-
-            Blank()
-
-            G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
-              Button('提取 Cookie')
-                .height(WhaleTheme.TOUCH_MIN)
-                .padding({ left: 16, right: 16 })
-                .fontSize(WhaleTheme.BODY_S)
-                .fontColor('#FFFFFF')
-                .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
-                .borderRadius(WhaleTheme.RADIUS_LG)
-                .onClick(() => {
-                  this.inspectCookies(true);
-                })
-            }
-          }
-          .width('100%')
-          .padding({ left: 16, right: 16, top: 4, bottom: 8 })
-
-          if (this.isLoading) {
-            Progress({ value: 50, total: 100, type: ProgressType.Linear })
-              .width('100%')
-              .height(2)
-              .color(WhaleTheme.ACCENT_PRIMARY)
-          }
-
-          Web({
-            src: this.initialSrc,
-            controller: this.controller,
-            incognitoMode: true
-          })
-            .javaScriptAccess(true)
-            .domStorageAccess(true)
-            .databaseAccess(true)
-            .multiWindowAccess(false)
-            .mixedMode(MixedMode.Compatible)
-            .onControllerAttached(() => {
-              try {
-                this.controller.setCustomUserAgent(this.isDesktopMode ? DESKTOP_UA : MOBILE_UA);
-              } catch (_err) {
-                // 忽略初始化 UserAgent 异常
-              }
-            })
-            .onPageBegin(() => {
-              this.isLoading = true;
-            })
-            .onPageEnd(() => {
-              this.isLoading = false;
-              this.triggerAutoLoginDialog();
-              this.inspectCookies(false);
-            })
             .width('100%')
-            .layoutWeight(1)
+            .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+
+            if (this.isLoading) {
+              Progress({ value: 50, total: 100, type: ProgressType.Linear })
+                .width('100%')
+                .height(2)
+                .color(WhaleTheme.ACCENT_PRIMARY)
+            }
+
+            Web({
+              src: this.initialSrc,
+              controller: this.controller,
+              incognitoMode: true
+            })
+              .javaScriptAccess(true)
+              .domStorageAccess(true)
+              .databaseAccess(true)
+              .multiWindowAccess(false)
+              .mixedMode(MixedMode.None)
+              .onControllerAttached(() => {
+                try {
+                  this.controller.setCustomUserAgent(this.isDesktopMode ? DESKTOP_UA : MOBILE_UA);
+                } catch (_err) {
+                  // 忽略初始化 UserAgent 异常
+                }
+              })
+              .onPageBegin(() => {
+                this.isLoading = true;
+              })
+              .onNavigationEntryCommitted(() => {
+                this.inspectCookies(false);
+              })
+              .onPageEnd(() => {
+                this.isLoading = false;
+                this.triggerAutoLoginDialog();
+                this.inspectCookies(false);
+              })
+              .width('100%')
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .height('100%')
+          .visibility(this.loginMode === 1 ? Visibility.Visible : Visibility.None)
         }
       }
       .width('100%')
-      .height('100%')
-
-      GlobalToastBanner({ darkOverlay: false })
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')

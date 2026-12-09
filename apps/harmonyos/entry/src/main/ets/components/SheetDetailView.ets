@@ -3,10 +3,9 @@ import { AudioQuality, MusicSheet, Playlist, Track, WhaleCoreBridge } from '../b
 import { WhaleTheme } from '../theme/WhaleTheme';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { PlaylistSortMode, WhaleStore } from '../state/WhaleStore';
-import { TrackRow } from './TrackRow';
 import { ReactiveTrackRow, TrackListDataSource, TrackListEntry } from './TrackListDataSource';
 import { isBuiltinPlatformId, PlatformLogo } from './PlatformLogo';
-import { G2Artwork, G2Card, G2ClipBox } from './G2Container';
+import { G2Artwork, G2Card } from './G2Container';
 import { EmptyStateView } from './EmptyStateView';
 import { MultiSelectBottomDock, MultiSelectTopPill } from './MultiSelectBars';
 
@@ -51,7 +50,7 @@ export struct SheetDetailView {
   @StorageProp('wm_currentTrack') @Watch('onCurrentTrackChanged') currentTrack: Track | null = null;
   @StorageProp('wm_playlists') @Watch('onPlaylistsChanged') playlists: Playlist[] = [];
   @StorageProp('wm_favorites') favorites: Track[] = [];
-  @StorageProp('wm_favoriteUids') favoriteUids: string[] = [];
+  @StorageProp('wm_favoriteUids') @Watch('onFavoritesChanged') favoriteUids: string[] = [];
   @StorageProp('wm_exitSelectionTick') @Watch('onExitSelectionTick') exitSelectionTick: number = 0;
   @StorageProp('wm_sheetFilterQuery') @Watch('onExternalFilterChanged') externalFilterQuery: string = '';
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
@@ -59,7 +58,9 @@ export struct SheetDetailView {
   @StorageProp('topSafeVp') topSafeVp: number = 36;
   @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
   private trackDataSource: TrackListDataSource = new TrackListDataSource();
-  private entryByUid: Map<string, TrackListEntry> = new Map();
+  private entriesByUid: Map<string, TrackListEntry[]> = new Map();
+  private lastActiveUid: string = '';
+  private lastFavoriteSet: Set<string> = new Set();
   private selectionRevealTimerId: number = -1;
   private selectionUnmountTimerId: number = -1;
 
@@ -199,9 +200,12 @@ export struct SheetDetailView {
   private rebuildVisibleTracks(): void {
     const list = this.computeVisibleTracks();
     this.visibleTracks = list;
-    const nextMap = new Map<string, TrackListEntry>();
+    const nextMap = new Map<string, TrackListEntry[]>();
     const activeUid = this.currentTrack?.uid ?? '';
     const picked = new Set<string>(this.selectedUids);
+    const favSet = new Set<string>(this.favoriteUids);
+    this.lastActiveUid = activeUid;
+    this.lastFavoriteSet = favSet;
     const entries: TrackListEntry[] = [];
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
@@ -210,28 +214,91 @@ export struct SheetDetailView {
         activeUid === t.uid,
         this.selectionMode,
         picked.has(t.uid),
-        i < list.length - 1
+        i < list.length - 1,
+        favSet.has(t.uid)
       );
       entries.push(entry);
-      nextMap.set(t.uid, entry);
+      const bucket = nextMap.get(t.uid);
+      if (bucket !== undefined) {
+        bucket.push(entry);
+      } else {
+        nextMap.set(t.uid, [entry]);
+      }
     }
-    this.entryByUid = nextMap;
+    this.entriesByUid = nextMap;
     this.trackDataSource.replaceAll(entries);
   }
 
-  /** O(1) 原位同步播放高亮与多选状态，避免重载 `LazyForEach` 触发整页闪烁。 */
-  private syncEntryStates(): void {
-    const activeUid = this.currentTrack?.uid ?? '';
+  private setUidSelected(uid: string, selected: boolean): void {
+    const list = this.entriesByUid.get(uid);
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) {
+        list[i].isSelected = selected;
+      }
+    }
+  }
+
+  /** 全量同步多选态（仅在进入/退出多选或全选时调用）。 */
+  private syncAllSelectionStates(): void {
     const picked = new Set<string>(this.selectedUids);
-    this.entryByUid.forEach((entry: TrackListEntry, uid: string) => {
-      entry.isActive = activeUid === uid;
-      entry.selectionMode = this.selectionMode;
-      entry.isSelected = picked.has(uid);
+    this.entriesByUid.forEach((list: TrackListEntry[], uid: string) => {
+      const sel = picked.has(uid);
+      for (let i = 0; i < list.length; i++) {
+        list[i].selectionMode = this.selectionMode;
+        list[i].isSelected = sel;
+      }
     });
   }
 
+  /** O(1) 差量更新当前播放曲目高亮。 */
   onCurrentTrackChanged(): void {
-    this.syncEntryStates();
+    const nextUid = this.currentTrack?.uid ?? '';
+    if (this.lastActiveUid === nextUid) {
+      return;
+    }
+    if (this.lastActiveUid.length > 0) {
+      const prevList = this.entriesByUid.get(this.lastActiveUid);
+      if (prevList !== undefined) {
+        for (let i = 0; i < prevList.length; i++) {
+          prevList[i].isActive = false;
+        }
+      }
+    }
+    if (nextUid.length > 0) {
+      const nextList = this.entriesByUid.get(nextUid);
+      if (nextList !== undefined) {
+        for (let i = 0; i < nextList.length; i++) {
+          nextList[i].isActive = true;
+        }
+      }
+    }
+    this.lastActiveUid = nextUid;
+  }
+
+  /** O(1) 差量更新收藏心形状态，避免收藏单曲时全表刷新。 */
+  onFavoritesChanged(): void {
+    const nextSet = new Set<string>(this.favoriteUids);
+    this.lastFavoriteSet.forEach((uid: string) => {
+      if (!nextSet.has(uid)) {
+        const list = this.entriesByUid.get(uid);
+        if (list !== undefined) {
+          for (let i = 0; i < list.length; i++) {
+            list[i].isFavorite = false;
+          }
+        }
+      }
+    });
+    nextSet.forEach((uid: string) => {
+      if (!this.lastFavoriteSet.has(uid)) {
+        const list = this.entriesByUid.get(uid);
+        if (list !== undefined) {
+          for (let i = 0; i < list.length; i++) {
+            list[i].isFavorite = true;
+          }
+        }
+      }
+    });
+    this.lastFavoriteSet = nextSet;
   }
 
   onPlaylistsChanged(): void {
@@ -296,7 +363,7 @@ export struct SheetDetailView {
     if (!this.selectionMode) {
       this.selectionMode = true;
       this.selectedUids = [track.uid];
-      this.syncEntryStates();
+      this.syncAllSelectionStates();
       AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', true);
       this.scheduleMultiSelectBarReveal();
     } else {
@@ -310,7 +377,7 @@ export struct SheetDetailView {
     }
     this.selectionMode = true;
     this.selectedUids = [];
-    this.syncEntryStates();
+    this.syncAllSelectionStates();
     AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', true);
     this.scheduleMultiSelectBarReveal();
   }
@@ -319,10 +386,11 @@ export struct SheetDetailView {
     const idx = this.selectedUids.indexOf(uid);
     if (idx === -1) {
       this.selectedUids = this.selectedUids.concat([uid]);
+      this.setUidSelected(uid, true);
     } else {
       this.selectedUids = this.selectedUids.filter((u: string) => u !== uid);
+      this.setUidSelected(uid, false);
     }
-    this.syncEntryStates();
   }
 
   private toggleSelectAll(): void {
@@ -335,7 +403,7 @@ export struct SheetDetailView {
     } else {
       this.selectedUids = list.map((t: Track) => t.uid);
     }
-    this.syncEntryStates();
+    this.syncAllSelectionStates();
   }
 
   private exitSelectionMode(): void {
@@ -345,7 +413,7 @@ export struct SheetDetailView {
     }
     this.selectionMode = false;
     this.selectedUids = [];
-    this.syncEntryStates();
+    this.syncAllSelectionStates();
     AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', false);
     this.getUIContext().animateTo({ curve: curves.springMotion(0.34, 1.0) }, () => {
       this.multiSelectBarP = 0;
@@ -434,7 +502,9 @@ export struct SheetDetailView {
       tracks: remaining,
       extra_json: this.sheet.extra_json
     };
-    this.rebuildVisibleTracks();
+    this.visibleTracks = this.visibleTracks.filter((t: Track) => !removeSet.has(t.uid));
+    uids.forEach((uid: string) => this.entriesByUid.delete(uid));
+    this.trackDataSource.removeByUids(removeSet);
     WhaleStore.get().showSuccess(successMsg);
     WhaleCoreBridge.removeTracksFromPlaylist(playlistId, uids)
       .then(() => {
@@ -647,6 +717,7 @@ export struct SheetDetailView {
           }
           .width('100%')
           .layoutWeight(1)
+          .padding({ top: WhaleTheme.contentTopInset(this.topSafeVp) })
           .justifyContent(FlexAlign.Center)
         } else if (this.loadFailed) {
           Column() {
@@ -662,6 +733,7 @@ export struct SheetDetailView {
           }
           .width('100%')
           .layoutWeight(1)
+          .padding({ top: WhaleTheme.contentTopInset(this.topSafeVp) })
           .justifyContent(FlexAlign.Center)
         } else {
           List({ space: WhaleTheme.GAP_CARD }) {
@@ -713,57 +785,47 @@ export struct SheetDetailView {
                 .width('100%')
                 .alignItems(VerticalAlign.Center)
 
-                // 双全宽 G2 连续曲率圆角胶囊按钮（添加歌曲/存入歌单 + 下载）
+                // 双全宽半圆胶囊主按钮（高度 44vp / r=22vp 为原生半圆，无需额外 G2ClipBox）
                 Row({ space: 12 }) {
-                  Column() {
-                    G2ClipBox({ radius: 22, boxWidth: '100%' }) {
-                      Button({ type: ButtonType.Normal, stateEffect: true }) {
-                        Row({ space: 6 }) {
-                          SymbolGlyph($r('sys.symbol.plus_square'))
-                            .fontSize(17)
-                            .fontColor([WhaleTheme.TEXT_PRIMARY])
-                          Text(this.param.pluginId === 'library' ? '添加歌曲' : '存入歌单')
-                            .fontSize(WhaleTheme.BODY_M)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(WhaleTheme.TEXT_PRIMARY)
-                        }
-                      }
-                      .width('100%')
-                      .height(44)
-                      .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
-                      .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
-                      .borderRadius(22)
-                      .bindMenu(this.LeftHeroActionMenu(), {
-                        systemMaterial: WhaleTheme.createThickMaterial()
-                      })
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Row({ space: 6 }) {
+                      SymbolGlyph($r('sys.symbol.plus_square'))
+                        .fontSize(17)
+                        .fontColor([WhaleTheme.TEXT_PRIMARY])
+                      Text(this.param.pluginId === 'library' ? '添加歌曲' : '存入歌单')
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
                     }
                   }
                   .layoutWeight(1)
+                  .height(44)
+                  .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
+                  .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
+                  .borderRadius(22)
+                  .bindMenu(this.LeftHeroActionMenu(), {
+                    systemMaterial: WhaleTheme.createThickMaterial()
+                  })
 
-                  Column() {
-                    G2ClipBox({ radius: 22, boxWidth: '100%' }) {
-                      Button({ type: ButtonType.Normal, stateEffect: true }) {
-                        Row({ space: 6 }) {
-                          SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                            .fontSize(17)
-                            .fontColor([WhaleTheme.TEXT_PRIMARY])
-                          Text('下载')
-                            .fontSize(WhaleTheme.BODY_M)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(WhaleTheme.TEXT_PRIMARY)
-                        }
-                      }
-                      .width('100%')
-                      .height(44)
-                      .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
-                      .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
-                      .borderRadius(22)
-                      .bindMenu(this.DownloadAllQualityMenu(), {
-                        systemMaterial: WhaleTheme.createThickMaterial()
-                      })
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Row({ space: 6 }) {
+                      SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+                        .fontSize(17)
+                        .fontColor([WhaleTheme.TEXT_PRIMARY])
+                      Text('下载')
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
                     }
                   }
                   .layoutWeight(1)
+                  .height(44)
+                  .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
+                  .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
+                  .borderRadius(22)
+                  .bindMenu(this.DownloadAllQualityMenu(), {
+                    systemMaterial: WhaleTheme.createThickMaterial()
+                  })
                 }
                 .width('100%')
               }
@@ -780,16 +842,21 @@ export struct SheetDetailView {
             if (this.tracks().length > 0) {
               ListItem() {
                 Row() {
-                  Row({ space: 8 }) {
-                    SymbolGlyph($r('sys.symbol.play_circle_fill'))
-                      .fontSize(26)
-                      .fontColor([WhaleTheme.ACCENT_PRIMARY])
-                    Text(`播放全部 ${this.visibleTracks.length}`)
-                      .fontSize(16)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Row({ space: 8 }) {
+                      SymbolGlyph($r('sys.symbol.play_circle_fill'))
+                        .fontSize(26)
+                        .fontColor([WhaleTheme.ACCENT_PRIMARY])
+                      Text(`播放全部 ${this.visibleTracks.length}`)
+                        .fontSize(16)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                    }
                   }
-                  .padding({ top: 6, bottom: 6, right: 8 })
+                  .height(WhaleTheme.TOUCH_MIN)
+                  .padding({ left: 2, right: 10 })
+                  .backgroundColor(Color.Transparent)
+                  .borderRadius(20)
                   .accessibilityText('播放全部')
                   .onClick(() => {
                     const list = this.visibleTracks;
@@ -808,6 +875,7 @@ export struct SheetDetailView {
                     }
                     .width(38)
                     .height(38)
+                    .responseRegion({ x: -1, y: -1, width: 40, height: 40 })
                     .accessibilityText('曲目排序')
                     .bindMenu(this.SortModeMenu(), {
                       systemMaterial: WhaleTheme.createThickMaterial()
@@ -820,6 +888,7 @@ export struct SheetDetailView {
                     }
                     .width(38)
                     .height(38)
+                    .responseRegion({ x: -1, y: -1, width: 40, height: 40 })
                     .accessibilityText('批量多选')
                     .onClick(() => {
                       if (this.selectionMode) {
@@ -857,8 +926,8 @@ export struct SheetDetailView {
                   right: WhaleTheme.pageMargin(this.breakpoint)
                 })
               }
-            } else if (this.breakpoint === 'sm') {
-              // 3. 手机单列采用 ListItemGroup + LazyForEach 按需虚拟化，支持数千首云端歌单零卡顿
+            } else {
+              // 全断点统一采用 ListItemGroup + LazyForEach + @Reusable 按需虚拟化，消除宽屏千首卡顿
               ListItemGroup({ space: 0 }) {
                 LazyForEach(this.trackDataSource, (entry: TrackListEntry) => {
                   ListItem() {
@@ -884,45 +953,7 @@ export struct SheetDetailView {
                     left: this.trackListSidePadding(),
                     right: this.trackListSidePadding()
                   })
-                }, (entry: TrackListEntry) => entry.track.uid)
-              }
-            } else {
-              // 3. 宽屏双列排布
-              ListItem() {
-                Grid() {
-                  ForEach(this.visibleTracks, (track: Track, idx: number) => {
-                    GridItem() {
-                      TrackRow({
-                        track: track,
-                        isActive: this.currentTrack?.uid === track.uid,
-                        selectionMode: this.selectionMode,
-                        isSelected: this.selectedUids.indexOf(track.uid) !== -1,
-                        showDivider: idx + 2 < this.visibleTracks.length,
-                        onToggleSelect: () => {
-                          this.toggleTrackSelected(track.uid);
-                        },
-                        onLongPress: () => {
-                          this.enterSelectionMode(track);
-                        },
-                        onRemoveFromPlaylist: this.isCustomPlaylist()
-                          ? () => {
-                              this.removeSingleTrackFromPlaylist(track);
-                            }
-                          : undefined,
-                        onPlay: () => {
-                          WhaleStore.get().playTrack(track, this.visibleTracks);
-                        }
-                      })
-                    }
-                  }, (track: Track) => `${track.uid}_${this.selectionMode}_${this.selectedUids.indexOf(track.uid) !== -1}_${this.sortMode}_${this.filterQuery}`)
-                }
-                .columnsTemplate('1fr 1fr')
-                .columnsGap(8)
-                .width('100%')
-                .padding({
-                  left: this.trackListSidePadding(),
-                  right: this.trackListSidePadding()
-                })
+                }, (entry: TrackListEntry, idx: number) => `${entry.track.uid}#${idx}`)
               }
             }
 

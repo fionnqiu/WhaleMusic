@@ -1,3 +1,14 @@
 {
-  "allowToBackupRestore": true
+  "allowToBackupRestore": true,
+  "includes": [
+    "/data/storage/el2/base/files/"
+  ],
+  "excludes": [
+    "/data/storage/el2/base/files/stream_cache/",
+    "/data/storage/el2/base/files/downloads/",
+    "/data/storage/el2/base/files/LocalMusic/",
+    "/data/storage/el2/base/files/cloud_playlist_cache.json",
+    "/data/storage/el2/base/files/whalemusic.db-wal",
+    "/data/storage/el2/base/files/whalemusic.db-shm"
+  ]
 }

@@ -33,6 +33,7 @@ export struct LibraryCategoryView {
   @Prop param: LibraryCategoryParam = { category: 'favorites', title: '收藏' };
 
   @StorageProp('wm_favorites') @Watch('onFavoritesChanged') favorites: Track[] = [];
+  @StorageProp('wm_favoriteUids') @Watch('onFavoriteUidsChanged') favoriteUids: string[] = [];
   @StorageProp('wm_playlists') playlists: Playlist[] = [];
   @StorageProp('wm_history') @Watch('onHistoryChanged') history: Track[] = [];
   @StorageProp('wm_currentTrack') @Watch('onCurrentTrackChanged') currentTrack: Track | null = null;
@@ -60,6 +61,7 @@ export struct LibraryCategoryView {
   private favEntryByUid: Map<string, TrackListEntry> = new Map();
   private histDataSource: TrackListDataSource = new TrackListDataSource();
   private histEntryByUid: Map<string, TrackListEntry> = new Map();
+  private lastHistFavSet: Set<string> = new Set();
   private selectionRevealTimerId: number = -1;
   private selectionUnmountTimerId: number = -1;
 
@@ -117,7 +119,8 @@ export struct LibraryCategoryView {
         activeUid === t.uid,
         this.selectionMode,
         picked.has(t.uid),
-        i < list.length - 1
+        i < list.length - 1,
+        true
       );
       entries.push(entry);
       nextMap.set(t.uid, entry);
@@ -156,14 +159,31 @@ export struct LibraryCategoryView {
     }
   }
 
+  onFavoriteUidsChanged(): void {
+    if (this.param.category !== 'history') {
+      return;
+    }
+    const nextSet = new Set(this.favoriteUids);
+    this.histEntryByUid.forEach((entry: TrackListEntry, uid: string) => {
+      const wasFav = this.lastHistFavSet.has(uid);
+      const isFav = nextSet.has(uid);
+      if (wasFav !== isFav) {
+        entry.isFavorite = isFav;
+      }
+    });
+    this.lastHistFavSet = nextSet;
+  }
+
   private rebuildHistoryEntries(): void {
     const list = this.history;
     const nextMap = new Map<string, TrackListEntry>();
     const activeUid = this.currentTrack?.uid ?? '';
+    const favSet = new Set(this.favoriteUids);
+    this.lastHistFavSet = favSet;
     const entries: TrackListEntry[] = [];
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
-      const entry = new TrackListEntry(t, activeUid === t.uid, false, false, i < list.length - 1);
+      const entry = new TrackListEntry(t, activeUid === t.uid, false, false, i < list.length - 1, favSet.has(t.uid));
       entries.push(entry);
       nextMap.set(t.uid, entry);
     }
@@ -593,16 +613,21 @@ export struct LibraryCategoryView {
               // 2. 曲目操控栏：播放全部 N + 排序 + 多选
               ListItem() {
                 Row() {
-                  Row({ space: 8 }) {
-                    SymbolGlyph($r('sys.symbol.play_circle_fill'))
-                      .fontSize(26)
-                      .fontColor([WhaleTheme.ACCENT_PRIMARY])
-                    Text(`播放全部 ${this.visibleFavorites.length}`)
-                      .fontSize(16)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Row({ space: 8 }) {
+                      SymbolGlyph($r('sys.symbol.play_circle_fill'))
+                        .fontSize(26)
+                        .fontColor([WhaleTheme.ACCENT_PRIMARY])
+                      Text(`播放全部 ${this.visibleFavorites.length}`)
+                        .fontSize(16)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                    }
                   }
-                  .padding({ top: 6, bottom: 6, right: 8 })
+                  .height(40)
+                  .padding({ left: 0, right: 10 })
+                  .backgroundColor(Color.Transparent)
+                  .borderRadius(20)
                   .accessibilityText('播放全部')
                   .onClick(() => {
                     const list = this.visibleFavorites;
@@ -621,6 +646,7 @@ export struct LibraryCategoryView {
                     }
                     .width(38)
                     .height(38)
+                    .responseRegion({ x: -3, y: -3, width: 44, height: 44 })
                     .accessibilityText('曲目排序')
                     .bindMenu(this.FavoritesSortMenu(), {
                       systemMaterial: WhaleTheme.createThickMaterial()
@@ -633,6 +659,7 @@ export struct LibraryCategoryView {
                     }
                     .width(38)
                     .height(38)
+                    .responseRegion({ x: -3, y: -3, width: 44, height: 44 })
                     .accessibilityText('批量多选')
                     .onClick(() => {
                       if (this.selectionMode) {
@@ -881,9 +908,24 @@ export struct LibraryCategoryView {
                     .height(WhaleTheme.TOUCH_MIN)
                     .accessibilityText('删除歌单')
                     .onClick(async () => {
-                      await WhaleCoreBridge.deletePlaylist(pl.id);
-                      await WhaleStore.get().refreshPlaylists();
-                      WhaleStore.get().showToast(`已删除歌单「${pl.name}」`);
+                      try {
+                        const res = await this.getUIContext().getPromptAction().showDialog({
+                          title: '删除歌单',
+                          message: `确定删除歌单「${pl.name}」吗？该操作不可恢复。`,
+                          buttons: [
+                            { text: '取消', color: '#64748B' },
+                            { text: '删除', color: '#EF4444' }
+                          ]
+                        });
+                        if (res.index !== 1) {
+                          return;
+                        }
+                        await WhaleCoreBridge.deletePlaylist(pl.id);
+                        await WhaleStore.get().refreshPlaylists();
+                        WhaleStore.get().showToast(`已删除歌单「${pl.name}」`);
+                      } catch (err) {
+                        WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                      }
                     })
                   }
                   .width('100%')

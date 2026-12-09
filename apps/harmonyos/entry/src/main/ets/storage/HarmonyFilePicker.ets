@@ -127,10 +127,10 @@ export class HarmonyFilePicker {
 
     let entries: string[] = [];
     try {
-      entries = fileIo.listFileSync(folderPath, { recursion: true });
+      entries = await fileIo.listFile(folderPath, { recursion: true });
     } catch (_err) {
       try {
-        entries = fileIo.listFileSync(folderUri, { recursion: true });
+        entries = await fileIo.listFile(folderUri, { recursion: true });
         folderPath = folderUri;
       } catch (_nested) {
         entries = [];
@@ -140,7 +140,7 @@ export class HarmonyFilePicker {
     // Also try flat listing if recursion failed on specific ROM storage providers.
     if (entries.length === 0) {
       try {
-        entries = fileIo.listFileSync(folderPath, { recursion: false });
+        entries = await fileIo.listFile(folderPath, { recursion: false });
       } catch (_err) {
         entries = [];
       }
@@ -161,11 +161,11 @@ export class HarmonyFilePicker {
       const fallbackSrc = folderUri.endsWith('/') ? `${folderUri}${relClean}` : `${folderUri}/${relClean}`;
 
       try {
-        HarmonyFilePicker.copyIfChanged(srcPath, targetPath);
+        await HarmonyFilePicker.copyIfChanged(srcPath, targetPath);
         matchedCount++;
       } catch (_err) {
         try {
-          HarmonyFilePicker.copyIfChanged(fallbackSrc, targetPath);
+          await HarmonyFilePicker.copyIfChanged(fallbackSrc, targetPath);
           matchedCount++;
         } catch (nestedErr) {
           hilog.warn(DOMAIN, 'WhalePicker', 'Stage file skipped %{public}s: %{public}s', relClean, JSON.stringify(nestedErr));
@@ -201,7 +201,7 @@ export class HarmonyFilePicker {
       const uri = uris[i];
       const name = HarmonyFilePicker.resolveAudioTargetName(uri, i);
       const targetPath = `${localDir}/${name}`;
-      HarmonyFilePicker.copyUriToPath(uri, targetPath);
+      await HarmonyFilePicker.copyUriToPath(uri, targetPath);
     }
     return localDir;
   }
@@ -230,7 +230,7 @@ export class HarmonyFilePicker {
       const uri = uris[i];
       const name = HarmonyFilePicker.resolveAudioTargetName(uri, i);
       const targetPath = `${localDir}/${name}`;
-      HarmonyFilePicker.copyUriToPath(uri, targetPath);
+      await HarmonyFilePicker.copyUriToPath(uri, targetPath);
     }
     return localDir;
   }
@@ -277,7 +277,7 @@ export class HarmonyFilePicker {
     if (uris.length === 0) {
       return null;
     }
-    return HarmonyFilePicker.readTextFromUri(uris[0]);
+    return await HarmonyFilePicker.readTextFromUri(uris[0]);
   }
 
   /**
@@ -301,7 +301,7 @@ export class HarmonyFilePicker {
       return null;
     }
     const destUri = uris[0];
-    HarmonyFilePicker.copyPathToUri(sandboxBackupPath, destUri);
+    await HarmonyFilePicker.copyPathToUri(sandboxBackupPath, destUri);
     return destUri;
   }
 
@@ -325,7 +325,7 @@ export class HarmonyFilePicker {
       return null;
     }
     const stagePath = `${filesDir}/import_staging.whalebkp`;
-    HarmonyFilePicker.copyUriToPath(uris[0], stagePath);
+    await HarmonyFilePicker.copyUriToPath(uris[0], stagePath);
     return stagePath;
   }
 
@@ -343,13 +343,22 @@ export class HarmonyFilePicker {
     return fallback;
   }
 
-  private static copyIfChanged(srcUriOrPath: string, destPath: string): void {
-    const src = fileIo.openSync(srcUriOrPath, fileIo.OpenMode.READ_ONLY);
+  private static async copyStreamAsync(srcFd: number, dstFd: number): Promise<void> {
+    const buf = new ArrayBuffer(65536);
+    let readLen = await fileIo.read(srcFd, buf);
+    while (readLen > 0) {
+      await fileIo.write(dstFd, buf, { length: readLen });
+      readLen = await fileIo.read(srcFd, buf);
+    }
+  }
+
+  private static async copyIfChanged(srcUriOrPath: string, destPath: string): Promise<void> {
+    const src = await fileIo.open(srcUriOrPath, fileIo.OpenMode.READ_ONLY);
     try {
-      const srcStat = fileIo.statSync(src.fd);
+      const srcStat = await fileIo.stat(src.fd);
       try {
-        if (fileIo.accessSync(destPath)) {
-          const dstStat = fileIo.statSync(destPath);
+        if (await fileIo.access(destPath)) {
+          const dstStat = await fileIo.stat(destPath);
           if (dstStat.size === srcStat.size && srcStat.size > 0) {
             return;
           }
@@ -357,74 +366,65 @@ export class HarmonyFilePicker {
       } catch (_statErr) {
         // Proceed with copy.
       }
-      const dst = fileIo.openSync(
+      const dst = await fileIo.open(
         destPath,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.READ_WRITE
       );
       try {
-        const buf = new ArrayBuffer(65536);
-        let readLen = fileIo.readSync(src.fd, buf);
-        while (readLen > 0) {
-          fileIo.writeSync(dst.fd, buf, { length: readLen });
-          readLen = fileIo.readSync(src.fd, buf);
-        }
+        await HarmonyFilePicker.copyStreamAsync(src.fd, dst.fd);
       } finally {
-        fileIo.closeSync(dst.fd);
+        await fileIo.close(dst.fd);
       }
     } finally {
-      fileIo.closeSync(src.fd);
+      await fileIo.close(src.fd);
     }
   }
 
-  private static copyUriToPath(srcUri: string, destPath: string): void {
-    const src = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
-    const dst = fileIo.openSync(
-      destPath,
-      fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.READ_WRITE
-    );
+  private static async copyUriToPath(srcUri: string, destPath: string): Promise<void> {
+    const src = await fileIo.open(srcUri, fileIo.OpenMode.READ_ONLY);
     try {
-      const buf = new ArrayBuffer(65536);
-      let readLen = fileIo.readSync(src.fd, buf);
-      while (readLen > 0) {
-        fileIo.writeSync(dst.fd, buf, { length: readLen });
-        readLen = fileIo.readSync(src.fd, buf);
+      const dst = await fileIo.open(
+        destPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.READ_WRITE
+      );
+      try {
+        await HarmonyFilePicker.copyStreamAsync(src.fd, dst.fd);
+      } finally {
+        await fileIo.close(dst.fd);
       }
     } finally {
-      fileIo.closeSync(src.fd);
-      fileIo.closeSync(dst.fd);
+      await fileIo.close(src.fd);
     }
   }
 
-  private static copyPathToUri(srcPath: string, destUri: string): void {
-    const src = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
-    const dst = fileIo.openSync(destUri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  private static async copyPathToUri(srcPath: string, destUri: string): Promise<void> {
+    const src = await fileIo.open(srcPath, fileIo.OpenMode.READ_ONLY);
     try {
-      const buf = new ArrayBuffer(65536);
-      let readLen = fileIo.readSync(src.fd, buf);
-      while (readLen > 0) {
-        fileIo.writeSync(dst.fd, buf, { length: readLen });
-        readLen = fileIo.readSync(src.fd, buf);
+      const dst = await fileIo.open(destUri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        await HarmonyFilePicker.copyStreamAsync(src.fd, dst.fd);
+      } finally {
+        await fileIo.close(dst.fd);
       }
     } finally {
-      fileIo.closeSync(src.fd);
-      fileIo.closeSync(dst.fd);
+      await fileIo.close(src.fd);
     }
   }
 
-  private static readTextFromUri(srcUri: string): string {
-    const src = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
+  private static async readTextFromUri(srcUri: string): Promise<string> {
+    const src = await fileIo.open(srcUri, fileIo.OpenMode.READ_ONLY);
     try {
-      const stat = fileIo.statSync(src.fd);
+      const stat = await fileIo.stat(src.fd);
       const size = stat.size > 0 ? stat.size : 512 * 1024;
       const buf = new ArrayBuffer(size);
-      const bytesRead = fileIo.readSync(src.fd, buf);
+      const bytesRead = await fileIo.read(src.fd, buf);
       const view = new Uint8Array(buf, 0, bytesRead);
       const decoder = util.TextDecoder.create('utf-8');
       return decoder.decodeToString(view);
     } catch (_decodeErr) {
       return '';
     } finally {
-      fileIo.closeSync(src.fd);
+      await fileIo.close(src.fd);
     }
   }
 }

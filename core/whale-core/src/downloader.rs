@@ -212,6 +212,48 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// 删除下载任务记录；若任务仍在运行则先取消并清理临时文件。
+    /// 当 `delete_file` 为 true 时同步删除已完成音频文件、同目录 `.lrc` 歌词及本地曲库关联记录，
+    /// 保留 `tracks` 元数据行以免收藏或歌单引用断链。
+    pub async fn delete_download_task(
+        &self,
+        task_id: &str,
+        delete_file: bool,
+    ) -> Result<(), WhaleError> {
+        if let Some(tx) = self
+            .controls
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(task_id))
+        {
+            let _ = tx.send(TaskControl::Cancel);
+        }
+        if let Some(task) = self.db.get_download_task(task_id)? {
+            if !task.temp_path.trim().is_empty() {
+                let _ = std::fs::remove_file(&task.temp_path);
+            }
+            if delete_file {
+                if let Some(final_str) = task.final_path.as_deref() {
+                    if !final_str.trim().is_empty() {
+                        let final_path = Path::new(final_str);
+                        let _ = std::fs::remove_file(final_path);
+                        let lrc_path = final_path.with_extension("lrc");
+                        let _ = std::fs::remove_file(lrc_path);
+                        let _ = self.db.delete_local_track_by_path(final_str);
+                    }
+                }
+            }
+        }
+        self.db.delete_download_task(task_id)?;
+        let _ = self.event_tx.send(WhaleEvent::DownloadStateChanged {
+            task_id: task_id.to_string(),
+            state: DownloadState::Cancelled,
+            local_path: None,
+            error: None,
+        });
+        Ok(())
+    }
+
     pub fn recover_unfinished_tasks(&self) -> Result<(), WhaleError> {
         for task in self.db.list_download_tasks()? {
             if matches!(task.state, DownloadState::Pending | DownloadState::Downloading) {

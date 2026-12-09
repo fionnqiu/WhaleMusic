@@ -128,7 +128,7 @@ export struct PluginsView {
   }
 
   private async handlePickPluginJs(): Promise<void> {
-    const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     try {
       const code = await HarmonyFilePicker.pickPluginJsCode(ctx);
       if (code === null || code.trim().length === 0) {
@@ -147,6 +147,17 @@ export struct PluginsView {
 
   private async deleteLxSource(plugin: PluginMeta): Promise<void> {
     try {
+      const res = await this.getUIContext().getPromptAction().showDialog({
+        title: '删除音源',
+        message: `确定删除落雪音源「${plugin.name}」吗？`,
+        buttons: [
+          { text: '取消', color: '#64748B' },
+          { text: '删除', color: '#EF4444' }
+        ]
+      });
+      if (res.index !== 1) {
+        return;
+      }
       await WhaleCoreBridge.removePlugin(plugin.id);
       await WhaleStore.get().refreshPlugins();
       WhaleStore.get().showToast(`已删除音源「${plugin.name}」`);
@@ -261,12 +272,18 @@ export struct PluginsView {
 
                 Toggle({ type: ToggleType.Switch, isOn: plugin.enabled })
                   .selectedColor(WhaleTheme.ACCENT_PRIMARY)
+                  .accessibilityText(`启用${this.platformDisplayName(plugin.id)}`)
                   .onChange(async (isOn: boolean) => {
-                    await WhaleCoreBridge.setPluginEnabled(plugin.id, isOn);
-                    await WhaleStore.get().refreshPlugins();
+                    try {
+                      await WhaleCoreBridge.setPluginEnabled(plugin.id, isOn);
+                      await WhaleStore.get().refreshPlugins();
+                    } catch (err) {
+                      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                    }
                   })
               }
               .width('100%')
+              .accessibilityGroup(true)
             }
           }
         }, (p: PluginMeta) => `${p.id}_${p.enabled}_${this.hasCookie(p)}_${this.accountForPlatform(p.id)?.logged_in ?? false}_${p.updated_at}`)
@@ -301,8 +318,8 @@ export struct PluginsView {
                     .height(42)
                     .padding({ left: 16, right: 16 })
                     .fontSize(WhaleTheme.BODY_M)
-                    .fontColor('#FFFFFF')
-                    .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                    .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
+                    .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
                     .borderRadius(WhaleTheme.RADIUS_LG)
                     .enabled(!this.busy)
                     .onClick(async () => {
@@ -378,8 +395,8 @@ export struct PluginsView {
                     .height(44)
                     .width('100%')
                     .fontSize(WhaleTheme.BODY_M)
-                    .fontColor('#FFFFFF')
-                    .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                    .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
+                    .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
                     .borderRadius(WhaleTheme.RADIUS_LG)
                     .onClick(async () => {
                       const code = this.pasteCode.trim();
@@ -496,6 +513,7 @@ export struct PluginsView {
     }
     .width('100%')
     .height('100%')
+    .constraintSize({ maxWidth: 960 })
     .padding({
       left: WhaleTheme.pageMargin(this.breakpoint),
       right: WhaleTheme.pageMargin(this.breakpoint)

@@ -14,8 +14,9 @@ import { SmoothCorner } from '../theme/SmoothCorner';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleStore } from '../state/WhaleStore';
 import { SheetNavParam } from '../components/SheetDetailView';
+import { MusicSheetDataSource } from '../components/SheetDataSource';
 import { PlatformLoginSheet } from '../components/PlatformLoginSheet';
-import { PlatformLogo, platformLogoResource } from '../components/PlatformLogo';
+import { PlatformLogo } from '../components/PlatformLogo';
 import { G2Artwork, G2Card, G2ClipBox } from '../components/G2Container';
 import { LibraryCategoryParam, LibraryCategoryType } from './LibraryCategoryView';
 import { LocalDownloadsParam } from './LocalDownloadsView';
@@ -29,13 +30,15 @@ import { LocalDownloadsParam } from './LocalDownloadsView';
  */
 @Component
 export struct LibraryView {
+  scroller: Scroller = new Scroller();
+
   @StorageProp('wm_plugins') @Watch('onPluginsChanged') plugins: PluginMeta[] = [];
   @StorageProp('wm_platformAccounts') @Watch('onAccountStateChanged') platformAccounts: PlatformAccountInfo[] = [];
   @StorageLink('wm_mineActivePlatform') @Watch('onActivePlatformChanged') mineActivePlatform: string = '';
   @StorageLink('wm_mineLoginRequest') @Watch('onLoginRequestChanged') mineLoginRequest: string = '';
 
   @StorageProp('wm_favorites') favorites: Track[] = [];
-  @StorageProp('wm_playlists') playlists: Playlist[] = [];
+  @StorageProp('wm_playlists') @Watch('onPlaylistsChanged') playlists: Playlist[] = [];
   @StorageProp('wm_history') history: Track[] = [];
   @StorageProp('wm_localTracks') localTracks: LocalTrack[] = [];
   @StorageProp('wm_downloads') downloads: DownloadTask[] = [];
@@ -46,21 +49,29 @@ export struct LibraryView {
   @Consume('navPathStack') navPathStack: NavPathStack;
 
   @State private cloudSheets: MusicSheet[] = [];
+  @State private cachedCustomPlaylists: Playlist[] = [];
   @State private loadingCloud: boolean = false;
   @State private loadedForKey: string = '';
+  @State private avatarLoadFailed: boolean = false;
 
   @State private loginPlugin: PluginMeta | null = null;
   @State private showLoginSheet: boolean = false;
   /** 实测可排布宽度，用于让横滑云端歌单与 3/4/5 列网格自定义歌单保持精确一致的封面边长与左右齐边 */
   @State private playlistContainerWidth: number = 0;
   private readonly PLAYLIST_GAP: number = 10;
+  private cloudSheetDataSource: MusicSheetDataSource = new MusicSheetDataSource();
 
   aboutToAppear(): void {
+    this.cachedCustomPlaylists = this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
     this.ensureActivePlatformEnabled();
     this.syncCloudForCurrentSelection(false);
     if (this.mineLoginRequest.length > 0) {
       this.onLoginRequestChanged();
     }
+  }
+
+  onPlaylistsChanged(): void {
+    this.cachedCustomPlaylists = this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
   }
 
   onPluginsChanged(): void {
@@ -80,15 +91,18 @@ export struct LibraryView {
   }
 
   onAccountStateChanged(): void {
+    this.avatarLoadFailed = false;
     this.ensureActivePlatformEnabled();
     this.syncCloudForCurrentSelection(false);
   }
 
   onActivePlatformChanged(): void {
+    this.avatarLoadFailed = false;
     const supported = this.loginSupportedPlatforms();
     if (this.mineActivePlatform.length > 0 && !supported.some((p: PluginMeta) => p.id === this.mineActivePlatform)) {
       this.mineActivePlatform = '';
       this.cloudSheets = [];
+      this.cloudSheetDataSource.replaceAll([]);
       this.loadedForKey = '';
       WhaleStore.get().releaseCloudPlaylistCache();
       return;
@@ -175,6 +189,28 @@ export struct LibraryView {
     return this.isPlatformLoggedIn(pid) ? '已登录' : '未登录';
   }
 
+  /** 胶囊按钮内展示紧凑短名，避免窄屏下挤压左侧头像与昵称/VIP 标签。 */
+  private activePlatformShortName(): string {
+    switch (this.mineActivePlatform.trim().toLowerCase()) {
+      case 'tx':
+      case 'builtin_qq':
+      case 'qq':
+        return 'QQ音乐';
+      case 'wy':
+      case 'builtin_netease':
+      case 'netease':
+        return '网易云';
+      case 'kw':
+      case 'kuwo':
+        return '酷我';
+      case 'kg':
+      case 'kugou':
+        return '酷狗';
+      default:
+        return this.mineActivePlatform.length > 0 ? this.mineActivePlatform : '平台';
+    }
+  }
+
   private entrySubtitle(kind: 'favorites' | 'local' | 'downloads' | 'history'): string {
     if (kind === 'favorites') {
       return `${this.favorites.length} 首`;
@@ -189,6 +225,37 @@ export struct LibraryView {
   }
 
   @Builder
+  PlatformMenuItemRow(p: PluginMeta) {
+    Row({ space: 10 }) {
+      PlatformLogo({ platformId: p.id, logoSize: 22 })
+
+      Text(p.name)
+        .fontSize(WhaleTheme.BODY_M)
+        .fontWeight(this.mineActivePlatform === p.id ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.mineActivePlatform === p.id ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_PRIMARY)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      Text(this.platformMenuLabel(p.id))
+        .fontSize(WhaleTheme.CAPTION_L)
+        .fontWeight(this.isPlatformLoggedIn(p.id) ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.isPlatformLoggedIn(p.id) ? WhaleTheme.ACCENT_EMERALD : WhaleTheme.TEXT_MUTED)
+        .maxLines(1)
+
+      if (this.mineActivePlatform === p.id) {
+        SymbolGlyph($r('sys.symbol.checkmark'))
+          .fontSize(14)
+          .fontColor([WhaleTheme.ACCENT_PRIMARY])
+      }
+    }
+    .width('100%')
+    .height(44)
+    .padding({ left: 12, right: 12 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
   PlatformLoginMenuBuilder() {
     Menu() {
       if (this.loginSupportedPlatforms().length === 0) {
@@ -196,12 +263,7 @@ export struct LibraryView {
           .enabled(false)
       } else {
         ForEach(this.loginSupportedPlatforms(), (p: PluginMeta) => {
-          MenuItem({
-            startIcon: platformLogoResource(p.id) ?? undefined,
-            content: p.name,
-            labelInfo: this.platformMenuLabel(p.id)
-          })
-            .selected(this.mineActivePlatform === p.id)
+          MenuItem((): void => this.PlatformMenuItemRow(p))
             .onClick(() => {
               const loggedIn = this.isPlatformLoggedIn(p.id);
               this.mineActivePlatform = p.id;
@@ -209,16 +271,18 @@ export struct LibraryView {
                 AppStorage.setOrCreate<string>('wm_mineLoginRequest', `${p.id}:${Date.now()}`);
               }
             })
-        }, (p: PluginMeta) => `${p.id}_${this.isPlatformLoggedIn(p.id)}_${this.accountFor(p.id)?.nickname ?? ''}`)
+        }, (p: PluginMeta) => `${p.id}_${this.mineActivePlatform}_${this.isPlatformLoggedIn(p.id)}_${this.accountFor(p.id)?.nickname ?? ''}`)
 
         if (this.mineActivePlatform.length > 0 && this.isPlatformLoggedIn(this.mineActivePlatform)) {
           // 去掉多余分组标题，保留原生分隔并约束最大宽度对齐鸿蒙菜单规范（224~260vp，全项单行不换行）
           MenuItemGroup() {
             MenuItem({ content: '重新登录 / 更换凭证' })
+              .contentFontColor(WhaleTheme.TEXT_PRIMARY)
               .onClick(() => {
                 AppStorage.setOrCreate<string>('wm_mineLoginRequest', `${this.mineActivePlatform}:${Date.now()}`);
               })
             MenuItem({ content: '退出当前平台登录' })
+              .contentFontColor(WhaleTheme.ACCENT_ROSE)
               .onClick(() => {
                 this.logoutPlatform(this.mineActivePlatform);
               })
@@ -247,6 +311,7 @@ export struct LibraryView {
     const acct = this.currentAccount();
     if (this.mineActivePlatform.length === 0 || acct === null || !acct.logged_in) {
       this.cloudSheets = [];
+      this.cloudSheetDataSource.replaceAll([]);
       this.loadedForKey = '';
       this.loadingCloud = false;
       return;
@@ -261,7 +326,9 @@ export struct LibraryView {
     if (!forceReload) {
       const cached = WhaleStore.get().getCachedCloudPlaylists(this.mineActivePlatform, uid);
       if (cached !== null) {
-        this.cloudSheets = this.sortLikedCloudFirst(cached);
+        const sortedCached = this.sortLikedCloudFirst(cached);
+        this.cloudSheets = sortedCached;
+        this.cloudSheetDataSource.replaceAll(sortedCached);
         this.loadedForKey = key;
         this.loadingCloud = false;
         return;
@@ -271,15 +338,18 @@ export struct LibraryView {
     // 切换平台（或手动刷新）时先释放旧平台内存与磁盘缓存，再拉取并缓存新平台歌单
     WhaleStore.get().releaseCloudPlaylistCache();
     this.cloudSheets = [];
+    this.cloudSheetDataSource.replaceAll([]);
     this.loadingCloud = true;
     try {
       const sheets = await WhaleCoreBridge.listPlatformAccountPlaylists(this.mineActivePlatform);
       const sorted = this.sortLikedCloudFirst(sheets);
       this.cloudSheets = sorted;
+      this.cloudSheetDataSource.replaceAll(sorted);
       this.loadedForKey = key;
       WhaleStore.get().saveCachedCloudPlaylists(this.mineActivePlatform, uid, sorted);
     } catch (err) {
       this.cloudSheets = [];
+      this.cloudSheetDataSource.replaceAll([]);
       WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     } finally {
       this.loadingCloud = false;
@@ -287,7 +357,7 @@ export struct LibraryView {
   }
 
   private customPlaylists(): Playlist[] {
-    return this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
+    return this.cachedCustomPlaylists;
   }
 
   private playlistColumns(): number {
@@ -452,26 +522,26 @@ export struct LibraryView {
     kind: 'favorites' | 'local' | 'downloads' | 'history',
     onAction: () => void
   ) {
-    G2Card({
-      radius: 14,
-      cardPadding: { left: 6, right: 6, top: 10, bottom: 10 },
-      clickable: true,
-      onCardClick: onAction
-    }) {
-      Column({ space: 6 }) {
-        Column() {
-          SymbolGlyph(icon)
-            .fontSize(17)
-            .fontColor([iconTint])
-        }
-        .width(32)
-        .height(32)
-        .borderRadius(9)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor(badgeBg)
-        .clipShape(SmoothCorner.createClipShape(32, 32, 9))
+    Column() {
+      G2Card({
+        radius: 14,
+        cardPadding: { left: 6, right: 6, top: 10, bottom: 10 },
+        clickable: true,
+        onCardClick: onAction
+      }) {
+        Column({ space: 6 }) {
+          Column() {
+            SymbolGlyph(icon)
+              .fontSize(17)
+              .fontColor([iconTint])
+          }
+          .width(32)
+          .height(32)
+          .borderRadius(9)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor(badgeBg)
+          .clipShape(SmoothCorner.createClipShape(32, 32, 9))
 
-        Column({ space: 1 }) {
           Text(title)
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
@@ -487,9 +557,48 @@ export struct LibraryView {
         .width('100%')
         .alignItems(HorizontalAlign.Center)
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Center)
     }
+    .width('100%')
+    .accessibilityGroup(true)
+    .accessibilityText(`${title}，${this.entrySubtitle(kind)}`)
+  }
+
+  @Builder
+  PlatformSwitcherButton(loggedIn: boolean) {
+    // 32vp 紧凑全胶囊配 40vp 纵向触控热区，去除大块蓝底改为柔和中性表面 + 微边，避免挤压左侧昵称与 VIP 标签
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: 6 }) {
+        if (this.mineActivePlatform.length > 0) {
+          PlatformLogo({ platformId: this.mineActivePlatform, logoSize: 18 })
+        } else {
+          SymbolGlyph($r('sys.symbol.person_fill'))
+            .fontSize(14)
+            .fontColor([loggedIn ? WhaleTheme.TEXT_PRIMARY : WhaleTheme.ACCENT_PRIMARY])
+        }
+
+        Text(loggedIn ? this.activePlatformShortName() : '去登录')
+          .fontSize(WhaleTheme.CAPTION_L)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(loggedIn ? WhaleTheme.TEXT_PRIMARY : WhaleTheme.ACCENT_PRIMARY)
+          .maxLines(1)
+
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(11)
+          .fontColor([loggedIn ? WhaleTheme.TEXT_SECONDARY : WhaleTheme.ACCENT_PRIMARY])
+      }
+      .padding({ left: 8, right: 10 })
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(32)
+    .backgroundColor(WhaleTheme.SURFACE_ELEVATED)
+    .border({ width: 0.6, color: WhaleTheme.CARD_BORDER })
+    .responseRegion({ x: 0, y: -4, width: '100%', height: 40 })
+    .accessibilityText(loggedIn ? `切换平台，当前${this.activePlatformShortName()}` : '选择平台去登录')
+    .bindMenu(this.PlatformLoginMenuBuilder(), {
+      placement: Placement.BottomRight,
+      offset: { x: 0, y: 6 },
+      systemMaterial: WhaleTheme.createThickMaterial()
+    })
   }
 
   @Builder
@@ -497,13 +606,16 @@ export struct LibraryView {
     G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 16 }) {
       if (this.isActivePlatformLoggedIn()) {
         Row({ space: WhaleTheme.GAP_CARD }) {
-          if ((this.currentAccount()?.avatar_url ?? '').length > 0) {
+          if ((this.currentAccount()?.avatar_url ?? '').length > 0 && !this.avatarLoadFailed) {
             Image(this.currentAccount()?.avatar_url)
               .width(52)
               .height(52)
               .borderRadius(26)
               .objectFit(ImageFit.Cover)
               .backgroundColor(WhaleTheme.SURFACE_ELEVATED)
+              .onError(() => {
+                this.avatarLoadFailed = true;
+              })
           } else {
             PlatformLogo({ platformId: this.mineActivePlatform, logoSize: 52 })
           }
@@ -532,44 +644,20 @@ export struct LibraryView {
               }
             }
 
-            Row({ space: 6 }) {
-              PlatformLogo({ platformId: this.mineActivePlatform, logoSize: 14 })
-              Text(
-                (this.currentAccount()?.user_id ?? '').length > 0
-                  ? `已登录 · ID ${this.currentAccount()?.user_id}`
-                  : '已登录账号'
-              )
-                .fontSize(WhaleTheme.BODY_S)
-                .fontColor(WhaleTheme.TEXT_SECONDARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
+            Text(
+              (this.currentAccount()?.user_id ?? '').length > 0
+                ? `已登录 · ID ${this.currentAccount()?.user_id}`
+                : '已登录账号'
+            )
+              .fontSize(WhaleTheme.BODY_S)
+              .fontColor(WhaleTheme.TEXT_SECONDARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
-              Row({ space: 4 }) {
-                Text('切换')
-                  .fontSize(WhaleTheme.BODY_S)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(WhaleTheme.ACCENT_PRIMARY)
-                SymbolGlyph($r('sys.symbol.chevron_down'))
-                  .fontSize(12)
-                  .fontColor([WhaleTheme.ACCENT_PRIMARY])
-              }
-            }
-            .height(WhaleTheme.TOUCH_MIN)
-            .padding({ left: 14, right: 12 })
-            .backgroundColor(WhaleTheme.ACCENT_SOFT)
-            .borderRadius(WhaleTheme.RADIUS_LG)
-            .bindMenu(this.PlatformLoginMenuBuilder(), {
-              placement: Placement.BottomRight,
-              offset: { x: 0, y: 4 },
-              systemMaterial: WhaleTheme.createThickMaterial()
-            })
-          }
+          this.PlatformSwitcherButton(true)
         }
         .width('100%')
       } else {
@@ -603,28 +691,7 @@ export struct LibraryView {
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
-              Row({ space: 4 }) {
-                Text('去登录')
-                  .fontSize(WhaleTheme.BODY_S)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                SymbolGlyph($r('sys.symbol.chevron_down'))
-                  .fontSize(12)
-                  .fontColor(['#FFFFFF'])
-              }
-            }
-            .height(WhaleTheme.TOUCH_MIN)
-            .padding({ left: 14, right: 12 })
-            .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
-            .borderRadius(WhaleTheme.RADIUS_LG)
-            .bindMenu(this.PlatformLoginMenuBuilder(), {
-              placement: Placement.BottomRight,
-              offset: { x: 0, y: 4 },
-              systemMaterial: WhaleTheme.createThickMaterial()
-            })
-          }
+          this.PlatformSwitcherButton(false)
         }
         .width('100%')
       }
@@ -632,7 +699,7 @@ export struct LibraryView {
   }
 
   build() {
-    Scroll() {
+    Scroll(this.scroller) {
       // HdsNavigation 开启了顶部 ignoreLayoutSafeArea，Scroll 起点位于屏幕顶边 y=0；
       // 必须配合 Scroll.align(Alignment.TopStart) 防止内容不足一屏时垂直居中，并与首页共享严格一致的顶部间距（topSafeVp + 56 + 8）。
       Column({ space: WhaleTheme.GAP_CARD }) {
@@ -711,13 +778,14 @@ export struct LibraryView {
           Column({ space: WhaleTheme.GAP_MD }) {
             Row({ space: 8 }) {
               PlatformLogo({ platformId: this.mineActivePlatform, logoSize: 20 })
-              Text('云端歌单')
+              Text($r('app.string.section_cloud_sheets'))
                 .fontSize(WhaleTheme.SUBTITLE_L)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(WhaleTheme.TEXT_PRIMARY)
               Blank()
               Button(this.loadingCloud ? '刷新中' : '刷新', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
                 .height(28)
+                .responseRegion({ x: -6, y: -6, width: 52, height: 40 })
                 .padding({ left: 8, right: 4 })
                 .fontSize(WhaleTheme.BODY_S)
                 .fontWeight(FontWeight.Medium)
@@ -772,7 +840,7 @@ export struct LibraryView {
               // 外层按页面左右边距固定边界并开启 clip(true)，保证横向滚动绝不覆盖屏幕两侧留白，并与自定义歌单完全齐边
               Column() {
                 List({ space: this.PLAYLIST_GAP }) {
-                  ForEach(this.cloudSheets, (sheet: MusicSheet) => {
+                  LazyForEach(this.cloudSheetDataSource, (sheet: MusicSheet) => {
                     ListItem() {
                       this.PlaylistCompactCard(
                         sheet.cover_url ?? '',
@@ -783,11 +851,12 @@ export struct LibraryView {
                       )
                     }
                     .width(this.playlistCoverSize())
-                  }, (s: MusicSheet) => `${s.plugin_id}_${s.raw_id}_${s.cover_url ?? ''}`)
+                  }, (s: MusicSheet) => `${s.plugin_id}_${s.raw_id}`)
                 }
                 .listDirection(Axis.Horizontal)
                 .width('100%')
                 .height(this.playlistCoverSize() + 46)
+                .cachedCount(3)
                 .clip(true)
                 .scrollBar(BarState.Off)
                 .edgeEffect(EdgeEffect.Spring)
@@ -812,7 +881,7 @@ export struct LibraryView {
         // 3. 下方「自定义歌单」（唯一支持新建、导入与删除的可编辑区域）
         Column({ space: WhaleTheme.GAP_MD }) {
           SubHeader({
-            primaryTitle: '自定义歌单',
+            primaryTitle: $r('app.string.section_custom_playlists'),
             operationType: OperationType.TEXT_ARROW,
             operationItem: [
               {

@@ -18,11 +18,78 @@ import {
 import { WhaleTheme } from '../theme/WhaleTheme';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleStore } from '../state/WhaleStore';
-import { TrackRow } from '../components/TrackRow';
+import { ReactiveTrackRow, TrackListDataSource, TrackListEntry } from '../components/TrackListDataSource';
+import { MusicSheetDataSource } from '../components/SheetDataSource';
 import { SheetNavParam } from '../components/SheetDetailView';
 import { isBuiltinPlatformId, PlatformLogo, platformLogoResource } from '../components/PlatformLogo';
 import { G2Artwork, G2Card, G2ClipBox } from '../components/G2Container';
 import { EmptyStateView } from '../components/EmptyStateView';
+
+class ArtistItemDataSource implements IDataSource {
+  private items: ArtistItem[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): ArtistItem {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) === -1) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  replaceAll(next: ArtistItem[]): void {
+    this.items = next;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+}
+
+class AlbumItemDataSource implements IDataSource {
+  private items: AlbumItem[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): AlbumItem {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) === -1) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  replaceAll(next: AlbumItem[]): void {
+    this.items = next;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+}
 
 /**
  * 搜索结果视图（HarmonyOS 7 沉浸光感 + G2 连续圆角重设计）：
@@ -33,7 +100,8 @@ import { EmptyStateView } from '../components/EmptyStateView';
 @Component
 export struct SearchView {
   @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
-  @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
+  @StorageProp('wm_currentTrack') @Watch('onCurrentTrackChanged') currentTrack: Track | null = null;
+  @StorageProp('wm_favoriteUids') @Watch('onFavoriteUidsChanged') favoriteUids: string[] = [];
   @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
   @Consume('navPathStack') navPathStack: NavPathStack;
@@ -59,6 +127,12 @@ export struct SearchView {
   @State private sheets: MusicSheet[] = [];
 
   private searchTypes: SearchType[] = ['music', 'artist', 'album', 'sheet'];
+  private trackDataSource: TrackListDataSource = new TrackListDataSource();
+  private artistDataSource: ArtistItemDataSource = new ArtistItemDataSource();
+  private albumDataSource: AlbumItemDataSource = new AlbumItemDataSource();
+  private sheetDataSource: MusicSheetDataSource = new MusicSheetDataSource();
+  private lastCurrentUid: string = '';
+  private lastFavoriteSet: Set<string> = new Set();
 
   // 原生 SegmentButton 配置（支持单曲/歌手/专辑/歌单四维胶囊切换）
   @State private typeSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
@@ -80,10 +154,52 @@ export struct SearchView {
   });
 
   aboutToAppear(): void {
-    this.loadSearchHistory();
+    void this.loadSearchHistory();
     if (this.externalQuery.length > 0) {
       this.query = this.externalQuery;
     }
+  }
+
+  onCurrentTrackChanged(): void {
+    const nextUid = this.currentTrack?.uid ?? '';
+    if (nextUid === this.lastCurrentUid) {
+      return;
+    }
+    const entries = this.trackDataSource.getAll();
+    for (let i = 0; i < entries.length; i++) {
+      const uid = entries[i].track.uid;
+      if (uid === this.lastCurrentUid) {
+        entries[i].isActive = false;
+      } else if (uid === nextUid) {
+        entries[i].isActive = true;
+      }
+    }
+    this.lastCurrentUid = nextUid;
+  }
+
+  onFavoriteUidsChanged(): void {
+    const nextSet = new Set(this.favoriteUids);
+    const entries = this.trackDataSource.getAll();
+    for (let i = 0; i < entries.length; i++) {
+      const uid = entries[i].track.uid;
+      const wasFav = this.lastFavoriteSet.has(uid);
+      const isFav = nextSet.has(uid);
+      if (wasFav !== isFav) {
+        entries[i].isFavorite = isFav;
+      }
+    }
+    this.lastFavoriteSet = nextSet;
+  }
+
+  private rebuildTrackDataSource(): void {
+    const curUid = this.currentTrack?.uid ?? '';
+    this.lastCurrentUid = curUid;
+    const favSet = new Set(this.favoriteUids);
+    this.lastFavoriteSet = favSet;
+    const entries = this.tracks.map((t: Track) =>
+      new TrackListEntry(t, t.uid === curUid, false, false, false, favSet.has(t.uid))
+    );
+    this.trackDataSource.replaceAll(entries);
   }
 
   private historyFilePath(): string {
@@ -91,16 +207,17 @@ export struct SearchView {
     return filesDir.length > 0 ? `${filesDir}/search_history.json` : '';
   }
 
-  private loadSearchHistory(): void {
+  private async loadSearchHistory(): Promise<void> {
     const path = this.historyFilePath();
     if (path.length === 0) {
       return;
     }
     try {
-      if (!fileIo.accessSync(path)) {
+      const exists = await fileIo.access(path);
+      if (!exists) {
         return;
       }
-      const raw = fileIo.readTextSync(path);
+      const raw = await fileIo.readText(path);
       const parsed: Object = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         this.searchHistory = (parsed as string[]).filter((item) => typeof item === 'string' && item.trim().length > 0);
@@ -110,20 +227,25 @@ export struct SearchView {
     }
   }
 
-  private saveSearchHistory(): void {
+  private async saveSearchHistory(): Promise<void> {
     const path = this.historyFilePath();
     if (path.length === 0) {
       return;
     }
+    let f: fileIo.File | null = null;
     try {
-      const f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, JSON.stringify(this.searchHistory));
-      } finally {
-        fileIo.closeSync(f.fd);
-      }
+      f = await fileIo.open(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      await fileIo.write(f.fd, JSON.stringify(this.searchHistory));
     } catch (_err) {
       // Ignore write failures for non-critical history.
+    } finally {
+      if (f !== null) {
+        try {
+          await fileIo.close(f.fd);
+        } catch (_e) {
+          // 忽略关闭异常
+        }
+      }
     }
   }
 
@@ -134,12 +256,27 @@ export struct SearchView {
     }
     const next = [clean].concat(this.searchHistory.filter((item: string) => item !== clean)).slice(0, 12);
     this.searchHistory = next;
-    this.saveSearchHistory();
+    void this.saveSearchHistory();
   }
 
-  private clearHistory(): void {
-    this.searchHistory = [];
-    this.saveSearchHistory();
+  private async confirmAndClearHistory(): Promise<void> {
+    try {
+      const res = await this.getUIContext().getPromptAction().showDialog({
+        title: '清空搜索历史',
+        message: '确定清空全部搜索记录吗？',
+        buttons: [
+          { text: '取消', color: '#64748B' },
+          { text: '清空', color: '#EF4444' }
+        ]
+      });
+      if (res.index !== 1) {
+        return;
+      }
+      this.searchHistory = [];
+      await this.saveSearchHistory();
+    } catch (_err) {
+      // 忽略弹窗取消
+    }
   }
 
   private selectHistoryKeyword(keyword: string): void {
@@ -250,13 +387,26 @@ export struct SearchView {
         this.albums = res.albums;
         this.sheets = res.sheets;
       } else {
-        // 追加前再去重一次，防止某音源分页重叠导致同一项重复出现。
-        const known = new Set<string>(this.tracks.map((t: Track) => t.uid));
-        this.tracks = this.tracks.concat(res.tracks.filter((t: Track) => !known.has(t.uid)));
-        this.artists = this.artists.concat(res.artists);
-        this.albums = this.albums.concat(res.albums);
-        this.sheets = this.sheets.concat(res.sheets);
+        // 追加前按主键去重，防止各音源分页重叠导致同一条目重复出现
+        const knownTracks = new Set<string>(this.tracks.map((t: Track) => t.uid));
+        this.tracks = this.tracks.concat(res.tracks.filter((t: Track) => !knownTracks.has(t.uid)));
+        const knownArtists = new Set<string>(this.artists.map((a: ArtistItem) => `${a.plugin_id}_${a.raw_id}`));
+        this.artists = this.artists.concat(
+          res.artists.filter((a: ArtistItem) => !knownArtists.has(`${a.plugin_id}_${a.raw_id}`))
+        );
+        const knownAlbums = new Set<string>(this.albums.map((al: AlbumItem) => `${al.plugin_id}_${al.raw_id}`));
+        this.albums = this.albums.concat(
+          res.albums.filter((al: AlbumItem) => !knownAlbums.has(`${al.plugin_id}_${al.raw_id}`))
+        );
+        const knownSheets = new Set<string>(this.sheets.map((sh: MusicSheet) => `${sh.plugin_id}_${sh.raw_id}`));
+        this.sheets = this.sheets.concat(
+          res.sheets.filter((sh: MusicSheet) => !knownSheets.has(`${sh.plugin_id}_${sh.raw_id}`))
+        );
       }
+      this.rebuildTrackDataSource();
+      this.artistDataSource.replaceAll(this.artists);
+      this.albumDataSource.replaceAll(this.albums);
+      this.sheetDataSource.replaceAll(this.sheets);
     } catch (err) {
       WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -303,51 +453,53 @@ export struct SearchView {
 
   build() {
     Column({ space: WhaleTheme.GAP_MD }) {
-      Column({ space: WhaleTheme.GAP_MD }) {
-        if (!this.embedded) {
-          Column() {
-            Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
-              .searchButton('搜索')
-              .height(42)
-              .borderRadius(WhaleTheme.RADIUS_LG)
-              .backgroundColor(WhaleTheme.SURFACE_CARD)
-              .caretStyle({ color: WhaleTheme.ACCENT_PRIMARY })
-              .onChange((val: string) => {
-                this.query = val;
-                if (val.trim().length === 0) {
-                  this.hasSearched = false;
-                  this.tracks = [];
-                  this.artists = [];
-                  this.albums = [];
-                  this.sheets = [];
-                }
-              })
-              .onSubmit(() => {
-                this.runSearch(true);
-              })
-          }
-          .padding({
-            left: WhaleTheme.pageMargin(this.breakpoint),
-            right: WhaleTheme.pageMargin(this.breakpoint),
-            top: 8
-          })
-        }
-
-        // 未执行真正搜索前不展示分类（单曲/歌手/专辑/歌单）和排序筛选
-        if (this.hasSearched) {
-          Column() {
-            SegmentButton({
-              options: this.typeSegmentOptions,
-              selectedIndexes: $typeSelectedIndexes,
-              enableStateAnimation: true
+      if (!this.embedded) {
+        Column() {
+          Search({ value: this.query, placeholder: $r('app.string.search_placeholder') })
+            .searchButton('搜索')
+            .height(42)
+            .borderRadius(WhaleTheme.RADIUS_LG)
+            .backgroundColor(WhaleTheme.SURFACE_CARD)
+            .caretStyle({ color: WhaleTheme.ACCENT_PRIMARY })
+            .onChange((val: string) => {
+              this.query = val;
+              if (val.trim().length === 0) {
+                this.hasSearched = false;
+                this.tracks = [];
+                this.artists = [];
+                this.albums = [];
+                this.sheets = [];
+                this.trackDataSource.replaceAll([]);
+                this.artistDataSource.replaceAll([]);
+                this.albumDataSource.replaceAll([]);
+                this.sheetDataSource.replaceAll([]);
+              }
             })
-          }
-          .width('100%')
-          .padding({
-            left: WhaleTheme.pageMargin(this.breakpoint),
-            right: WhaleTheme.pageMargin(this.breakpoint)
+            .onSubmit(() => {
+              this.runSearch(true);
+            })
+        }
+        .padding({
+          left: WhaleTheme.pageMargin(this.breakpoint),
+          right: WhaleTheme.pageMargin(this.breakpoint),
+          top: 8
+        })
+      }
+
+      // 未执行真正搜索前不展示分类（单曲/歌手/专辑/歌单）和排序筛选
+      if (this.hasSearched) {
+        Column() {
+          SegmentButton({
+            options: this.typeSegmentOptions,
+            selectedIndexes: $typeSelectedIndexes,
+            enableStateAnimation: true
           })
         }
+        .width('100%')
+        .padding({
+          left: WhaleTheme.pageMargin(this.breakpoint),
+          right: WhaleTheme.pageMargin(this.breakpoint)
+        })
       }
 
       if (this.hasSearched && this.enabledBuiltinPlatforms().length > 0) {
@@ -407,7 +559,7 @@ export struct SearchView {
                 .fontSize(WhaleTheme.BODY_S)
                 .fontColor(WhaleTheme.TEXT_MUTED)
                 .onClick(() => {
-                  this.clearHistory();
+                  void this.confirmAndClearHistory();
                 })
             }
             .width('100%')
@@ -491,25 +643,23 @@ export struct SearchView {
       } else {
         List({ space: 10 }) {
           if (this.searchType === 'music') {
-            ForEach(this.tracks, (track: Track) => {
+            LazyForEach(this.trackDataSource, (entry: TrackListEntry) => {
               ListItem() {
                 G2Card({
                   radius: WhaleTheme.RADIUS_MD,
                   cardPadding: { left: 2, right: 2, top: 2, bottom: 2 }
                 }) {
-                  TrackRow({
-                    track: track,
-                    isActive: this.currentTrack?.uid === track.uid,
-                    showDivider: false,
+                  ReactiveTrackRow({
+                    entry: entry,
                     onPlay: () => {
-                      WhaleStore.get().playTrack(track, this.tracks);
+                      WhaleStore.get().playTrack(entry.track, this.tracks);
                     }
                   })
                 }
               }
-            }, (track: Track) => track.uid)
+            }, (entry: TrackListEntry, idx: number) => `${entry.track.uid}#${idx}`)
           } else if (this.searchType === 'artist') {
-            ForEach(this.artists, (artist: ArtistItem) => {
+            LazyForEach(this.artistDataSource, (artist: ArtistItem) => {
               ListItem() {
                 G2Card({
                   radius: WhaleTheme.RADIUS_MD,
@@ -554,9 +704,11 @@ export struct SearchView {
                   .width('100%')
                 }
               }
+              .accessibilityGroup(true)
+              .accessibilityText(artist.name)
             }, (a: ArtistItem) => `${a.plugin_id}_${a.raw_id}`)
           } else if (this.searchType === 'album') {
-            ForEach(this.albums, (album: AlbumItem) => {
+            LazyForEach(this.albumDataSource, (album: AlbumItem) => {
               ListItem() {
                 G2Card({
                   radius: WhaleTheme.RADIUS_MD,
@@ -602,9 +754,11 @@ export struct SearchView {
                   .width('100%')
                 }
               }
+              .accessibilityGroup(true)
+              .accessibilityText(`${album.title}，${album.artist ?? '未知歌手'}`)
             }, (al: AlbumItem) => `${al.plugin_id}_${al.raw_id}`)
           } else {
-            ForEach(this.sheets, (sheet: MusicSheet) => {
+            LazyForEach(this.sheetDataSource, (sheet: MusicSheet) => {
               ListItem() {
                 G2Card({
                   radius: WhaleTheme.RADIUS_MD,
@@ -652,6 +806,8 @@ export struct SearchView {
                   .width('100%')
                 }
               }
+              .accessibilityGroup(true)
+              .accessibilityText(sheet.title)
             }, (sh: MusicSheet) => `${sh.plugin_id}_${sh.raw_id}`)
           }
 

@@ -1,7 +1,41 @@
 import { curves } from '@kit.ArkUI';
 import { Track } from '../bridge/WhaleCoreBridge';
+import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleTheme } from '../theme/WhaleTheme';
 import { WhaleStore } from '../state/WhaleStore';
+
+/**
+ * 独立进度环子组件：独占 `wm_positionMs` 与 `wm_durationMs` 订阅，
+ * 避免每 100~500ms 播放进度推进触发整条 `MiniPlayerBar` 重新计算与材质对象分配。
+ */
+@Component
+struct MiniCoverProgressRing {
+  @Prop ringSize: number = 36;
+  @Prop isPlaying: boolean = false;
+  @Prop hasTrack: boolean = false;
+  @StorageProp('wm_positionMs') positionMs: number = 0;
+  @StorageProp('wm_durationMs') durationMs: number = 0;
+
+  private progressPercent(): number {
+    if (this.durationMs <= 0) {
+      return 0;
+    }
+    return Math.min(100, Math.max(0, (this.positionMs / this.durationMs) * 100));
+  }
+
+  build() {
+    if (this.hasTrack) {
+      Progress({ value: this.progressPercent(), total: 100, type: ProgressType.Ring })
+        .width(this.ringSize)
+        .height(this.ringSize)
+        .style({ strokeWidth: 2 })
+        .color(WhaleTheme.ACCENT_PRIMARY)
+        .backgroundColor(WhaleTheme.DIVIDER)
+        .opacity(this.isPlaying ? 1 : 0.55)
+        .accessibilityLevel('no')
+    }
+  }
+}
 
 /**
  * 方案 A 一体式居中沉浸光感 Dock 暨播控胶囊：
@@ -25,8 +59,7 @@ export struct MiniPlayerBar {
   @StorageProp('wm_queueIndex') queueIndex: number = -1;
   @StorageProp('wm_isPlaying') isPlaying: boolean = false;
   @StorageProp('wm_isBuffering') isBuffering: boolean = false;
-  @StorageProp('wm_positionMs') positionMs: number = 0;
-  @StorageProp('wm_durationMs') durationMs: number = 0;
+  @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('wm_materialRev') materialRev: number = 0;
   @StorageLink('wm_showNowPlaying') showNowPlaying: boolean = false;
@@ -42,13 +75,6 @@ export struct MiniPlayerBar {
   /** 播控滑槽左侧安全缩进，保证常驻左边缘模糊羽化绝不遮挡静止态封面图标 */
   private readonly SLOT_SAFE_INSET_LEFT: number = 10;
   private readonly SLOT_SAFE_INSET_RIGHT: number = 12;
-
-  private progressPercent(): number {
-    if (this.durationMs <= 0) {
-      return 0;
-    }
-    return Math.min(100, Math.max(0, (this.positionMs / this.durationMs) * 100));
-  }
 
   private normalizedArtworkUrl(track?: Track | null): string {
     const target = track !== undefined ? track : this.currentTrack;
@@ -206,18 +232,14 @@ export struct MiniPlayerBar {
         LoadingProgress()
           .width(16)
           .height(16)
-          .color('#FFFFFF')
+          .color(this.normalizedArtworkUrl().length > 0 ? '#FFFFFF' : WhaleTheme.ACCENT_PRIMARY)
       }
 
-      if (this.currentTrack !== null) {
-        Progress({ value: this.progressPercent(), total: 100, type: ProgressType.Ring })
-          .width(this.RING_SIZE)
-          .height(this.RING_SIZE)
-          .style({ strokeWidth: 2 })
-          .color(WhaleTheme.ACCENT_PRIMARY)
-          .backgroundColor(WhaleTheme.DIVIDER)
-          .opacity(this.isPlaying ? 1 : 0.55)
-      }
+      MiniCoverProgressRing({
+        ringSize: this.RING_SIZE,
+        isPlaying: this.isPlaying,
+        hasTrack: this.currentTrack !== null
+      })
     }
     .width(this.RING_SIZE)
     .height(this.RING_SIZE)
@@ -225,7 +247,9 @@ export struct MiniPlayerBar {
       this.updateCoverBounds(newVal);
     })
     .onClick(() => {
-      this.showNowPlaying = true;
+      if (!this.previewMode) {
+        this.showNowPlaying = true;
+      }
     })
   }
 
@@ -291,14 +315,14 @@ export struct MiniPlayerBar {
     bounceTick: number
   ) {
     Button({ type: ButtonType.Normal, stateEffect: true }) {
-      Column({ space: 2 }) {
+      Column({ space: 1 }) {
         SymbolGlyph(this.activeTabIndex === index ? selectedIcon : normalIcon)
-          .fontSize(19)
+          .fontSize(22)
           .fontColor([this.activeTabIndex === index ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY])
           .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.DOWN), bounceTick)
 
         Text(label)
-          .fontSize(10)
+          .fontSize(11)
           .fontWeight(this.activeTabIndex === index ? FontWeight.Bold : FontWeight.Medium)
           .fontColor(this.activeTabIndex === index ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY)
       }
@@ -312,6 +336,8 @@ export struct MiniPlayerBar {
     .backgroundColor(Color.Transparent)
     .borderRadius(21)
     .accessibilityText(label)
+    .accessibilityChecked(this.activeTabIndex === index)
+    .accessibilityStateDescription(this.activeTabIndex === index ? '已选中' : '未选中')
     .onClick(() => {
       this.triggerTabSelect(index);
     })
@@ -381,7 +407,7 @@ export struct MiniPlayerBar {
           .translate({ x: this.swipeViewportW + this.swipeOffsetX })
         }
 
-        // 常驻左右两侧模糊羽化渐变遮罩：左缘 0~4.5%（约 8~9.5vp，小于 10vp 安全缩进不遮封面），右缘 90~100% 柔化文本与滑切边界
+        // 常驻左右两侧模糊羽化渐变遮罩：左缘 0~4.5%，右缘 90~100% 柔化文本与滑切边界
         Row()
           .width('100%')
           .height('100%')
@@ -396,6 +422,7 @@ export struct MiniPlayerBar {
           })
           .blendMode(BlendMode.DST_IN, BlendApplyType.FAST)
           .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
       }
       .layoutWeight(1)
       .height(WhaleTheme.TOUCH_RECOMMENDED)
@@ -407,7 +434,14 @@ export struct MiniPlayerBar {
           this.swipeViewportW = vw;
         }
       })
-      .accessibilityText('打开全屏播放页，左右滑动切换曲目')
+      .accessibilityGroup(true)
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(
+        this.currentTrack !== null
+          ? `${this.currentTrack.title}，${this.currentTrack.artist}`
+          : '暂无播放'
+      )
+      .accessibilityDescription('打开全屏播放页，左右滑动切换曲目')
       .onClick(() => {
         if (!this.previewMode) {
           this.showNowPlaying = true;
@@ -448,6 +482,7 @@ export struct MiniPlayerBar {
           }
           .width(30)
           .height(30)
+          .responseRegion({ x: -5, y: -5, width: 40, height: 40 })
           .backgroundColor(Color.Transparent)
           .accessibilityText('上一首')
           .onClick(() => {
@@ -471,6 +506,7 @@ export struct MiniPlayerBar {
         }
         .width(34)
         .height(34)
+        .responseRegion({ x: -3, y: -3, width: 40, height: 40 })
         .backgroundColor(Color.Transparent)
         .accessibilityText(this.isPlaying ? '暂停' : '播放')
         .onClick(() => {
@@ -487,6 +523,7 @@ export struct MiniPlayerBar {
           }
           .width(30)
           .height(30)
+          .responseRegion({ x: -5, y: -5, width: 40, height: 40 })
           .backgroundColor(Color.Transparent)
           .accessibilityText('下一首')
           .onClick(() => {
@@ -508,9 +545,13 @@ export struct MiniPlayerBar {
         )
       }
     }
-    // 一级页与二级页宽度同步调整为上一版的 92%（一级 350 -> 322vp / 86%，二级 292 -> 269vp / 71%）
+    // 手机端保持 322 / 269vp 紧凑居中胶囊，平板/2in1 宽屏放宽上限
     .width(this.showNavTabs ? '86%' : '71%')
-    .constraintSize({ maxWidth: this.showNavTabs ? 322 : 269 })
+    .constraintSize({
+      maxWidth: this.breakpoint === 'sm'
+        ? (this.showNavTabs ? 322 : 269)
+        : (this.showNavTabs ? 380 : 320)
+    })
     .height(WhaleTheme.TABBAR_HEIGHT)
     .padding({ left: 8, right: 8 })
     .borderRadius(28)

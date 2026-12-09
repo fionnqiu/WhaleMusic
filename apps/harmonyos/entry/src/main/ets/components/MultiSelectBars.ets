@@ -1,3 +1,4 @@
+import { uiMaterial } from '@kit.ArkUI';
 import { AudioQuality, Playlist } from '../bridge/WhaleCoreBridge';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleTheme } from '../theme/WhaleTheme';
@@ -17,6 +18,8 @@ export struct MultiSelectTopPill {
   @Prop previewMode: boolean = false;
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('wm_materialRev') materialRev: number = 0;
+  // 缓存菜单材质实例，避免 build() 每次选中变更重新分配
+  private thickMenuMaterial: uiMaterial.ImmersiveMaterial | undefined = WhaleTheme.createThickMaterial();
   onExit?: () => void;
   onToggleSelectAll?: () => void;
 
@@ -25,60 +28,57 @@ export struct MultiSelectTopPill {
   }
 
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Row({ space: 8 }) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
-            .fontColor([WhaleTheme.TEXT_PRIMARY])
+    Row({ space: 8 }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.xmark'))
+          .fontSize(15)
+          .fontColor([WhaleTheme.TEXT_PRIMARY])
+      }
+      .width(34)
+      .height(34)
+      .responseRegion({ x: -3, y: -3, width: 40, height: 40 })
+      .backgroundColor(WhaleTheme.SURFACE_INPUT)
+      .accessibilityText('退出多选')
+      .onClick(() => {
+        if (!this.previewMode && this.onExit !== undefined) {
+          this.onExit();
         }
-        .width(34)
-        .height(34)
-        .backgroundColor(WhaleTheme.SURFACE_INPUT)
-        .accessibilityText('退出多选')
+      })
+
+      Text(this.selectedCount > 0 ? `已选 ${this.selectedCount} 首` : '请选择歌曲')
+        .fontSize(WhaleTheme.SUBTITLE_S)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(WhaleTheme.TEXT_PRIMARY)
+        .layoutWeight(1)
+        .textAlign(TextAlign.Center)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      Button(this.isAllSelected() ? '取消全选' : '全选')
+        .height(32)
+        .responseRegion({ x: 0, y: -4, width: '100%', height: 40 })
+        .padding({ left: 12, right: 12 })
+        .fontSize(WhaleTheme.BODY_S)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(WhaleTheme.ACCENT_PRIMARY)
+        .backgroundColor(WhaleTheme.ACCENT_SOFT)
+        .borderRadius(16)
         .onClick(() => {
-          if (!this.previewMode && this.onExit !== undefined) {
-            this.onExit();
+          if (!this.previewMode && this.onToggleSelectAll !== undefined) {
+            this.onToggleSelectAll();
           }
         })
-
-        Text(this.selectedCount > 0 ? `已选 ${this.selectedCount} 首` : '请选择歌曲')
-          .fontSize(WhaleTheme.SUBTITLE_S)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(WhaleTheme.TEXT_PRIMARY)
-          .layoutWeight(1)
-          .textAlign(TextAlign.Center)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        Button(this.isAllSelected() ? '取消全选' : '全选')
-          .height(32)
-          .padding({ left: 12, right: 12 })
-          .fontSize(WhaleTheme.BODY_S)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(WhaleTheme.ACCENT_PRIMARY)
-          .backgroundColor(WhaleTheme.ACCENT_SOFT)
-          .borderRadius(16)
-          .onClick(() => {
-            if (!this.previewMode && this.onToggleSelectAll !== undefined) {
-              this.onToggleSelectAll();
-            }
-          })
-      }
-      .width('100%')
-      .height('100%')
-      .padding({ left: 7, right: 8 })
-      .borderRadius(24)
-      .backgroundColor(Color.Transparent)
-      .backgroundEffect(
-        this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('multiSelectBar', this.isDarkMode) : undefined
-      )
-      .border(this.materialRev >= 0 ? WhaleTheme.createComponentBorder('multiSelectBar', this.isDarkMode) : undefined)
     }
     .width('100%')
     .constraintSize({ maxWidth: 364 })
     .height(48)
+    .padding({ left: 7, right: 8 })
     .borderRadius(24)
+    .backgroundColor(Color.Transparent)
+    .backgroundEffect(
+      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('multiSelectBar', this.isDarkMode) : undefined
+    )
+    .border(this.materialRev >= 0 ? WhaleTheme.createComponentBorder('multiSelectBar', this.isDarkMode) : undefined)
     .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('multiSelectBar', this.isDarkMode) : undefined)
     .margin(
       this.previewMode
@@ -104,6 +104,8 @@ export struct MultiSelectBottomDock {
   @Prop selectedCount: number = 0;
   @Prop isFavoritesPage: boolean = false;
   @Prop isCustomPlaylist: boolean = false;
+  /** 本地/下载页复用多选底栏时可关闭冗余的「下载」按钮 */
+  @Prop showDownloadAction: boolean = true;
   @Prop bottomSafeVp: number = 24;
   @Prop breakpoint: AppBreakpoint = 'sm';
   @Prop customPlaylists: Playlist[] = [];
@@ -111,6 +113,8 @@ export struct MultiSelectBottomDock {
   @Prop previewMode: boolean = false;
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('wm_materialRev') materialRev: number = 0;
+  // 缓存菜单材质实例，避免 build() 每次选中变更重新分配
+  private thickMenuMaterial: uiMaterial.ImmersiveMaterial | undefined = WhaleTheme.createThickMaterial();
 
   onBatchFavorite?: () => void;
   onBatchUnfavorite?: () => void;
@@ -175,7 +179,7 @@ export struct MultiSelectBottomDock {
         .fontSize(18)
         .fontColor([tint])
       Text(label)
-        .fontSize(10.5)
+        .fontSize(11)
         .fontWeight(FontWeight.Medium)
         .fontColor(WhaleTheme.TEXT_PRIMARY)
         .maxLines(1)
@@ -186,32 +190,14 @@ export struct MultiSelectBottomDock {
   }
 
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Row({ space: 2 }) {
-        if (!this.isFavoritesPage) {
-          Button({ type: ButtonType.Normal, stateEffect: true }) {
-            this.DockActionLabel(
-              $r('sys.symbol.heart'),
-              '收藏',
-              this.selectedCount > 0 ? WhaleTheme.ACCENT_ROSE : WhaleTheme.TEXT_SECONDARY
-            )
-          }
-          .layoutWeight(1)
-          .height(46)
-          .backgroundColor(Color.Transparent)
-          .borderRadius(23)
-          .opacity(this.selectedCount > 0 ? 1 : 0.4)
-          .enabled(this.selectedCount > 0)
-          .accessibilityText('批量收藏')
-          .onClick(() => {
-            if (!this.previewMode && this.onBatchFavorite !== undefined) {
-              this.onBatchFavorite();
-            }
-          })
-        }
-
+    Row({ space: 2 }) {
+      if (!this.isFavoritesPage) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          this.DockActionLabel($r('sys.symbol.list_bullet'), '加队列', WhaleTheme.TEXT_PRIMARY)
+          this.DockActionLabel(
+            $r('sys.symbol.heart'),
+            '收藏',
+            this.selectedCount > 0 ? WhaleTheme.ACCENT_ROSE : WhaleTheme.TEXT_SECONDARY
+          )
         }
         .layoutWeight(1)
         .height(46)
@@ -219,27 +205,45 @@ export struct MultiSelectBottomDock {
         .borderRadius(23)
         .opacity(this.selectedCount > 0 ? 1 : 0.4)
         .enabled(this.selectedCount > 0)
-        .accessibilityText('添加到播放列表')
+        .accessibilityText('批量收藏')
         .onClick(() => {
-          if (!this.previewMode && this.onBatchAddToQueue !== undefined) {
-            this.onBatchAddToQueue();
+          if (!this.previewMode && this.onBatchFavorite !== undefined) {
+            this.onBatchFavorite();
           }
         })
+      }
 
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
-          this.DockActionLabel($r('sys.symbol.plus_square'), '加歌单', WhaleTheme.ACCENT_PRIMARY)
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        this.DockActionLabel($r('sys.symbol.list_bullet'), '加队列', WhaleTheme.TEXT_PRIMARY)
+      }
+      .layoutWeight(1)
+      .height(46)
+      .backgroundColor(Color.Transparent)
+      .borderRadius(23)
+      .opacity(this.selectedCount > 0 ? 1 : 0.4)
+      .enabled(this.selectedCount > 0)
+      .accessibilityText('添加到播放列表')
+      .onClick(() => {
+        if (!this.previewMode && this.onBatchAddToQueue !== undefined) {
+          this.onBatchAddToQueue();
         }
-        .layoutWeight(1)
-        .height(46)
-        .backgroundColor(Color.Transparent)
-        .borderRadius(23)
-        .opacity(this.selectedCount > 0 ? 1 : 0.4)
-        .enabled(this.selectedCount > 0)
-        .accessibilityText('添加到歌单')
-        .bindMenu(this.PlaylistPickerMenu(), {
-          systemMaterial: WhaleTheme.createThickMaterial()
-        })
+      })
 
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        this.DockActionLabel($r('sys.symbol.plus_square'), '加歌单', WhaleTheme.ACCENT_PRIMARY)
+      }
+      .layoutWeight(1)
+      .height(46)
+      .backgroundColor(Color.Transparent)
+      .borderRadius(23)
+      .opacity(this.selectedCount > 0 ? 1 : 0.4)
+      .enabled(this.selectedCount > 0)
+      .accessibilityText('添加到歌单')
+      .bindMenu(this.PlaylistPickerMenu(), {
+        systemMaterial: this.thickMenuMaterial
+      })
+
+      if (this.showDownloadAction) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
           this.DockActionLabel($r('sys.symbol.arrow_down_circle'), '下载', WhaleTheme.TEXT_PRIMARY)
         }
@@ -251,59 +255,56 @@ export struct MultiSelectBottomDock {
         .enabled(this.selectedCount > 0)
         .accessibilityText('批量下载')
         .bindMenu(this.DownloadQualityMenu(), {
-          systemMaterial: WhaleTheme.createThickMaterial()
+          systemMaterial: this.thickMenuMaterial
         })
-
-        if (this.isCustomPlaylist && !this.isFavoritesPage) {
-          Button({ type: ButtonType.Normal, stateEffect: true }) {
-            this.DockActionLabel($r('sys.symbol.trash'), '删除', WhaleTheme.ACCENT_ROSE)
-          }
-          .layoutWeight(1)
-          .height(46)
-          .backgroundColor(Color.Transparent)
-          .borderRadius(23)
-          .opacity(this.selectedCount > 0 ? 1 : 0.4)
-          .enabled(this.selectedCount > 0)
-          .accessibilityText('从歌单中移除')
-          .onClick(() => {
-            if (!this.previewMode && this.onBatchRemoveFromPlaylist !== undefined) {
-              this.onBatchRemoveFromPlaylist();
-            }
-          })
-        }
-
-        if (this.isFavoritesPage) {
-          Button({ type: ButtonType.Normal, stateEffect: true }) {
-            this.DockActionLabel($r('sys.symbol.trash'), '取消收藏', WhaleTheme.ACCENT_ROSE)
-          }
-          .layoutWeight(1)
-          .height(46)
-          .backgroundColor(Color.Transparent)
-          .borderRadius(23)
-          .opacity(this.selectedCount > 0 ? 1 : 0.4)
-          .enabled(this.selectedCount > 0)
-          .accessibilityText('批量取消收藏')
-          .onClick(() => {
-            if (!this.previewMode && this.onBatchUnfavorite !== undefined) {
-              this.onBatchUnfavorite();
-            }
-          })
-        }
       }
-      .width('100%')
-      .height('100%')
-      .padding({ left: 8, right: 8 })
-      .borderRadius(28)
-      .backgroundColor(Color.Transparent)
-      .backgroundEffect(
-        this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('multiSelectBar', this.isDarkMode) : undefined
-      )
-      .border(this.materialRev >= 0 ? WhaleTheme.createComponentBorder('multiSelectBar', this.isDarkMode) : undefined)
+
+      if (this.isCustomPlaylist && !this.isFavoritesPage) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          this.DockActionLabel($r('sys.symbol.trash'), '删除', WhaleTheme.ACCENT_ROSE)
+        }
+        .layoutWeight(1)
+        .height(46)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(23)
+        .opacity(this.selectedCount > 0 ? 1 : 0.4)
+        .enabled(this.selectedCount > 0)
+        .accessibilityText('从歌单中移除')
+        .onClick(() => {
+          if (!this.previewMode && this.onBatchRemoveFromPlaylist !== undefined) {
+            this.onBatchRemoveFromPlaylist();
+          }
+        })
+      }
+
+      if (this.isFavoritesPage) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          this.DockActionLabel($r('sys.symbol.trash'), '取消收藏', WhaleTheme.ACCENT_ROSE)
+        }
+        .layoutWeight(1)
+        .height(46)
+        .backgroundColor(Color.Transparent)
+        .borderRadius(23)
+        .opacity(this.selectedCount > 0 ? 1 : 0.4)
+        .enabled(this.selectedCount > 0)
+        .accessibilityText('批量取消收藏')
+        .onClick(() => {
+          if (!this.previewMode && this.onBatchUnfavorite !== undefined) {
+            this.onBatchUnfavorite();
+          }
+        })
+      }
     }
     .width('100%')
     .constraintSize({ maxWidth: 364 })
     .height(WhaleTheme.TABBAR_HEIGHT)
+    .padding({ left: 8, right: 8 })
     .borderRadius(28)
+    .backgroundColor(Color.Transparent)
+    .backgroundEffect(
+      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('multiSelectBar', this.isDarkMode) : undefined
+    )
+    .border(this.materialRev >= 0 ? WhaleTheme.createComponentBorder('multiSelectBar', this.isDarkMode) : undefined)
     .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('multiSelectBar', this.isDarkMode) : undefined)
     .margin(
       this.previewMode

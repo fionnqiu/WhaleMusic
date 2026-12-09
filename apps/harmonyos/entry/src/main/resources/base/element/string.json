@@ -23,6 +23,62 @@
     {
       "name": "perm_wifi_reason",
       "value": "用于获取本机局域网 IP 以支持同 Wi-Fi 设备直连同步"
+    },
+    {
+      "name": "tab_home",
+      "value": "首页"
+    },
+    {
+      "name": "tab_mine",
+      "value": "我的"
+    },
+    {
+      "name": "section_recommended_sheets",
+      "value": "推荐歌单"
+    },
+    {
+      "name": "section_hot_tracks",
+      "value": "热门歌曲"
+    },
+    {
+      "name": "section_cloud_sheets",
+      "value": "云端歌单"
+    },
+    {
+      "name": "section_custom_playlists",
+      "value": "自定义歌单"
+    },
+    {
+      "name": "action_play_all",
+      "value": "播放全部"
+    },
+    {
+      "name": "action_refresh",
+      "value": "刷新"
+    },
+    {
+      "name": "action_cancel",
+      "value": "取消"
+    },
+    {
+      "name": "search_placeholder",
+      "value": "搜索歌曲、歌手、专辑或歌单"
+    },
+    {
+      "name": "empty_no_lyrics",
+      "value": "当前歌曲暂无同步歌词"
+    },
+    {
+      "name": "empty_queue",
+      "value": "当前播放队列为空"
+    },
+    {
+      "name": "empty_local_audio",
+      "value": "暂无本地音频"
+    },
+    {
+      "name": "empty_downloads",
+      "value": "暂无下载任务"
     }
   ]
 }

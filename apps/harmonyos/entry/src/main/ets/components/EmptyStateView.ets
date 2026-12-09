@@ -26,6 +26,7 @@ export struct EmptyStateView {
       .backgroundColor(WhaleTheme.ACCENT_SOFT)
       .borderRadius(WhaleTheme.RADIUS_MD)
       .clipShape(SmoothCorner.createClipShape(64, 64, WhaleTheme.RADIUS_MD))
+      .accessibilityLevel('no')
 
       Text(this.title)
         .fontSize(WhaleTheme.SUBTITLE_M)
@@ -50,8 +51,8 @@ export struct EmptyStateView {
               .padding({ left: 26, right: 26 })
               .fontSize(WhaleTheme.BODY_M)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-              .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+              .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
+              .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
               .borderRadius(WhaleTheme.RADIUS_LG)
               .onClick(() => {
                 if (this.onAction !== undefined) {

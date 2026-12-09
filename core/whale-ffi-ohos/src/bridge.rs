@@ -40,12 +40,14 @@ fn get_engine() -> Result<Arc<WhaleEngine>, String> {
     })
 }
 
-pub fn init_engine(data_dir: &str) -> Result<String, String> {
+pub fn init_engine(data_dir: &str, secret_key_hex: Option<String>) -> Result<String, String> {
     if let Some(existing) = ENGINE.get() {
         return Ok(existing.version().to_string());
     }
     let _guard = runtime().enter();
-    let engine = WhaleEngine::new(EngineConfig::with_data_dir(data_dir)).map_err(err_to_string)?;
+    let mut cfg = EngineConfig::with_data_dir(data_dir);
+    cfg.secret_key_hex = secret_key_hex;
+    let engine = WhaleEngine::new(cfg).map_err(err_to_string)?;
     let ver = engine.version().to_string();
     let _ = ENGINE.set(Arc::new(engine));
     Ok(ver)
@@ -402,6 +404,20 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             to_json(eng.scan_local_directory(&dir).map_err(err_to_string)?)
         }
         "listLocalTracks" => to_json(eng.list_local_tracks().map_err(err_to_string)?),
+        "getTrack" => {
+            let uid = str_field(&val, "trackUid")?;
+            to_json(eng.get_track(&uid).map_err(err_to_string)?)
+        }
+        "removeLocalTrack" => {
+            let file_path = str_field(&val, "filePath")?;
+            let delete_file = val
+                .get("deleteFile")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            eng.remove_local_track(&file_path, delete_file)
+                .map_err(err_to_string)?;
+            Ok("true".to_string())
+        }
         "enqueueDownload" => {
             let tracks: Vec<Track> = serde_json::from_value(
                 val.get("tracks").cloned().ok_or("missing tracks")?,
@@ -432,6 +448,17 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
         "cancelDownload" => {
             let id = str_field(&val, "taskId")?;
             eng.cancel_download(&id).await.map_err(err_to_string)?;
+            Ok("true".to_string())
+        }
+        "deleteDownloadTask" => {
+            let id = str_field(&val, "taskId")?;
+            let delete_file = val
+                .get("deleteFile")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            eng.delete_download_task(&id, delete_file)
+                .await
+                .map_err(err_to_string)?;
             Ok("true".to_string())
         }
         "listDownloads" => to_json(eng.list_downloads().map_err(err_to_string)?),

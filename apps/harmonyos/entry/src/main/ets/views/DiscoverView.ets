@@ -4,9 +4,9 @@ import { WhaleTheme } from '../theme/WhaleTheme';
 import { AppBreakpoint } from '../entryability/EntryAbility';
 import { SheetNavParam } from '../components/SheetDetailView';
 import { SettingsNavParam } from './SettingsView';
-import { TrackRow } from '../components/TrackRow';
-import { G2Artwork, G2Card, G2ClipBox } from '../components/G2Container';
-import { SmoothCorner } from '../theme/SmoothCorner';
+import { ReactiveTrackRow, TrackListDataSource, TrackListEntry } from '../components/TrackListDataSource';
+import { MusicSheetDataSource } from '../components/SheetDataSource';
+import { G2Artwork, G2Card } from '../components/G2Container';
 import { EmptyStateView } from '../components/EmptyStateView';
 import { WhaleStore } from '../state/WhaleStore';
 
@@ -14,7 +14,7 @@ import { WhaleStore } from '../state/WhaleStore';
  * 首页（HarmonyOS 7 沉浸光感 + G2 连续圆角重设计）：
  * - 顶部支持原生 `Refresh` 下拉刷新（仅刷新推荐歌单与热门歌曲），移除推荐歌单右侧手动刷新按钮；
  * - 热门歌曲采用固定分页增量推荐（默认 30 首，滑到底部继续上滑每次追加 30 首并跨批次去重）；
- * - 推荐歌单区改为横向编辑式等高 G2 卡片流，全源热门歌曲收纳于雪域灰层级 `G2Card`（宽屏自动双列）。
+ * - 主体采用单一 `List` + `ListItemGroup` + `LazyForEach` 虚拟化承载，推荐歌单区同步使用 `LazyForEach`。
  */
 @Component
 export struct DiscoverView {
@@ -23,8 +23,11 @@ export struct DiscoverView {
   /** 单次向 Rust 内核预抽样的候选曲池规模，兼顾首次 30 首即时展示与多次上滑续载低延迟 */
   private readonly HOT_TRACK_FETCH_BATCH: number = 120;
 
+  scroller: ListScroller = new ListScroller();
+
   @StorageProp('wm_plugins') @Watch('onPluginsUpdated') plugins: PluginMeta[] = [];
-  @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
+  @StorageProp('wm_currentTrack') @Watch('onCurrentTrackChanged') currentTrack: Track | null = null;
+  @StorageProp('wm_favoriteUids') @Watch('onFavoriteUidsChanged') favoriteUids: string[] = [];
   @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
   @StorageProp('topSafeVp') topSafeVp: number = 36;
   @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
@@ -41,7 +44,10 @@ export struct DiscoverView {
   @State private loadedPluginSignature: string = '';
   @State private skeletonDim: boolean = false;
 
-  private scroller: Scroller = new Scroller();
+  private sheetDataSource: MusicSheetDataSource = new MusicSheetDataSource();
+  private trackDataSource: TrackListDataSource = new TrackListDataSource();
+  private lastCurrentUid: string = '';
+  private lastFavoriteSet: Set<string> = new Set();
   private pendingTrackPool: Track[] = [];
   private shownTrackKeys: Set<string> = new Set<string>();
   private lastLoadMoreMs: number = 0;
@@ -61,19 +67,17 @@ export struct DiscoverView {
     Column({ space: WhaleTheme.GAP_CARD }) {
       // 推荐歌单骨架区
       Column({ space: WhaleTheme.GAP_MD }) {
-        Row() {
-          Row()
-            .width(88)
-            .height(20)
-            .borderRadius(6)
-            .backgroundColor(WhaleTheme.SURFACE_ELEVATED)
-        }
-        .width('100%')
-        .height(26)
-        .padding({
-          left: WhaleTheme.pageMargin(this.breakpoint),
-          right: WhaleTheme.pageMargin(this.breakpoint)
-        })
+        Row()
+          .width(88)
+          .height(20)
+          .borderRadius(6)
+          .backgroundColor(WhaleTheme.SURFACE_ELEVATED)
+          .margin({
+            left: WhaleTheme.pageMargin(this.breakpoint),
+            right: WhaleTheme.pageMargin(this.breakpoint),
+            top: 3,
+            bottom: 3
+          })
 
         Row({ space: WhaleTheme.GAP_CARD }) {
           ForEach([0, 1, 2], (idx: number) => {
@@ -221,6 +225,48 @@ export struct DiscoverView {
     return this.breakpoint === 'sm' ? 140 : 160;
   }
 
+  onCurrentTrackChanged(): void {
+    const nextUid = this.currentTrack?.uid ?? '';
+    if (nextUid === this.lastCurrentUid) {
+      return;
+    }
+    const entries = this.trackDataSource.getAll();
+    for (let i = 0; i < entries.length; i++) {
+      const uid = entries[i].track.uid;
+      if (uid === this.lastCurrentUid) {
+        entries[i].isActive = false;
+      } else if (uid === nextUid) {
+        entries[i].isActive = true;
+      }
+    }
+    this.lastCurrentUid = nextUid;
+  }
+
+  onFavoriteUidsChanged(): void {
+    const nextSet = new Set(this.favoriteUids);
+    const entries = this.trackDataSource.getAll();
+    for (let i = 0; i < entries.length; i++) {
+      const uid = entries[i].track.uid;
+      const wasFav = this.lastFavoriteSet.has(uid);
+      const isFav = nextSet.has(uid);
+      if (wasFav !== isFav) {
+        entries[i].isFavorite = isFav;
+      }
+    }
+    this.lastFavoriteSet = nextSet;
+  }
+
+  private rebuildTrackDataSource(): void {
+    const curUid = this.currentTrack?.uid ?? '';
+    this.lastCurrentUid = curUid;
+    const favSet = new Set(this.favoriteUids);
+    this.lastFavoriteSet = favSet;
+    const entries = this.feedTracks.map((t: Track, idx: number) =>
+      new TrackListEntry(t, t.uid === curUid, false, false, idx < this.feedTracks.length - 1, favSet.has(t.uid))
+    );
+    this.trackDataSource.replaceAll(entries);
+  }
+
   private isCurrent(track: Track): boolean {
     return this.currentTrack !== null && this.currentTrack.uid === track.uid;
   }
@@ -254,6 +300,8 @@ export struct DiscoverView {
     if (enabled.length === 0) {
       this.feedTracks = [];
       this.feedSheets = [];
+      this.sheetDataSource.replaceAll([]);
+      this.trackDataSource.replaceAll([]);
       this.pendingTrackPool = [];
       this.shownTrackKeys.clear();
       this.hasMoreTracks = false;
@@ -283,6 +331,8 @@ export struct DiscoverView {
       }
       this.feedTracks = initialSlice;
       this.feedSheets = feed.sheets;
+      this.sheetDataSource.replaceAll(feed.sheets);
+      this.rebuildTrackDataSource();
       this.hasMoreTracks = deduped.length > 0;
     } catch (err) {
       WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
@@ -359,6 +409,7 @@ export struct DiscoverView {
 
       if (nextBatch.length > 0) {
         this.feedTracks = this.feedTracks.concat(nextBatch);
+        this.rebuildTrackDataSource();
       } else {
         this.hasMoreTracks = false;
       }
@@ -450,14 +501,12 @@ export struct DiscoverView {
       } else {
         Stack({ alignContent: Alignment.Top }) {
           Refresh({ refreshing: $$this.isRefreshing, builder: this.EmptyRefreshBuilder() }) {
-            Scroll(this.scroller) {
-              // HdsNavigation 开启了顶部 ignoreLayoutSafeArea，Scroll 起点为屏幕顶边 y=0；
-              // 统一避让状态栏 + 56vp 标题栏 + 与「我的」完全一致的 8vp 间距 A，零重叠。
-              Column({ space: WhaleTheme.GAP_CARD }) {
-                // 1. 推荐歌单（横向编辑式等高 G2 封面卡片流；已移除右侧刷新按钮，改由顶部下拉统一刷新）
+            List({ scroller: this.scroller }) {
+              // 1. 推荐歌单（横向 LazyForEach 封面卡片流）
+              ListItem() {
                 Column({ space: WhaleTheme.GAP_MD }) {
                   Row() {
-                    Text('推荐歌单')
+                    Text($r('app.string.section_recommended_sheets'))
                       .fontSize(WhaleTheme.SUBTITLE_L)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(WhaleTheme.TEXT_PRIMARY)
@@ -484,7 +533,7 @@ export struct DiscoverView {
                     })
                   } else {
                     List({ space: WhaleTheme.GAP_CARD }) {
-                      ForEach(this.feedSheets, (sheet: MusicSheet) => {
+                      LazyForEach(this.sheetDataSource, (sheet: MusicSheet) => {
                         ListItem() {
                           G2Card({
                             radius: WhaleTheme.RADIUS_MD,
@@ -499,143 +548,136 @@ export struct DiscoverView {
                           }
                         }
                         .width(this.sheetCardSize() + 16)
+                        .accessibilityGroup(true)
+                        .accessibilityText(sheet.title)
                       }, (sheet: MusicSheet) => `${sheet.plugin_id}_${sheet.raw_id}`)
                     }
                     .listDirection(Axis.Horizontal)
                     .width('100%')
                     .height(this.sheetCardSize() + 62)
+                    .cachedCount(3)
                     .contentStartOffset(WhaleTheme.pageMargin(this.breakpoint))
                     .contentEndOffset(WhaleTheme.pageMargin(this.breakpoint))
                     .scrollBar(BarState.Off)
                     .edgeEffect(EdgeEffect.Spring)
                   }
                 }
+                .width('100%')
+                .margin({ bottom: WhaleTheme.GAP_CARD })
+              }
 
-                // 2. 热门歌曲（G2 卡片容器 + 默认 30 首 & 滑到底部上滑每批续载 30 首）
-                Column({ space: WhaleTheme.GAP_MD }) {
-                  SubHeader({
-                    primaryTitle: '热门歌曲',
-                    operationType: OperationType.BUTTON,
-                    operationItem: this.feedTracks.length > 0
-                      ? [
-                          {
-                            value: '播放全部',
-                            action: () => {
-                              if (this.feedTracks.length > 0) {
-                                this.playFromFeed(this.feedTracks[0]);
-                              }
+              // 2. 热门歌曲标题栏
+              ListItem() {
+                SubHeader({
+                  primaryTitle: $r('app.string.section_hot_tracks'),
+                  operationType: OperationType.BUTTON,
+                  operationItem: this.feedTracks.length > 0
+                    ? [
+                        {
+                          value: $r('app.string.action_play_all'),
+                          action: () => {
+                            if (this.feedTracks.length > 0) {
+                              this.playFromFeed(this.feedTracks[0]);
                             }
                           }
-                        ]
-                      : []
-                  })
-
-                  if (!this.loading && this.feedTracks.length === 0) {
-                    Column() {
-                      G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 24 }) {
-                        Text('暂无榜单歌曲')
-                          .fontSize(WhaleTheme.BODY_M)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(WhaleTheme.TEXT_SECONDARY)
-                      }
-                    }
-                    .padding({
-                      left: WhaleTheme.pageMargin(this.breakpoint),
-                      right: WhaleTheme.pageMargin(this.breakpoint)
-                    })
-                  } else {
-                    Column() {
-                      G2Card({
-                        radius: WhaleTheme.RADIUS_MD,
-                        cardPadding: { left: 4, right: 4, top: 6, bottom: 6 }
-                      }) {
-                        if (this.breakpoint === 'sm') {
-                          Column() {
-                            ForEach(this.feedTracks, (track: Track, idx: number) => {
-                              TrackRow({
-                                track: track,
-                                isActive: this.isCurrent(track),
-                                showDivider: idx < this.feedTracks.length - 1,
-                                onPlay: () => {
-                                  this.playFromFeed(track);
-                                }
-                              })
-                            }, (track: Track) => track.uid)
-                          }
-                          .width('100%')
-                        } else {
-                          Grid() {
-                            ForEach(this.feedTracks, (track: Track, idx: number) => {
-                              GridItem() {
-                                TrackRow({
-                                  track: track,
-                                  isActive: this.isCurrent(track),
-                                  showDivider: idx + 2 < this.feedTracks.length,
-                                  onPlay: () => {
-                                    this.playFromFeed(track);
-                                  }
-                                })
-                              }
-                            }, (track: Track) => track.uid)
-                          }
-                          .columnsTemplate('1fr 1fr')
-                          .columnsGap(8)
-                          .width('100%')
                         }
+                      ]
+                    : []
+                })
+              }
+
+              // 3. 热门歌曲虚拟化列表组（ListItemGroup + LazyForEach + ReactiveTrackRow）
+              if (!this.loading && this.feedTracks.length === 0) {
+                ListItem() {
+                  Column() {
+                    G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 24 }) {
+                      Text('暂无榜单歌曲')
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_SECONDARY)
+                    }
+                  }
+                  .padding({
+                    left: WhaleTheme.pageMargin(this.breakpoint),
+                    right: WhaleTheme.pageMargin(this.breakpoint)
+                  })
+                }
+              } else {
+                ListItemGroup() {
+                  LazyForEach(this.trackDataSource, (entry: TrackListEntry, idx: number) => {
+                    ListItem() {
+                      Column() {
+                        ReactiveTrackRow({
+                          entry: entry,
+                          onPlay: () => {
+                            this.playFromFeed(entry.track);
+                          }
+                        })
                       }
+                      .width('100%')
+                      .padding({ left: 4, right: 4 })
+                      .backgroundColor(WhaleTheme.SURFACE_CARD)
+                      .borderRadius({
+                        topLeft: idx === 0 ? WhaleTheme.RADIUS_MD : 0,
+                        topRight: idx === 0 ? WhaleTheme.RADIUS_MD : 0,
+                        bottomLeft: idx === this.feedTracks.length - 1 ? WhaleTheme.RADIUS_MD : 0,
+                        bottomRight: idx === this.feedTracks.length - 1 ? WhaleTheme.RADIUS_MD : 0
+                      })
                     }
                     .padding({
                       left: WhaleTheme.pageMargin(this.breakpoint),
                       right: WhaleTheme.pageMargin(this.breakpoint)
                     })
-
-                    // 触底上滑续载提示脚栏（支持自动触底加载 + 轻触立即续载）
-                    Row({ space: 8 }) {
-                      if (this.loadingMore) {
-                        LoadingProgress()
-                          .width(16)
-                          .height(16)
-                          .color(WhaleTheme.ACCENT_PRIMARY)
-                        Text('正在加载更多热门歌曲…')
-                          .fontSize(WhaleTheme.BODY_S)
-                          .fontColor(WhaleTheme.TEXT_SECONDARY)
-                      } else if (this.hasMoreTracks) {
-                        Text(`上滑加载更多（每次 ${this.HOT_TRACK_PAGE_SIZE} 首）`)
-                          .fontSize(WhaleTheme.BODY_S)
-                          .fontColor(WhaleTheme.TEXT_MUTED)
-                      } else {
-                        Text(`已展示全部 ${this.feedTracks.length} 首热门歌曲`)
-                          .fontSize(WhaleTheme.BODY_S)
-                          .fontColor(WhaleTheme.TEXT_MUTED)
-                      }
-                    }
-                    .width('100%')
-                    .height(40)
-                    .justifyContent(FlexAlign.Center)
-                    .alignItems(VerticalAlign.Center)
-                    .onClick(() => {
-                      if (this.hasMoreTracks && !this.loadingMore) {
-                        this.loadMoreTracks();
-                      }
-                    })
-                  }
+                  }, (entry: TrackListEntry, idx: number) => `${entry.track.uid}#${idx}`)
                 }
 
-                Blank().height(WhaleTheme.tabContentBottomInset(this.bottomSafeVp))
+                // 触底上滑续载提示脚栏
+                ListItem() {
+                  Row({ space: 8 }) {
+                    if (this.loadingMore) {
+                      LoadingProgress()
+                        .width(16)
+                        .height(16)
+                        .color(WhaleTheme.ACCENT_PRIMARY)
+                      Text('正在加载更多热门歌曲…')
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_SECONDARY)
+                    } else if (this.hasMoreTracks) {
+                      Text(`上滑加载更多（每次 ${this.HOT_TRACK_PAGE_SIZE} 首）`)
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_MUTED)
+                    } else {
+                      Text(`已展示全部 ${this.feedTracks.length} 首热门歌曲`)
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_MUTED)
+                    }
+                  }
+                  .width('100%')
+                  .height(40)
+                  .margin({ top: 6 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                  .accessibilityGroup(true)
+                  .onClick(() => {
+                    if (this.hasMoreTracks && !this.loadingMore) {
+                      this.loadMoreTracks();
+                    }
+                  })
+                }
               }
-              .width('100%')
-              // 与「我的」严格统一：状态栏 + 56vp HdsTitleBar + 8vp 间距 A
-              .padding({ top: Math.max(0, this.topSafeVp) + WhaleTheme.TITLEBAR_HEIGHT + 8 })
+
+              ListItem() {
+                Column().height(WhaleTheme.tabContentBottomInset(this.bottomSafeVp))
+              }
             }
             .width('100%')
             .height('100%')
-            .align(Alignment.TopStart)
+            .cachedCount(6)
+            .contentStartOffset(Math.max(0, this.topSafeVp) + WhaleTheme.TITLEBAR_HEIGHT + 8)
             .scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring)
-            .onScrollEdge((edge: Edge) => {
-              if (edge === Edge.Bottom) {
-                this.loadMoreTracks();
-              }
+            .onReachEnd(() => {
+              this.loadMoreTracks();
             })
           }
           .width('100%')
@@ -698,7 +740,7 @@ export struct DiscoverView {
             .borderRadius(17)
             .backgroundColor(WhaleTheme.SURFACE_CARD)
             .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
-            .shadow({ radius: 12, color: '#14000000', offsetY: 4 })
+            .shadow({ radius: 12, color: WhaleTheme.REFRESH_SHADOW, offsetY: 4 })
             .margin({ top: Math.max(0, this.topSafeVp) + WhaleTheme.TITLEBAR_HEIGHT + 12 })
             .opacity(this.isRefreshing ? 1 : Math.min(1, Math.max(0, (this.pullOffset - 6) / 34)))
             .translate({

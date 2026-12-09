@@ -6,7 +6,11 @@ use crate::models::{
     SyncSettingRecord, SyncSnapshot, Track,
 };
 use crate::platforms::{canonical_platform_id, is_builtin_platform};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
 use chrono::Utc;
+use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -14,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use whale_plugin_runtime::{looks_like_lx_source, RawUserVariableSpec};
 
 const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const ENC_USER_VARS_PREFIX: &str = "enc:v1:";
 
 #[derive(Debug, Clone)]
 pub struct StoredPlugin {
@@ -42,33 +47,169 @@ pub struct MergeCounts {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    /// Optional 256-bit AES-GCM key for encrypting sensitive `user_vars_json` (cookies/tokens) at rest.
+    user_vars_cipher_key: Option<[u8; 32]>,
 }
 
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WhaleError> {
+        Self::open_with_secret_key(path, None)
+    }
+
+    /// Opens the SQLite database and optionally enables AES-256-GCM encryption for `user_vars_json`.
+    pub fn open_with_secret_key<P: AsRef<Path>>(
+        path: P,
+        secret_key_hex: Option<&str>,
+    ) -> Result<Self, WhaleError> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| WhaleError::StorageError(format!("create db dir failed: {e}")))?;
             }
         }
+        let cipher_key = Self::parse_secret_key_hex(secret_key_hex)?;
         let conn = Connection::open(path)
             .map_err(|e| WhaleError::StorageError(format!("open sqlite failed: {e}")))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            user_vars_cipher_key: cipher_key,
+        };
+        db.init_schema()?;
+        db.migrate_plaintext_user_vars()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, WhaleError> {
+        Self::open_in_memory_with_secret_key(None)
+    }
+
+    pub fn open_in_memory_with_secret_key(
+        secret_key_hex: Option<&str>,
+    ) -> Result<Self, WhaleError> {
+        let cipher_key = Self::parse_secret_key_hex(secret_key_hex)?;
+        let conn = Connection::open_in_memory()
+            .map_err(|e| WhaleError::StorageError(format!("open in-memory sqlite failed: {e}")))?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            user_vars_cipher_key: cipher_key,
         };
         db.init_schema()?;
         Ok(db)
     }
 
-    pub fn open_in_memory() -> Result<Self, WhaleError> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| WhaleError::StorageError(format!("open in-memory sqlite failed: {e}")))?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+    fn parse_secret_key_hex(secret_key_hex: Option<&str>) -> Result<Option<[u8; 32]>, WhaleError> {
+        let Some(raw) = secret_key_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
         };
-        db.init_schema()?;
-        Ok(db)
+        let bytes = hex::decode(raw)
+            .map_err(|e| WhaleError::StorageError(format!("invalid secret_key_hex: {e}")))?;
+        if bytes.len() != 32 {
+            return Err(WhaleError::StorageError(format!(
+                "secret_key_hex must decode to 32 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        Ok(Some(key))
+    }
+
+    fn encode_user_vars_with_key(
+        key: Option<&[u8; 32]>,
+        vars: &HashMap<String, String>,
+    ) -> Result<String, WhaleError> {
+        let plain =
+            serde_json::to_string(vars).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        if vars.is_empty() {
+            return Ok(plain);
+        }
+        let Some(key_bytes) = key else {
+            return Ok(plain);
+        };
+        let cipher = Aes256Gcm::new_from_slice(key_bytes)
+            .map_err(|e| WhaleError::StorageError(format!("cipher init failed: {e}")))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(nonce, plain.as_bytes())
+            .map_err(|e| WhaleError::StorageError(format!("encrypt user_vars failed: {e}")))?;
+        let mut combined = Vec::with_capacity(12 + ciphertext.len());
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&ciphertext);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&combined);
+        Ok(format!("{ENC_USER_VARS_PREFIX}{encoded}"))
+    }
+
+    fn decode_user_vars_with_key(key: Option<&[u8; 32]>, raw: &str) -> HashMap<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return HashMap::new();
+        }
+        if let Some(payload) = trimmed.strip_prefix(ENC_USER_VARS_PREFIX) {
+            let Some(key_bytes) = key else {
+                return HashMap::new();
+            };
+            let Ok(combined) = base64::engine::general_purpose::STANDARD.decode(payload) else {
+                return HashMap::new();
+            };
+            if combined.len() <= 12 {
+                return HashMap::new();
+            }
+            let (nonce_bytes, ciphertext) = combined.split_at(12);
+            let Ok(cipher) = Aes256Gcm::new_from_slice(key_bytes) else {
+                return HashMap::new();
+            };
+            let Ok(plain) = cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) else {
+                return HashMap::new();
+            };
+            return serde_json::from_slice(&plain).unwrap_or_default();
+        }
+        serde_json::from_str(trimmed).unwrap_or_default()
+    }
+
+    fn encode_user_vars(&self, vars: &HashMap<String, String>) -> Result<String, WhaleError> {
+        Self::encode_user_vars_with_key(self.user_vars_cipher_key.as_ref(), vars)
+    }
+
+    /// Re-encrypts any legacy non-empty plaintext `user_vars_json` rows in place when a key is active.
+    fn migrate_plaintext_user_vars(&self) -> Result<(), WhaleError> {
+        let Some(key) = self.user_vars_cipher_key else {
+            return Ok(());
+        };
+        let conn = self.lock_conn()?;
+        let mut to_migrate: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, user_vars_json FROM plugins")
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            for row in rows {
+                let (id, raw) = row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "{}"
+                    && !trimmed.starts_with(ENC_USER_VARS_PREFIX)
+                {
+                    let parsed: HashMap<String, String> =
+                        serde_json::from_str(trimmed).unwrap_or_default();
+                    if !parsed.is_empty() {
+                        let enc = Self::encode_user_vars_with_key(Some(&key), &parsed)?;
+                        to_migrate.push((id, enc));
+                    }
+                }
+            }
+        }
+        for (id, enc) in to_migrate {
+            conn.execute(
+                "UPDATE plugins SET user_vars_json = ?2 WHERE id = ?1",
+                params![id, enc],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn init_schema(&self) -> Result<(), WhaleError> {
@@ -180,7 +321,7 @@ impl Database {
         .map_err(|e| WhaleError::StorageError(format!("schema init failed: {e}")))?;
 
         Self::ensure_plugins_priority_column(&conn)?;
-        Self::migrate_legacy_musicfree_to_lx(&conn)?;
+        self.migrate_legacy_musicfree_to_lx(&conn)?;
         Ok(())
     }
 
@@ -207,7 +348,7 @@ impl Database {
     /// `builtin_qq` tracks, favorites, playlists, history, downloads) onto
     /// canonical LX platform ids (`wy` / `tx`), and soft-deletes legacy
     /// MusicFree JS plugins and subscriptions. Idempotent across restarts.
-    fn migrate_legacy_musicfree_to_lx(conn: &Connection) -> Result<(), WhaleError> {
+    fn migrate_legacy_musicfree_to_lx(&self, conn: &Connection) -> Result<(), WhaleError> {
         let now = Utc::now().timestamp_millis();
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| WhaleError::StorageError(format!("migration begin failed: {e}")))?;
@@ -219,7 +360,7 @@ impl Database {
                     .query_row(
                         "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1",
                         params![old_id],
-                        Self::map_stored_plugin,
+                        |r| Self::map_stored_plugin_with_key(r, self.user_vars_cipher_key.as_ref()),
                     )
                     .optional()
                     .map_err(|e| WhaleError::StorageError(e.to_string()))?;
@@ -240,8 +381,11 @@ impl Database {
                             new_rec.enabled = old_plugin.enabled;
                             new_rec.user_vars = old_plugin.user_vars;
                             new_rec.deleted_at = old_plugin.deleted_at;
-                            let vars_json = serde_json::to_string(&new_rec.user_vars)
-                                .unwrap_or_else(|_| "{}".to_string());
+                            let vars_json = Self::encode_user_vars_with_key(
+                                self.user_vars_cipher_key.as_ref(),
+                                &new_rec.user_vars,
+                            )
+                            .unwrap_or_else(|_| "{}".to_string());
                             conn.execute(
                                 r#"
                                 INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
@@ -463,8 +607,7 @@ impl Database {
 
     pub fn upsert_plugin(&self, plugin: &StoredPlugin) -> Result<(), WhaleError> {
         let conn = self.lock_conn()?;
-        let user_vars_json = serde_json::to_string(&plugin.user_vars)
-            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let user_vars_json = self.encode_user_vars(&plugin.user_vars)?;
         conn.execute(
             r#"
             INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
@@ -505,7 +648,7 @@ impl Database {
             .query_row(
                 "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                Self::map_stored_plugin,
+                |r| Self::map_stored_plugin_with_key(r, self.user_vars_cipher_key.as_ref()),
             )
             .optional()
             .map_err(|e| WhaleError::StorageError(format!("get_plugin failed: {e}")))?;
@@ -523,7 +666,9 @@ impl Database {
             .prepare(sql)
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let rows = stmt
-            .query_map([], Self::map_stored_plugin)
+            .query_map([], |r| {
+                Self::map_stored_plugin_with_key(r, self.user_vars_cipher_key.as_ref())
+            })
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let mut out = Vec::new();
         for item in rows {
@@ -595,8 +740,7 @@ impl Database {
     ) -> Result<(), WhaleError> {
         let conn = self.lock_conn()?;
         let now = Utc::now().timestamp_millis();
-        let vars_json =
-            serde_json::to_string(vars).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let vars_json = self.encode_user_vars(vars)?;
         let changed = conn
             .execute(
                 "UPDATE plugins SET user_vars_json = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
@@ -631,7 +775,7 @@ impl Database {
             .query_row(
                 "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1",
                 params![id],
-                Self::map_stored_plugin,
+                |r| Self::map_stored_plugin_with_key(r, self.user_vars_cipher_key.as_ref()),
             )
             .optional()
             .map_err(|e| WhaleError::StorageError(format!("get_plugin_any_state failed: {e}")))?;
@@ -648,10 +792,12 @@ impl Database {
             .collect()
     }
 
-    fn map_stored_plugin(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPlugin> {
+    fn map_stored_plugin_with_key(
+        row: &rusqlite::Row<'_>,
+        key: Option<&[u8; 32]>,
+    ) -> rusqlite::Result<StoredPlugin> {
         let vars_str: String = row.get(6)?;
-        let user_vars: HashMap<String, String> =
-            serde_json::from_str(&vars_str).unwrap_or_default();
+        let user_vars = Self::decode_user_vars_with_key(key, &vars_str);
         let enabled_i: i64 = row.get(5)?;
         Ok(StoredPlugin {
             id: row.get(0)?,
@@ -1762,6 +1908,14 @@ impl Database {
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             let rows = stmt
                 .query_map(params![cutoff], |r| {
+                    let raw_vars: String = r.get(6)?;
+                    // 同步快照/备份导出保持标准 JSON，确保跨设备（macOS ↔ HarmonyOS）与加密备份通用互通
+                    let decoded_vars = Self::decode_user_vars_with_key(
+                        self.user_vars_cipher_key.as_ref(),
+                        &raw_vars,
+                    );
+                    let plain_vars_json =
+                        serde_json::to_string(&decoded_vars).unwrap_or_else(|_| "{}".to_string());
                     Ok(SyncPluginRecord {
                         id: r.get(0)?,
                         name: r.get(1)?,
@@ -1769,7 +1923,7 @@ impl Database {
                         src_url: r.get(3)?,
                         code: r.get(4)?,
                         enabled: r.get::<_, i64>(5)? != 0,
-                        user_vars_json: r.get(6)?,
+                        user_vars_json: plain_vars_json,
                         meta_json: r.get(7)?,
                         priority: r.get(8)?,
                         updated_at: r.get(9)?,
@@ -1970,6 +2124,11 @@ impl Database {
                     rp.meta_json.clone()
                 };
                 let effective_code = if is_builtin { String::new() } else { rp.code.clone() };
+                let decoded_remote_vars = Self::decode_user_vars_with_key(
+                    self.user_vars_cipher_key.as_ref(),
+                    &rp.user_vars_json,
+                );
+                let stored_vars_json = self.encode_user_vars(&decoded_remote_vars)?;
                 tx.execute(
                     r#"
                     INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
@@ -1993,7 +2152,7 @@ impl Database {
                         rp.src_url,
                         effective_code,
                         if rp.enabled { 1i64 } else { 0i64 },
-                        rp.user_vars_json,
+                        stored_vars_json,
                         effective_meta,
                         rp.priority,
                         rp.updated_at,
@@ -2234,5 +2393,50 @@ mod tests {
         // Re-adding soft-deleted favorite restores it cleanly.
         assert_eq!(db.add_favorites_batch(&[t1.clone()]).unwrap(), 1);
         assert_eq!(db.list_favorites().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn user_vars_encrypted_at_rest_and_migrated_on_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("encrypted.db");
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. Simulate legacy plaintext DB without key.
+        {
+            let legacy_db = Database::open(&db_path).expect("open legacy db");
+            legacy_db
+                .upsert_plugin(&StoredPlugin {
+                    id: "wy".to_string(),
+                    name: "NetEase".to_string(),
+                    version: "1.0.0".to_string(),
+                    src_url: None,
+                    code: String::new(),
+                    enabled: true,
+                    user_vars: HashMap::from([("cookie".to_string(), "MUSIC_U=secret_token_123".to_string())]),
+                    meta_json: "{}".to_string(),
+                    priority: 1,
+                    updated_at: 1,
+                    deleted_at: None,
+                })
+                .expect("upsert legacy plugin");
+        }
+
+        // 2. Reopen with encryption key; plaintext row should migrate in place.
+        {
+            let enc_db = Database::open_with_secret_key(&db_path, Some(key_hex)).expect("open encrypted db");
+            let loaded = enc_db.get_plugin("wy").expect("get").expect("present");
+            assert_eq!(
+                loaded.user_vars.get("cookie").map(String::as_str),
+                Some("MUSIC_U=secret_token_123")
+            );
+
+            // Verify raw column in SQLite does not contain plaintext cookie.
+            let conn = enc_db.lock_conn().expect("lock");
+            let raw_col: String = conn
+                .query_row("SELECT user_vars_json FROM plugins WHERE id = 'wy'", [], |r| r.get(0))
+                .expect("query raw");
+            assert!(raw_col.starts_with(ENC_USER_VARS_PREFIX));
+            assert!(!raw_col.contains("secret_token_123"));
+        }
     }
 }

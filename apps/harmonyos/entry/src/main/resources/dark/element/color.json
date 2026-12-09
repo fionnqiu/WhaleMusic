@@ -99,6 +99,38 @@
     {
       "name": "tabbar_mask",
       "value": "#99000000"
+    },
+    {
+      "name": "accent_cyan",
+      "value": "#38BDF8"
+    },
+    {
+      "name": "accent_emerald",
+      "value": "#34D399"
+    },
+    {
+      "name": "accent_rose",
+      "value": "#FB7185"
+    },
+    {
+      "name": "accent_amber",
+      "value": "#FBBF24"
+    },
+    {
+      "name": "button_primary_bg",
+      "value": "#0A5CE6"
+    },
+    {
+      "name": "button_primary_fg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "track_selected_border",
+      "value": "#473B9EFF"
+    },
+    {
+      "name": "refresh_shadow",
+      "value": "#52000000"
     }
   ]
 }

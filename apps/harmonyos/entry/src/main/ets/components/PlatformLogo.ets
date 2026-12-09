@@ -1,11 +1,6 @@
 import { SmoothCorner } from '../theme/SmoothCorner';
 import { WhaleTheme } from '../theme/WhaleTheme';
 
-/**
- * 内置音乐平台应用 Logo 映射与统一图标组件：
- * 用真实应用图标（QQ 音乐、网易云音乐、酷狗音乐、酷我音乐）替代长文本名称，缩短列表与栏位间距。
- * 当尺寸 ≥ 20vp 时采用 G2 曲率连续平滑圆角 PathShape，小尺寸图标沿用圆角裁切以保持边缘锐利。
- */
 export function isBuiltinPlatformId(id: string): boolean {
   const lower = id.trim().toLowerCase();
   return lower === 'tx' || lower === 'wy' || lower === 'kg' || lower === 'kw'
@@ -48,6 +43,27 @@ export function platformIconCharacter(id: string): string {
   }
 }
 
+export function platformDisplayName(id: string): string {
+  switch (id.trim().toLowerCase()) {
+    case 'tx':
+    case 'builtin_qq':
+    case 'qq':
+      return 'QQ音乐';
+    case 'wy':
+    case 'builtin_netease':
+    case 'netease':
+      return '网易云音乐';
+    case 'kg':
+    case 'kugou':
+      return '酷狗音乐';
+    case 'kw':
+    case 'kuwo':
+      return '酷我音乐';
+    default:
+      return id;
+  }
+}
+
 @Component
 export struct PlatformLogo {
   @Prop platformId: string = '';
@@ -59,6 +75,14 @@ export struct PlatformLogo {
     return this.radius >= 0 ? this.radius : Math.max(WhaleTheme.RADIUS_XS, Math.round(this.logoSize * 0.225));
   }
 
+  private resolvedClipShape() {
+    // 小于 20vp 的紧凑角标直接沿用原生 borderRadius，避免不必要 PathShape 开销
+    if (this.logoSize < 20) {
+      return undefined;
+    }
+    return SmoothCorner.createClipShape(this.logoSize, this.logoSize, this.resolvedRadius());
+  }
+
   build() {
     if (platformLogoResource(this.platformId) !== null) {
       Image(platformLogoResource(this.platformId) as Resource)
@@ -66,21 +90,24 @@ export struct PlatformLogo {
         .height(this.logoSize)
         .borderRadius(this.resolvedRadius())
         .objectFit(ImageFit.Cover)
-        .clip(true)
-        .clipShape(SmoothCorner.createClipShape(this.logoSize, this.logoSize, this.resolvedRadius()))
+        .interpolation(ImageInterpolation.Medium)
+        .clip(this.logoSize < 20)
+        .clipShape(this.resolvedClipShape())
+        .accessibilityText(platformDisplayName(this.platformId))
     } else {
       Column() {
         Text(platformIconCharacter(this.platformId))
           .fontSize(Math.max(10, Math.round(this.logoSize * 0.55)))
           .fontWeight(FontWeight.Bold)
-          .fontColor('#FFFFFF')
+          .fontColor(WhaleTheme.BUTTON_PRIMARY_FG)
       }
       .width(this.logoSize)
       .height(this.logoSize)
       .borderRadius(this.resolvedRadius())
       .justifyContent(FlexAlign.Center)
-      .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
-      .clipShape(SmoothCorner.createClipShape(this.logoSize, this.logoSize, this.resolvedRadius()))
+      .backgroundColor(WhaleTheme.BUTTON_PRIMARY_BG)
+      .clipShape(this.resolvedClipShape())
+      .accessibilityText(platformDisplayName(this.platformId))
     }
   }
 }

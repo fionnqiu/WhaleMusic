@@ -41,6 +41,8 @@ pub struct EngineConfig {
     pub register_builtins: bool,
     /// Whether the 17 bundled `pdone/lx-music-source` scripts are registered on start-up.
     pub register_builtin_lx_sources: bool,
+    /// Optional 32-byte hex key used to encrypt sensitive plugin `user_vars_json` (e.g. cookies) at rest.
+    pub secret_key_hex: Option<String>,
 }
 
 impl EngineConfig {
@@ -53,6 +55,7 @@ impl EngineConfig {
             runtime_config: RuntimeConfig::default(),
             register_builtins: true,
             register_builtin_lx_sources: true,
+            secret_key_hex: None,
         }
     }
 }
@@ -86,7 +89,7 @@ impl WhaleEngine {
         config: EngineConfig,
         custom_platforms: Option<PlatformRegistry>,
     ) -> Result<Self, WhaleError> {
-        let db = Database::open(&config.db_path)?;
+        let db = Database::open_with_secret_key(&config.db_path, config.secret_key_hex.as_deref())?;
         let (event_tx, _) = broadcast::channel(512);
         let logs = RedactingLogBuffer::new(event_tx.clone());
         logs.register_secrets(db.collect_all_user_var_secrets());
@@ -1738,12 +1741,25 @@ impl WhaleEngine {
         self.db.soft_delete_playlist(playlist_id)
     }
 
+    pub fn get_track(&self, track_uid: &str) -> Result<Option<Track>, WhaleError> {
+        self.db.get_track(track_uid)
+    }
+
     pub fn scan_local_directory(&self, dir_path: &str) -> Result<Vec<LocalTrack>, WhaleError> {
         scanner::scan_directory(&self.db, dir_path, &self.event_tx)
     }
 
     pub fn list_local_tracks(&self) -> Result<Vec<LocalTrack>, WhaleError> {
         self.db.list_local_tracks()
+    }
+
+    /// 从本地曲库移除指定路径的记录；当 `delete_file` 为 true 时同步删除磁盘文件（忽略不存在或只读失败）。
+    pub fn remove_local_track(&self, file_path: &str, delete_file: bool) -> Result<(), WhaleError> {
+        self.db.delete_local_track_by_path(file_path)?;
+        if delete_file && !file_path.trim().is_empty() {
+            let _ = std::fs::remove_file(file_path);
+        }
+        Ok(())
     }
 
     // --- Downloads & Stream Cache ---
@@ -1769,6 +1785,16 @@ impl WhaleEngine {
 
     pub async fn cancel_download(&self, task_id: &str) -> Result<(), WhaleError> {
         self.downloader.cancel_download(task_id).await
+    }
+
+    pub async fn delete_download_task(
+        &self,
+        task_id: &str,
+        delete_file: bool,
+    ) -> Result<(), WhaleError> {
+        self.downloader
+            .delete_download_task(task_id, delete_file)
+            .await
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadTask>, WhaleError> {
