@@ -1,4 +1,5 @@
 import whaleCore from 'libwhale_ffi_ohos.so';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
 export type AudioQuality = 'low' | 'standard' | 'high' | 'super';
 export type SearchType = 'music' | 'artist' | 'album' | 'sheet';
@@ -54,6 +55,24 @@ export interface SearchResult {
   artists: ArtistItem[];
   albums: AlbumItem[];
   sheets: MusicSheet[];
+  /** 成功返回结果的音源数（仅聚合搜索，单源搜索为 0）。 */
+  sources_searched?: number;
+  /** 搜索失败或超时的音源数（仅聚合搜索，单源搜索为 0）。 */
+  sources_failed?: number;
+}
+
+export interface TrackSourceOption {
+  plugin_id: string;
+  plugin_name: string;
+  score: number;
+  is_original: boolean;
+  track: Track;
+}
+
+/** Cross-source home feed: merged chart songs + recommended sheets. */
+export interface HomeFeed {
+  tracks: Track[];
+  sheets: MusicSheet[];
 }
 
 export interface TopListItem {
@@ -89,6 +108,9 @@ export interface PluginMeta {
   author?: string;
   src_url?: string;
   enabled: boolean;
+  source_kind: string;
+  lx_supported_platforms: string[];
+  priority: number;
   supported_search_types: string[];
   capabilities: string[];
   user_variables: UserVariableSpec[];
@@ -96,12 +118,10 @@ export interface PluginMeta {
   updated_at: number;
 }
 
-export interface Subscription {
+export interface QualityOption {
   id: string;
-  name: string;
-  url: string;
-  last_synced_at?: number;
-  updated_at: number;
+  label: string;
+  tier: AudioQuality;
 }
 
 export interface PlayableSource {
@@ -109,6 +129,8 @@ export interface PlayableSource {
   is_local: boolean;
   headers: Record<string, string>;
   quality: AudioQuality;
+  quality_id?: string;
+  quality_label?: string;
   mime_hint?: string;
   resolved_plugin_id?: string;
   fallback_used: boolean;
@@ -142,6 +164,9 @@ export interface DownloadTask {
   track_uid: string;
   title: string;
   artist: string;
+  album?: string;
+  duration_sec?: number;
+  artwork_url?: string;
   quality: AudioQuality;
   state: DownloadState;
   received_bytes: number;
@@ -197,6 +222,22 @@ export interface LanSyncResult {
   merged_settings: number;
 }
 
+export interface PlatformAccountInfo {
+  platform_id: string;
+  logged_in: boolean;
+  user_id?: string;
+  nickname?: string;
+  avatar_url?: string;
+  is_vip: boolean;
+  vip_label?: string;
+}
+
+export interface CloudPlaylistSyncResult {
+  platform_id: string;
+  synced_playlists: number;
+  total_tracks: number;
+}
+
 export interface BackupSummary {
   path: string;
   encrypted: boolean;
@@ -205,6 +246,8 @@ export interface BackupSummary {
   playlists_count: number;
   favorites_count: number;
 }
+
+export type StreamCacheLimitMode = 'bytes' | 'count';
 
 export interface AppSettings {
   preferred_quality: AudioQuality;
@@ -216,6 +259,8 @@ export interface AppSettings {
   filename_template: string;
   write_sibling_lrc: boolean;
   stream_cache_max_bytes: number;
+  stream_cache_limit_mode?: StreamCacheLimitMode;
+  stream_cache_max_tracks?: number;
 }
 
 export interface WhaleEventEnvelope {
@@ -264,13 +309,8 @@ interface SetPluginUserVarsPayload {
   vars: Record<string, string>;
 }
 
-interface AddSubscriptionPayload {
-  name: string;
-  url: string;
-}
-
-interface SubscriptionIdPayload {
-  subscriptionId: string;
+interface ReorderLxSourcesPayload {
+  orderedIds: string[];
 }
 
 interface DebugPluginPayload {
@@ -297,10 +337,22 @@ interface SheetDetailPayload {
   page: number;
 }
 
+interface SearchAllPayload {
+  query: string;
+  page: number;
+  searchType: SearchType;
+  preferredSource?: string;
+}
+
 interface RecommendSheetsPayload {
   pluginId: string;
   tagId?: string;
   page: number;
+}
+
+interface HomeFeedPayload {
+  trackLimit: number;
+  sheetLimit: number;
 }
 
 interface ImportSheetPayload {
@@ -310,11 +362,25 @@ interface ImportSheetPayload {
 
 interface ResolvePlayablePayload {
   track: Track;
-  qualityPref: AudioQuality;
+  qualityId?: string;
+  qualityPref?: AudioQuality;
+  allowCrossSource?: boolean;
+}
+
+interface ReportPlaybackFailurePayload {
+  trackUid: string;
+  pluginId: string;
 }
 
 interface TrackPayload {
   track: Track;
+}
+
+interface SyncCloudPlaylistPayload {
+  pluginId: string;
+  extraJson: string;
+  fallbackTitle?: string;
+  fallbackCover?: string;
 }
 
 interface LimitPayload {
@@ -332,6 +398,19 @@ interface PlaylistIdPayload {
 interface AddTracksToPlaylistPayload {
   playlistId: string;
   tracks: Track[];
+}
+
+interface RemoveTracksFromPlaylistPayload {
+  playlistId: string;
+  trackUids: string[];
+}
+
+interface TracksPayload {
+  tracks: Track[];
+}
+
+interface TrackUidsPayload {
+  trackUids: string[];
 }
 
 interface DirPathPayload {
@@ -418,19 +497,30 @@ export class WhaleCoreBridge {
   private static async callJson<T>(op: string, payloadObj?: Object): Promise<T> {
     const payloadStr = payloadObj !== undefined ? JSON.stringify(payloadObj) : '{}';
     try {
-      const raw = await whaleCore.invoke(op, payloadStr);
+      const raw: Object = await whaleCore.invoke(op, payloadStr) as Object;
+      // napi-ohos 在异步失败时可能将 Error 对象作为 Promise resolve 值返回，需拦截并提取真实错误信息
+      if (typeof raw !== 'string') {
+        throw new Error(WhaleCoreBridge.extractErrorMessage(raw));
+      }
       return JSON.parse(raw) as T;
     } catch (err) {
-      throw new Error(WhaleCoreBridge.extractErrorMessage(err));
+      const msg = WhaleCoreBridge.extractErrorMessage(err);
+      hilog.error(0x0026, 'WhaleCoreBridge', 'callJson(%{public}s) failed: %{public}s', op, msg);
+      throw new Error(msg);
     }
   }
 
   private static async callVoid(op: string, payloadObj?: Object): Promise<void> {
     const payloadStr = payloadObj !== undefined ? JSON.stringify(payloadObj) : '{}';
     try {
-      await whaleCore.invoke(op, payloadStr);
+      const raw: Object = await whaleCore.invoke(op, payloadStr) as Object;
+      if (typeof raw !== 'string') {
+        throw new Error(WhaleCoreBridge.extractErrorMessage(raw));
+      }
     } catch (err) {
-      throw new Error(WhaleCoreBridge.extractErrorMessage(err));
+      const msg = WhaleCoreBridge.extractErrorMessage(err);
+      hilog.error(0x0026, 'WhaleCoreBridge', 'callVoid(%{public}s) failed: %{public}s', op, msg);
+      throw new Error(msg);
     }
   }
 
@@ -450,7 +540,7 @@ export class WhaleCoreBridge {
     return rawMsg;
   }
 
-  // --- Plugins & Subscriptions ---
+  // --- Built-in Platforms & LX Custom Sources ---
 
   static async installPluginFromUrl(url: string): Promise<PluginMeta> {
     const payload: UrlPayload = { url };
@@ -466,6 +556,11 @@ export class WhaleCoreBridge {
     return await WhaleCoreBridge.callJson<PluginMeta[]>('listPlugins');
   }
 
+  /** 恢复被删除的内置平台（网易云音乐 / QQ 音乐）；仅被停用的不会被重新启用。 */
+  static async restoreBuiltinPlugins(): Promise<string[]> {
+    return await WhaleCoreBridge.callJson<string[]>('restoreBuiltinPlugins');
+  }
+
   static async setPluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
     const payload: SetPluginEnabledPayload = { pluginId, enabled };
     await WhaleCoreBridge.callVoid('setPluginEnabled', payload);
@@ -476,27 +571,14 @@ export class WhaleCoreBridge {
     await WhaleCoreBridge.callVoid('setPluginUserVars', payload);
   }
 
+  static async reorderLxSources(orderedIds: string[]): Promise<void> {
+    const payload: ReorderLxSourcesPayload = { orderedIds };
+    await WhaleCoreBridge.callVoid('reorderLxSources', payload);
+  }
+
   static async removePlugin(pluginId: string): Promise<void> {
     const payload: PluginIdPayload = { pluginId };
     await WhaleCoreBridge.callVoid('removePlugin', payload);
-  }
-
-  static async addSubscription(name: string, url: string): Promise<Subscription> {
-    const payload: AddSubscriptionPayload = { name, url };
-    return await WhaleCoreBridge.callJson<Subscription>('addSubscription', payload);
-  }
-
-  static async listSubscriptions(): Promise<Subscription[]> {
-    return await WhaleCoreBridge.callJson<Subscription[]>('listSubscriptions');
-  }
-
-  static async removeSubscription(subscriptionId: string): Promise<void> {
-    const payload: SubscriptionIdPayload = { subscriptionId };
-    await WhaleCoreBridge.callVoid('removeSubscription', payload);
-  }
-
-  static async syncSubscriptions(): Promise<PluginMeta[]> {
-    return await WhaleCoreBridge.callJson<PluginMeta[]>('syncSubscriptions');
   }
 
   static async debugPlugin(pluginId: string, method: string, argsJson: string): Promise<PluginDebugResult> {
@@ -531,6 +613,17 @@ export class WhaleCoreBridge {
     return await WhaleCoreBridge.callJson<TopListGroup[]>('getTopLists', payload);
   }
 
+  /** 全源聚合搜索：内核并发搜索所有支持该类型的已启用音源，支持按指定音源优先排序并去重。 */
+  static async searchAll(
+    query: string,
+    page: number = 1,
+    searchType: SearchType = 'music',
+    preferredSource?: string
+  ): Promise<SearchResult> {
+    const payload: SearchAllPayload = { query, page, searchType, preferredSource };
+    return await WhaleCoreBridge.callJson<SearchResult>('searchAll', payload);
+  }
+
   static async getTopListDetail(pluginId: string, extraJson: string, page: number = 1): Promise<MusicSheet> {
     const payload: SheetDetailPayload = { pluginId, extraJson, page };
     return await WhaleCoreBridge.callJson<MusicSheet>('getTopListDetail', payload);
@@ -546,9 +639,25 @@ export class WhaleCoreBridge {
     return await WhaleCoreBridge.callJson<MusicSheet[]>('getRecommendSheets', payload);
   }
 
+  /** 全源聚合首页：每个音源取榜单第一张的全部歌曲 + 第一页推荐歌单，后端已完成去重。 */
+  static async aggregateHomeFeed(trackLimit: number = 100, sheetLimit: number = 30): Promise<HomeFeed> {
+    const payload: HomeFeedPayload = { trackLimit, sheetLimit };
+    return await WhaleCoreBridge.callJson<HomeFeed>('aggregateHomeFeed', payload);
+  }
+
   static async getMusicSheetInfo(pluginId: string, extraJson: string, page: number = 1): Promise<MusicSheet> {
     const payload: SheetDetailPayload = { pluginId, extraJson, page };
     return await WhaleCoreBridge.callJson<MusicSheet>('getMusicSheetInfo', payload);
+  }
+
+  static async getAlbumInfo(pluginId: string, extraJson: string, page: number = 1): Promise<MusicSheet> {
+    const payload: SheetDetailPayload = { pluginId, extraJson, page };
+    return await WhaleCoreBridge.callJson<MusicSheet>('getAlbumInfo', payload);
+  }
+
+  static async getArtistWorks(pluginId: string, extraJson: string, page: number = 1): Promise<MusicSheet> {
+    const payload: SheetDetailPayload = { pluginId, extraJson, page };
+    return await WhaleCoreBridge.callJson<MusicSheet>('getArtistWorks', payload);
   }
 
   static async importMusicSheet(pluginId: string, urlLike: string): Promise<MusicSheet> {
@@ -558,9 +667,28 @@ export class WhaleCoreBridge {
 
   // --- Playback & Lyrics ---
 
-  static async resolvePlayable(track: Track, qualityPref: AudioQuality): Promise<PlayableSource> {
-    const payload: ResolvePlayablePayload = { track, qualityPref };
+  static async resolvePlayable(
+    track: Track,
+    qualityId?: string,
+    allowCrossSource: boolean = true
+  ): Promise<PlayableSource> {
+    const payload: ResolvePlayablePayload = { track, qualityId, allowCrossSource };
     return await WhaleCoreBridge.callJson<PlayableSource>('resolvePlayable', payload);
+  }
+
+  static async getAvailableQualities(track: Track): Promise<QualityOption[]> {
+    const payload: TrackPayload = { track };
+    return await WhaleCoreBridge.callJson<QualityOption[]>('getAvailableQualities', payload);
+  }
+
+  static async reportPlaybackFailure(trackUid: string, pluginId: string): Promise<void> {
+    const payload: ReportPlaybackFailurePayload = { trackUid, pluginId };
+    await WhaleCoreBridge.callJson<boolean>('reportPlaybackFailure', payload);
+  }
+
+  static async findTrackSources(track: Track): Promise<TrackSourceOption[]> {
+    const payload: TrackPayload = { track };
+    return await WhaleCoreBridge.callJson<TrackSourceOption[]>('findTrackSources', payload);
   }
 
   static async getLyric(track: Track): Promise<LyricData> {
@@ -573,6 +701,16 @@ export class WhaleCoreBridge {
   static async toggleFavorite(track: Track): Promise<boolean> {
     const payload: TrackPayload = { track };
     return await WhaleCoreBridge.callJson<boolean>('toggleFavorite', payload);
+  }
+
+  static async addFavoritesBatch(tracks: Track[]): Promise<number> {
+    const payload: TracksPayload = { tracks };
+    return await WhaleCoreBridge.callJson<number>('addFavoritesBatch', payload);
+  }
+
+  static async removeFavoritesBatch(trackUids: string[]): Promise<number> {
+    const payload: TrackUidsPayload = { trackUids };
+    return await WhaleCoreBridge.callJson<number>('removeFavoritesBatch', payload);
   }
 
   static async listFavorites(): Promise<Track[]> {
@@ -606,6 +744,11 @@ export class WhaleCoreBridge {
   static async getPlaylistTracks(playlistId: string): Promise<Track[]> {
     const payload: PlaylistIdPayload = { playlistId };
     return await WhaleCoreBridge.callJson<Track[]>('getPlaylistTracks', payload);
+  }
+
+  static async removeTracksFromPlaylist(playlistId: string, trackUids: string[]): Promise<number> {
+    const payload: RemoveTracksFromPlaylistPayload = { playlistId, trackUids };
+    return await WhaleCoreBridge.callJson<number>('removeTracksFromPlaylist', payload);
   }
 
   static async deletePlaylist(playlistId: string): Promise<void> {
@@ -656,6 +799,10 @@ export class WhaleCoreBridge {
     return await WhaleCoreBridge.callJson<number>('streamCacheSizeBytes');
   }
 
+  static async streamCacheTrackCount(): Promise<number> {
+    return await WhaleCoreBridge.callJson<number>('streamCacheTrackCount');
+  }
+
   static async clearStreamCache(): Promise<void> {
     await WhaleCoreBridge.callVoid('clearStreamCache');
   }
@@ -692,5 +839,38 @@ export class WhaleCoreBridge {
   static async importBackup(path: string, passphrase?: string): Promise<BackupSummary> {
     const payload: BackupPayload = { path, passphrase };
     return await WhaleCoreBridge.callJson<BackupSummary>('importBackup', payload);
+  }
+
+  static async restoreBuiltinLxSources(): Promise<string[]> {
+    return await WhaleCoreBridge.callJson<string[]>('restoreBuiltinLxSources');
+  }
+
+  static async updateBuiltinLxSources(): Promise<number> {
+    return await WhaleCoreBridge.callJson<number>('updateBuiltinLxSources');
+  }
+
+  static async getPlatformAccountInfo(pluginId: string): Promise<PlatformAccountInfo> {
+    const payload: PluginIdPayload = { pluginId };
+    return await WhaleCoreBridge.callJson<PlatformAccountInfo>('getPlatformAccountInfo', payload);
+  }
+
+  static async listPlatformAccountPlaylists(pluginId: string): Promise<MusicSheet[]> {
+    const payload: PluginIdPayload = { pluginId };
+    return await WhaleCoreBridge.callJson<MusicSheet[]>('listPlatformAccountPlaylists', payload);
+  }
+
+  static async syncCloudPlaylist(
+    pluginId: string,
+    extraJson: string,
+    fallbackTitle?: string,
+    fallbackCover?: string
+  ): Promise<Playlist> {
+    const payload: SyncCloudPlaylistPayload = { pluginId, extraJson, fallbackTitle, fallbackCover };
+    return await WhaleCoreBridge.callJson<Playlist>('syncCloudPlaylist', payload);
+  }
+
+  static async syncAllPlatformPlaylists(pluginId: string): Promise<CloudPlaylistSyncResult> {
+    const payload: PluginIdPayload = { pluginId };
+    return await WhaleCoreBridge.callJson<CloudPlaylistSyncResult>('syncAllPlatformPlaylists', payload);
   }
 }

@@ -60,6 +60,8 @@ struct NowPlayingView: View {
 
             if let source = appState.currentSource {
                 sourceStatusBadge(source)
+            } else if appState.currentTrack != nil {
+                noSourceStatusBadge
             }
 
             Button(action: {
@@ -93,7 +95,31 @@ struct NowPlayingView: View {
             }
 
             if let track = appState.currentTrack {
-                Button("手动换源") {
+                Button(appState.isAutoSourceSwitch ? "自动换源" : "手动：\(appState.pluginName(for: appState.manualSourcePlatformId ?? track.pluginId))") {
+                    appState.showManualSwitchSheet = true
+                    Task { await appState.searchAlternativeSources(for: track) }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .whaleGlassCapsule(interactive: false)
+    }
+
+    private var noSourceStatusBadge: some View {
+        HStack(spacing: 8) {
+            Label(
+                appState.isAutoSourceSwitch ? "自动换源 · 未解析" : "手动 · \(appState.pluginName(for: appState.manualSourcePlatformId ?? ""))",
+                systemImage: "antenna.radiowaves.left.and.right"
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+
+            if let track = appState.currentTrack {
+                Button(appState.isAutoSourceSwitch ? "自动换源" : "手动换源") {
                     appState.showManualSwitchSheet = true
                     Task { await appState.searchAlternativeSources(for: track) }
                 }
@@ -168,19 +194,45 @@ struct NowPlayingView: View {
                         .help("下载当前歌曲")
                     }
 
-                    Picker("音质", selection: Binding(
-                        get: { appState.settings.preferredQuality },
-                        set: { appState.switchPlaybackQuality($0) }
-                    )) {
-                        ForEach(FfiAudioQuality.allCases) { quality in
-                            Text(quality.shortLabel).tag(quality)
+                    Menu {
+                        if appState.currentSource?.isLocal == true {
+                            Text("本地文件（原音质）")
+                        } else if appState.availableQualities.isEmpty {
+                            Text("正在识别当前音源音质…")
+                        } else {
+                            ForEach(appState.availableQualities) { option in
+                                Button(action: { appState.switchPlaybackQuality(option) }) {
+                                    if appState.currentSource?.resolvedQualityId == option.id {
+                                        Label(option.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.label)
+                                    }
+                                }
+                            }
                         }
+                    } label: {
+                        let qualitySymbol = appState.currentSource?.qualitySymbolName
+                            ?? appState.availableQualities.first?.qualitySymbolName
+                            ?? "waveform.circle"
+                        let qualityTint = appState.currentSource?.qualityTintColor
+                            ?? appState.availableQualities.first?.qualityTintColor
+                            ?? .secondary
+                        HStack(spacing: 5) {
+                            Image(systemName: qualitySymbol)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(qualityTint)
+                            Text(appState.currentSource?.resolvedQualityLabel ?? appState.availableQualities.first?.label ?? "自动音质")
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .whaleGlassCapsule(interactive: true)
                     }
-                    .pickerStyle(.menu)
-                    .frame(width: 110)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .whaleGlassCapsule(interactive: true)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
             }
         }
@@ -403,15 +455,15 @@ struct NowPlayingView: View {
         .whaleGlassCard(cornerRadius: WhaleRadius.windowCard)
     }
 
-    // MARK: - Manual Source Switch Sheet
+    // MARK: - Auto / Manual Source Switch Sheet
     private var manualSourceSwitchSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("手动换源")
+                    Text("播放音源切换")
                         .font(.title3.bold())
                     if let track = appState.currentTrack {
-                        Text("正在为「\(track.title) - \(track.artist)」搜索其他已启用音源")
+                        Text("正在检测收录「\(track.title) - \(track.artist)」的平台")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -422,40 +474,89 @@ struct NowPlayingView: View {
                 }
             }
 
+            // 首项：自动换源开关，切歌自动恢复默认开启；关闭后严格使用手动所选平台
+            Button(action: {
+                appState.selectAutoSourceSwitch()
+            }) {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(appState.isAutoSourceSwitch ? WhaleTheme.accentColor : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动换源")
+                            .font(.body.weight(.semibold))
+                        Text("默认开启：原平台无完整音源时自动按匹配度跨平台替补")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if appState.isAutoSourceSwitch {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(WhaleTheme.accentColor)
+                    }
+                }
+                .padding(12)
+                .whaleGlassCard(cornerRadius: WhaleRadius.innerControl, interactive: true)
+            }
+            .buttonStyle(.plain)
+
+            Text("手动换源（仅显示收录此曲目的平台）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
             if appState.isSearchingAlternatives {
-                HStack {
+                HStack(spacing: 8) {
                     ProgressView()
-                    Text("正在并发检索所有已启用音源…")
+                    Text("正在并发检测各平台收录情况…")
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if appState.alternativeTracks.isEmpty {
-                ContentUnavailableView("未找到可用替代音源", systemImage: "magnifyingglass")
+            } else if appState.matchedTrackSources.isEmpty {
+                ContentUnavailableView("暂无已启用平台收录该曲目", systemImage: "magnifyingglass")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(appState.alternativeTracks) { candidate in
+                List(appState.matchedTrackSources) { option in
+                    let isSelected = !appState.isAutoSourceSwitch && appState.manualSourcePlatformId == option.pluginId
                     HStack {
-                        TrackArtworkView(urlString: candidate.artworkUrl, size: 38, cornerRadius: 8)
+                        TrackArtworkView(urlString: option.track.artworkUrl, size: 38, cornerRadius: 8)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(candidate.title)
-                                .font(.body.weight(.medium))
-                            Text("\(candidate.artist) · \(candidate.pluginId)")
+                            HStack(spacing: 6) {
+                                Text(option.pluginName)
+                                    .font(.body.weight(.semibold))
+                                if option.isOriginal {
+                                    Text("原平台")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.quaternary, in: Capsule())
+                                } else {
+                                    Text("匹配 \(option.score)%")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(WhaleTheme.accentColor.opacity(0.15), in: Capsule())
+                                }
+                            }
+                            Text("\(option.track.title) · \(option.track.artist)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                         Spacer()
-                        Text(WhaleFormat.duration(candidate.durationSec))
+                        Text(WhaleFormat.duration(option.track.durationSec))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button("切换播放") {
-                            appState.switchToAlternativeTrack(candidate)
+                        Button(isSelected ? "当前手动源" : "使用此源") {
+                            appState.selectManualSource(option)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(isSelected)
                     }
                 }
             }
         }
         .padding(20)
-        .frame(width: 560, height: 420)
+        .frame(width: 580, height: 470)
     }
 }

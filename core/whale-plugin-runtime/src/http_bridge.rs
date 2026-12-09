@@ -45,7 +45,7 @@ impl HttpBridge {
             .cookie_store(true)
             .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(10))
-            .user_agent("WhaleMusic/0.1 (MusicFreeCompatible)")
+            .user_agent("WhaleMusic/0.2 (LXCompatible)")
             .build()
             .map_err(|e| RuntimeError::Http(format!("failed to create reqwest client: {e}")))?;
         Ok(Self { client })

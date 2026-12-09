@@ -1,9 +1,15 @@
-import { Playlist, Track, WhaleCoreBridge } from '../bridge/WhaleCoreBridge';
-import { ImmersiveLight } from '../theme/ImmersiveLight';
+import { curves } from '@kit.ArkUI';
+import { AudioQuality, Playlist, Track, WhaleCoreBridge } from '../bridge/WhaleCoreBridge';
+import { WhaleTheme } from '../theme/WhaleTheme';
+import { SmoothCorner } from '../theme/SmoothCorner';
 import { WhaleStore } from '../state/WhaleStore';
+import { PlatformLogo } from './PlatformLogo';
+import { G2Artwork } from './G2Container';
 
 /**
- * Apple Music 风格歌曲列表项：圆角小封面 + 主副标题 + 时长 + 收藏与操作菜单。
+ * HarmonyOS 7 内容型歌曲列表项：
+ * - 行高 >= 64vp，左侧 48x48 G2 平滑圆角封面（8vp），主副标题 14vp/12vp 与 2vp 纵向间距；
+ * - 右侧触控热区 >= 40vp，操作菜单接入 `THICK` 沉浸光感材质。
  */
 @Component
 export struct TrackRow {
@@ -16,13 +22,72 @@ export struct TrackRow {
     extra_json: '{}'
   };
   @Prop isActive: boolean = false;
+  @Prop selectionMode: boolean = false;
+  @Prop isSelected: boolean = false;
+  @Prop showDivider: boolean = true;
+  /** 深色背板模式：在播放队列等常驻深色浮层中固定高对比度浅色文字与柔和分隔线 */
+  @Prop darkSurface: boolean = false;
   @StorageProp('wm_favoriteUids') favoriteUids: string[] = [];
   @StorageProp('wm_playlists') playlists: Playlist[] = [];
   onPlay?: () => void;
+  onToggleSelect?: () => void;
+  onLongPress?: () => void;
+  onRemoveFromPlaylist?: () => void;
   onNotify?: (msg: string) => void;
+  @State private rowW: number = 0;
+  @State private rowH: number = 0;
+  @StorageProp('isDarkMode') isDarkMode: boolean = false;
 
   private isFav(): boolean {
     return this.favoriteUids.indexOf(this.track.uid) !== -1;
+  }
+
+  /** 仅允许写入用户自建歌单，云端歌单严格只读。 */
+  private customPlaylists(): Playlist[] {
+    return this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
+  }
+
+  private emitNotice(msg: string, isError: boolean = false): void {
+    if (isError) {
+      WhaleStore.get().showError(msg);
+    } else {
+      WhaleStore.get().showSuccess(msg);
+    }
+    if (this.onNotify !== undefined) {
+      this.onNotify(msg);
+    }
+  }
+
+  private async downloadWithQuality(quality: AudioQuality, label: string): Promise<void> {
+    try {
+      await WhaleCoreBridge.enqueueDownload([this.track], quality);
+      WhaleStore.get().refreshDownloads();
+      this.emitNotice(`已加入下载队列（${label}）：${this.track.title}`);
+    } catch (err) {
+      this.emitNotice(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  @Builder
+  DownloadQualitySubMenu() {
+    Menu() {
+      MenuItem({ content: '无损' })
+        .onClick(() => {
+          this.downloadWithQuality('super', '无损');
+        })
+      MenuItem({ content: '极高' })
+        .onClick(() => {
+          this.downloadWithQuality('high', '极高');
+        })
+      MenuItem({ content: '高品质' })
+        .onClick(() => {
+          this.downloadWithQuality('standard', '高品质');
+        })
+      MenuItem({ content: '标准' })
+        .onClick(() => {
+          this.downloadWithQuality('low', '标准');
+        })
+    }
   }
 
   @Builder
@@ -36,26 +101,27 @@ export struct TrackRow {
             WhaleStore.get().playTrack(this.track);
           }
         })
-      MenuItem({ content: this.isFav() ? '取消喜欢' : '添加到「我喜欢」' })
+      MenuItem({ content: '添加到播放列表' })
         .onClick(() => {
-          WhaleStore.get().toggleFavorite(this.track);
+          const added = WhaleStore.get().addTracksToQueue([this.track]);
+          this.emitNotice(added > 0 ? `已添加到播放列表：${this.track.title}` : '该歌曲已在播放列表中');
         })
-      MenuItem({ content: '下载歌曲（优先无损）' })
+      MenuItem({ content: this.isFav() ? '取消收藏' : '添加到「收藏」' })
         .onClick(async () => {
-          try {
-            await WhaleCoreBridge.enqueueDownload([this.track], 'super');
-            WhaleStore.get().refreshDownloads();
-            if (this.onNotify !== undefined) {
-              this.onNotify(`已加入下载队列：${this.track.title}`);
-            }
-          } catch (err) {
-            if (this.onNotify !== undefined) {
-              this.onNotify(err instanceof Error ? err.message : String(err));
-            }
-          }
+          const added = await WhaleStore.get().toggleFavorite(this.track);
+          this.emitNotice(added ? '已添加到「收藏」' : '已从「收藏」移除');
         })
-      if (this.playlists.length > 0) {
+      MenuItem({ content: '下载歌曲', builder: (): void => this.DownloadQualitySubMenu() })
+      if (this.customPlaylists().length > 0) {
         MenuItem({ content: '添加到歌单', builder: (): void => this.PlaylistSubMenu() })
+      }
+      if (this.onRemoveFromPlaylist !== undefined) {
+        MenuItem({ content: '从歌单中移除' })
+          .onClick(() => {
+            if (this.onRemoveFromPlaylist !== undefined) {
+              this.onRemoveFromPlaylist();
+            }
+          })
       }
     }
   }
@@ -63,126 +129,256 @@ export struct TrackRow {
   @Builder
   PlaylistSubMenu() {
     Menu() {
-      ForEach(this.playlists, (pl: Playlist) => {
+      ForEach(this.customPlaylists(), (pl: Playlist) => {
         MenuItem({ content: pl.name })
           .onClick(async () => {
             try {
               await WhaleCoreBridge.addTracksToPlaylist(pl.id, [this.track]);
               WhaleStore.get().refreshPlaylists();
-              if (this.onNotify !== undefined) {
-                this.onNotify(`已添加到歌单「${pl.name}」`);
-              }
+              this.emitNotice(`已添加到歌单「${pl.name}」`);
             } catch (err) {
-              if (this.onNotify !== undefined) {
-                this.onNotify(err instanceof Error ? err.message : String(err));
-              }
+              this.emitNotice(err instanceof Error ? err.message : String(err), true);
             }
           })
       }, (pl: Playlist) => pl.id)
     }
   }
 
+  private isPlayingState(): boolean {
+    return !this.selectionMode && this.isActive;
+  }
+
+  private isSelectedState(): boolean {
+    return this.selectionMode && this.isSelected;
+  }
+
+  private accentColor(): ResourceColor {
+    return this.darkSurface ? '#3B9EFF' : WhaleTheme.ACCENT_PRIMARY;
+  }
+
+  private activeBgColor(): ResourceColor {
+    return this.darkSurface ? '#293B9EFF' : WhaleTheme.ACCENT_SOFT;
+  }
+
+  private primaryTextColor(): ResourceColor {
+    return this.darkSurface ? '#FFFFFF' : WhaleTheme.TEXT_PRIMARY;
+  }
+
+  private secondaryTextColor(): ResourceColor {
+    return this.darkSurface ? '#B3FFFFFF' : WhaleTheme.TEXT_SECONDARY;
+  }
+
+  private mutedTextColor(): ResourceColor {
+    return this.darkSurface ? '#80FFFFFF' : WhaleTheme.TEXT_MUTED;
+  }
+
+  private dividerColor(): ResourceColor {
+    return this.darkSurface ? '#1AFFFFFF' : WhaleTheme.DIVIDER;
+  }
+
   build() {
     Column() {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: 12 }) {
-          Stack({ alignContent: Alignment.Center }) {
-            if (this.track.artwork_url && this.track.artwork_url.length > 0) {
-              Image(this.track.artwork_url)
-                .width(48)
-                .height(48)
-                .objectFit(ImageFit.Cover)
-                .borderRadius(8)
-                .clip(true)
-            } else {
-              Column() {
-                SymbolGlyph($r('sys.symbol.music_fill'))
-                  .fontSize(20)
-                  .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-              }
-              .width(48)
-              .height(48)
-              .justifyContent(FlexAlign.Center)
-              .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-              .borderRadius(8)
-              .clip(true)
-            }
-          }
+        // 使用 Stack + 水平 translate 实现进入多选时全列歌曲集体平滑向右平移，零文本重排抖动
+        Stack({ alignContent: Alignment.Start }) {
+          // 正在播放态左侧品牌色竖条指示器（与多选态清晰区分，仅非多选且当前在播时显示）
+          Column()
+            .width(3)
+            .height(22)
+            .borderRadius(1.5)
+            .backgroundColor(this.accentColor())
+            .opacity(this.isPlayingState() ? 1 : 0)
+            .scale({ y: this.isPlayingState() ? 1 : 0.4 })
+            .animation({ curve: curves.springMotion(0.32, 0.92) })
+            .hitTestBehavior(HitTestMode.None)
 
-          Column({ space: 3 }) {
-            Row({ space: 6 }) {
-              Text(this.track.title)
-                .fontSize(15)
-                .fontWeight(this.isActive ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(this.isActive ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-            }
-            .width('100%')
-
-            Row({ space: 6 }) {
-              Text(this.track.plugin_id)
-                .fontSize(10)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                .borderRadius(5)
-              Text(this.track.album ? `${this.track.artist} · ${this.track.album}` : this.track.artist)
+          // 左侧多选圆形勾选徽章：未选为柔和细圆环，选中为主题色实心圆 + 白色对勾微弹反馈
+          Row() {
+            if (this.isSelected) {
+              SymbolGlyph($r('sys.symbol.checkmark'))
                 .fontSize(12)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(['#FFFFFF'])
+            }
+          }
+          .width(22)
+          .height(22)
+          .borderRadius(11)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor(this.isSelected ? WhaleTheme.ACCENT_PRIMARY : Color.Transparent)
+          .border(
+            this.isSelected
+              ? { width: 0, color: Color.Transparent }
+              : { width: 1.6, color: WhaleTheme.TEXT_MUTED }
+          )
+          .opacity(this.selectionMode ? (this.isSelected ? 1 : 0.78) : 0)
+          .scale({
+            x: this.selectionMode ? (this.isSelected ? 1.0 : 0.92) : 0.5,
+            y: this.selectionMode ? (this.isSelected ? 1.0 : 0.92) : 0.5
+          })
+          .translate({ x: this.selectionMode ? 2 : -14 })
+          .animation({ curve: curves.springMotion(0.30, 0.90) })
+          .hitTestBehavior(HitTestMode.None)
+
+          // 主曲目信息行：播放态预留 8vp 竖条呼吸间隙；进入多选时整体向右平移 32vp，退出时平滑归位
+          Row({ space: WhaleTheme.LIST_TRAILING_GAP }) {
+            G2Artwork({
+              imageUrl: this.track.artwork_url ?? '',
+              fixedSize: WhaleTheme.THUMB_SM,
+              radius: WhaleTheme.RADIUS_ARTWORK,
+              iconSize: 20,
+              placeholderBg: this.darkSurface ? '#20FFFFFF' : WhaleTheme.ACCENT_SOFT,
+              placeholderTint: this.darkSurface ? '#B3FFFFFF' : WhaleTheme.ACCENT_PRIMARY
+            })
+            .flexShrink(0)
+
+            Column({ space: WhaleTheme.GAP_TEXT_V }) {
+              Text(this.track.title)
+                .fontSize(WhaleTheme.BODY_M)
+                .fontWeight(
+                  (this.isSelectedState() || this.isPlayingState())
+                    ? FontWeight.Bold
+                    : FontWeight.Medium
+                )
+                .fontColor(
+                  (this.isSelectedState() || this.isPlayingState())
+                    ? this.accentColor()
+                    : this.primaryTextColor()
+                )
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
+                .width('100%')
+
+              Row({ space: 6 }) {
+                PlatformLogo({ platformId: this.track.plugin_id, logoSize: 14 })
+                Text(this.track.album
+                  ? `${this.track.artist} · ${this.track.album}`
+                  : this.track.artist)
+                  .fontSize(WhaleTheme.BODY_S)
+                  .fontColor(
+                    this.isSelectedState()
+                      ? this.primaryTextColor()
+                      : this.secondaryTextColor()
+                  )
+                  .opacity(this.isSelectedState() ? 0.78 : 1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .width('100%')
             }
-            .width('100%')
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
 
-          Text(ImmersiveLight.formatDurationSec(this.track.duration_sec))
-            .fontSize(12)
-            .fontColor(ImmersiveLight.TEXT_MUTED)
+            Row({ space: 2 }) {
+              Text(WhaleTheme.formatDurationSec(this.track.duration_sec))
+                .fontSize(WhaleTheme.CAPTION_L)
+                .fontColor(
+                  (this.isSelectedState() || this.isPlayingState())
+                    ? this.accentColor()
+                    : this.mutedTextColor()
+                )
+                .margin({ right: 2 })
+                // 多选态淡出右侧操作按钮后，时长向右柔和补位但保留充足右内边距，避免被圆角边界裁切
+                .translate({ x: this.selectionMode ? 48 : 0 })
+                .animation({ curve: curves.springMotion(0.34, 0.96) })
 
-          Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            SymbolGlyph(this.isFav() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
-              .fontSize(16)
-              .fontColor([this.isFav() ? ImmersiveLight.ACCENT_PRIMARY : ImmersiveLight.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .onClick(() => {
-            WhaleStore.get().toggleFavorite(this.track);
-          })
+              Row({ space: 2 }) {
+                Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                  SymbolGlyph(this.isFav() ? $r('sys.symbol.heart_fill') : $r('sys.symbol.heart'))
+                    .fontSize(17)
+                    .fontColor([this.isFav() ? WhaleTheme.ACCENT_ROSE : this.secondaryTextColor()])
+                }
+                .width(WhaleTheme.TOUCH_MIN)
+                .height(WhaleTheme.TOUCH_MIN)
+                .accessibilityText(this.isFav() ? '取消收藏' : '收藏')
+                .onClick(() => {
+                  WhaleStore.get().toggleFavorite(this.track);
+                })
 
-          Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            SymbolGlyph($r('sys.symbol.ellipsis_circle'))
-              .fontSize(17)
-              .fontColor([ImmersiveLight.TEXT_SECONDARY])
+                Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                  SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+                    .fontSize(18)
+                    .fontColor([this.secondaryTextColor()])
+                }
+                .width(WhaleTheme.TOUCH_MIN)
+                .height(WhaleTheme.TOUCH_MIN)
+                .accessibilityText('更多操作')
+                .bindMenu(this.TrackContextMenu(), {
+                  placement: Placement.BottomRight,
+                  offset: { x: -4, y: 2 },
+                  systemMaterial: WhaleTheme.createThickMaterial()
+                })
+              }
+              .opacity(this.selectionMode ? 0 : 1)
+              .scale({ x: this.selectionMode ? 0.72 : 1, y: this.selectionMode ? 0.72 : 1 })
+              .animation({ duration: 180, curve: Curve.EaseOut })
+              .hitTestBehavior(this.selectionMode ? HitTestMode.None : HitTestMode.Default)
+            }
           }
-          .width(34)
-          .height(34)
-          .bindMenu(this.TrackContextMenu())
+          .width('100%')
+          .constraintSize({ minHeight: WhaleTheme.LIST_ROW_MEDIA - 16 })
+          .padding({ left: this.isPlayingState() ? 9 : 0 })
+          .translate({ x: this.selectionMode ? 32 : 0 })
+          .animation({ curve: curves.springMotion(0.34, 0.96) })
         }
         .width('100%')
       }
       .width('100%')
-      .padding({ left: 10, right: 8, top: 10, bottom: 10 })
-      .backgroundColor(this.isActive ? ImmersiveLight.ACCENT_SOFT : Color.Transparent)
-      .borderRadius(12)
+      .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+      .margin({ top: 1, bottom: 1 })
+      // 独立设计播放态（柔和品牌柔光底）与多选选中态（品牌柔光底 + 细轮廓环），对称留白杜绝左右裁切
+      .backgroundColor(
+        (this.isSelectedState() || this.isPlayingState())
+          ? this.activeBgColor()
+          : Color.Transparent
+      )
+      .border(
+        this.isSelectedState()
+          ? { width: 0.8, color: this.isDarkMode ? '#4D3B9EFF' : '#380A66FF' }
+          : { width: 0, color: Color.Transparent }
+      )
+      .borderRadius(WhaleTheme.RADIUS_MD)
+      .clipShape(SmoothCorner.createClipShape(this.rowW, this.rowH, WhaleTheme.RADIUS_MD))
+      .onAreaChange((_oldVal: Area, newVal: Area) => {
+        const w = typeof newVal.width === 'number' ? newVal.width : 0;
+        const h = typeof newVal.height === 'number' ? newVal.height : 0;
+        if (w > 0 && h > 0 && (Math.abs(w - this.rowW) > 0.5 || Math.abs(h - this.rowH) > 0.5)) {
+          this.rowW = w;
+          this.rowH = h;
+        }
+      })
+      .animation({ duration: 180, curve: Curve.EaseOut })
       .onClick(() => {
+        if (this.selectionMode) {
+          if (this.onToggleSelect !== undefined) {
+            this.onToggleSelect();
+          }
+          return;
+        }
         if (this.onPlay !== undefined) {
           this.onPlay();
         } else {
           WhaleStore.get().playTrack(this.track);
         }
       })
+      .gesture(
+        LongPressGesture({ repeat: false, duration: 400 })
+          .onAction(() => {
+            if (this.onLongPress !== undefined) {
+              this.onLongPress();
+            }
+          })
+      )
 
-      Divider()
-        .color(ImmersiveLight.DIVIDER)
-        .strokeWidth(0.5)
-        .margin({ left: 70, right: 10 })
+      if (this.showDivider) {
+        Divider()
+          .color(this.dividerColor())
+          .strokeWidth(0.5)
+          .margin({ left: this.selectionMode ? 102 : (this.isPlayingState() ? 79 : 70), right: 10 })
+          .opacity((this.isSelectedState() || this.isPlayingState()) ? 0 : 1)
+          .animation({ curve: curves.springMotion(0.34, 0.96) })
+      }
     }
     .width('100%')
   }

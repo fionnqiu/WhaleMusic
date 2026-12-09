@@ -1,11 +1,15 @@
+pub mod builtin;
+pub mod builtin_lx;
 pub mod downloader;
 pub mod engine;
 pub mod error;
 pub mod logging;
 pub mod lyrics;
 pub mod models;
+pub mod platforms;
 pub mod resolver;
 pub mod scanner;
+pub mod search_cache;
 pub mod storage;
 pub mod sync;
 pub mod tagger;

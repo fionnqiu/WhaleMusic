@@ -1,7 +1,5 @@
+import { fileIo } from '@kit.CoreFileKit';
 import {
-  ChipGroup,
-  ChipGroupItemOptions,
-  ChipSize,
   ItemRestriction,
   SegmentButton,
   SegmentButtonOptions,
@@ -17,36 +15,43 @@ import {
   Track,
   WhaleCoreBridge
 } from '../bridge/WhaleCoreBridge';
-import { ImmersiveLight } from '../theme/ImmersiveLight';
+import { WhaleTheme } from '../theme/WhaleTheme';
+import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleStore } from '../state/WhaleStore';
 import { TrackRow } from '../components/TrackRow';
 import { SheetNavParam } from '../components/SheetDetailView';
+import { isBuiltinPlatformId, PlatformLogo, platformLogoResource } from '../components/PlatformLogo';
+import { G2Artwork, G2Card, G2ClipBox } from '../components/G2Container';
+import { EmptyStateView } from '../components/EmptyStateView';
 
 /**
- * 搜索结果视图（100% 鸿蒙原生组件）：
- * - 音源筛选采用原生 `ChipGroup`（ULTRA_THIN 沉浸光感）。
- * - 四维搜索维度（单曲 / 歌手 / 专辑 / 歌单）采用原生 `SegmentButton`。
- * - 列表项（歌手/专辑/歌单）交互采用原生 `Button` 容器承接按压反馈与无障碍。
+ * 搜索结果视图（HarmonyOS 7 沉浸光感 + G2 连续圆角重设计）：
+ * - 保持 `searchAll` 全源聚合与跨源去重分页逻辑完全不变；
+ * - 历史标签、歌手/专辑/歌单卡片均升级为无硬边框 G2 圆角容器；
+ * - 结果列表直板机单列 / 折叠屏与平板自动双列（`lanes`），排序菜单接入 `THICK` 沉浸光感。
  */
 @Component
 export struct SearchView {
   @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
-  @StorageLink('wm_activePluginId') activePluginId: string = '';
   @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
+  @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
+  @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
   @Consume('navPathStack') navPathStack: NavPathStack;
 
   @Prop embedded: boolean = false;
   @Prop @Watch('onExternalQueryChanged') externalQuery: string = '';
   @Prop @Watch('onExternalSubmitChanged') submitTick: number = 0;
+  onSelectHistory: (keyword: string) => void = () => {};
 
   @State private query: string = '';
+  @State private hasSearched: boolean = false;
+  @State private searchHistory: string[] = [];
   @State private searchType: SearchType = 'music';
   @State @Watch('onTypeSegmentChanged') typeSelectedIndexes: number[] = [0];
+  @State private sortSourceId: string = '';
   @State private page: number = 1;
   @State private isEnd: boolean = true;
   @State private loading: boolean = false;
-  @State private errorMsg: string = '';
-  @State private toastMsg: string = '';
 
   @State private tracks: Track[] = [];
   @State private artists: ArtistItem[] = [];
@@ -64,20 +69,83 @@ export struct SearchView {
       { text: '歌单' }
     ] as ItemRestriction<SegmentButtonTextItem>,
     multiply: false,
-    fontColor: ImmersiveLight.TEXT_SECONDARY,
+    fontColor: WhaleTheme.TEXT_SECONDARY,
     selectedFontColor: '#FFFFFF',
     fontSize: 12,
     selectedFontSize: 12,
     fontWeight: FontWeight.Medium,
     selectedFontWeight: FontWeight.Bold,
-    backgroundColor: ImmersiveLight.SURFACE_CARD,
-    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
+    backgroundColor: WhaleTheme.SURFACE_CARD,
+    selectedBackgroundColor: WhaleTheme.ACCENT_PRIMARY
   });
 
   aboutToAppear(): void {
+    this.loadSearchHistory();
     if (this.externalQuery.length > 0) {
       this.query = this.externalQuery;
     }
+  }
+
+  private historyFilePath(): string {
+    const filesDir = AppStorage.get<string>('filesDir') ?? '';
+    return filesDir.length > 0 ? `${filesDir}/search_history.json` : '';
+  }
+
+  private loadSearchHistory(): void {
+    const path = this.historyFilePath();
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      if (!fileIo.accessSync(path)) {
+        return;
+      }
+      const raw = fileIo.readTextSync(path);
+      const parsed: Object = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        this.searchHistory = (parsed as string[]).filter((item) => typeof item === 'string' && item.trim().length > 0);
+      }
+    } catch (_err) {
+      // Ignore unreadable history cache.
+    }
+  }
+
+  private saveSearchHistory(): void {
+    const path = this.historyFilePath();
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      const f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, JSON.stringify(this.searchHistory));
+      } finally {
+        fileIo.closeSync(f.fd);
+      }
+    } catch (_err) {
+      // Ignore write failures for non-critical history.
+    }
+  }
+
+  private recordHistory(keyword: string): void {
+    const clean = keyword.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    const next = [clean].concat(this.searchHistory.filter((item: string) => item !== clean)).slice(0, 12);
+    this.searchHistory = next;
+    this.saveSearchHistory();
+  }
+
+  private clearHistory(): void {
+    this.searchHistory = [];
+    this.saveSearchHistory();
+  }
+
+  private selectHistoryKeyword(keyword: string): void {
+    this.query = keyword;
+    this.onSelectHistory(keyword);
+    this.runSearch(true);
   }
 
   onTypeSegmentChanged(): void {
@@ -85,7 +153,7 @@ export struct SearchView {
       const idx = this.typeSelectedIndexes[0];
       if (idx >= 0 && idx < this.searchTypes.length && this.searchTypes[idx] !== this.searchType) {
         this.searchType = this.searchTypes[idx];
-        if (this.query.trim().length > 0) {
+        if (this.hasSearched && this.query.trim().length > 0) {
           this.runSearch(true);
         }
       }
@@ -95,11 +163,11 @@ export struct SearchView {
   onExternalQueryChanged(): void {
     this.query = this.externalQuery;
     if (this.externalQuery.trim().length === 0) {
+      this.hasSearched = false;
       this.tracks = [];
       this.artists = [];
       this.albums = [];
       this.sheets = [];
-      this.errorMsg = '';
     }
   }
 
@@ -113,41 +181,66 @@ export struct SearchView {
     return this.plugins.filter((p) => p.enabled);
   }
 
-  private pluginChipItems(): ChipGroupItemOptions[] {
-    return this.enabledPlugins().map((p: PluginMeta): ChipGroupItemOptions => {
-      return { label: { text: p.name } };
-    });
+  private enabledBuiltinPlatforms(): PluginMeta[] {
+    return this.plugins.filter((p) => p.enabled && p.source_kind === 'builtin_platform');
   }
 
-  private selectedPluginIndex(): number {
-    const enabled = this.enabledPlugins();
-    const idx = enabled.findIndex((p: PluginMeta) => p.id === this.activePluginId);
-    return idx >= 0 ? idx : 0;
+  @Builder
+  SortMenuBuilder() {
+    Menu() {
+      MenuItem({ content: '默认顺序' })
+        .selected(this.sortSourceId.length === 0)
+        .onClick(() => {
+          this.sortSourceId = '';
+          if (this.query.trim().length > 0) {
+            this.runSearch(true);
+          }
+        })
+
+      ForEach(this.enabledBuiltinPlatforms(), (p: PluginMeta) => {
+        MenuItem({
+          startIcon: platformLogoResource(p.id) ?? undefined,
+          content: '优先'
+        })
+          .selected(this.sortSourceId === p.id)
+          .onClick(() => {
+            this.sortSourceId = p.id;
+            if (this.query.trim().length > 0) {
+              this.runSearch(true);
+            }
+          })
+      }, (p: PluginMeta) => p.id)
+    }
   }
 
+  private totalCount(): number {
+    return this.tracks.length + this.artists.length + this.albums.length + this.sheets.length;
+  }
+
+  /**
+   * 全源聚合搜索：不再选择音源，直接查询所有已启用音源。
+   * 第 N 页 = 各音源第 N 页合并去重；只要任一音源还有下一页即可继续加载。
+   */
   private async runSearch(reset: boolean): Promise<void> {
     const trimmed = this.query.trim();
     if (trimmed.length === 0) {
       return;
     }
-    if (this.activePluginId.length === 0) {
-      const firstEnabled = this.enabledPlugins()[0];
-      if (firstEnabled !== undefined) {
-        this.activePluginId = firstEnabled.id;
-      } else {
-        this.errorMsg = '请先在「我的 › 设置」中安装并启用音源';
-        return;
-      }
+    if (this.enabledPlugins().length === 0) {
+      WhaleStore.get().showError('请先在「我的 › 设置」中启用音源');
+      return;
     }
     const targetPage = reset ? 1 : this.page + 1;
+    this.hasSearched = true;
+    this.recordHistory(trimmed);
     this.loading = true;
-    this.errorMsg = '';
     try {
-      const res: SearchResult = await WhaleCoreBridge.search(
-        this.activePluginId,
+      const preferred = this.sortSourceId.length > 0 ? this.sortSourceId : undefined;
+      const res: SearchResult = await WhaleCoreBridge.searchAll(
         trimmed,
         targetPage,
-        this.searchType
+        this.searchType,
+        preferred
       );
       this.page = targetPage;
       this.isEnd = res.is_end;
@@ -157,13 +250,15 @@ export struct SearchView {
         this.albums = res.albums;
         this.sheets = res.sheets;
       } else {
-        this.tracks = this.tracks.concat(res.tracks);
+        // 追加前再去重一次，防止某音源分页重叠导致同一项重复出现。
+        const known = new Set<string>(this.tracks.map((t: Track) => t.uid));
+        this.tracks = this.tracks.concat(res.tracks.filter((t: Track) => !known.has(t.uid)));
         this.artists = this.artists.concat(res.artists);
         this.albums = this.albums.concat(res.albums);
         this.sheets = this.sheets.concat(res.sheets);
       }
     } catch (err) {
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     } finally {
       this.loading = false;
     }
@@ -176,87 +271,203 @@ export struct SearchView {
       coverUrl: sheet.cover_url,
       extraJson: sheet.extra_json,
       isTopList: false,
+      detailKind: 'sheet',
       preloadedSheet: sheet.tracks.length > 0 ? sheet : undefined
     };
     this.navPathStack.pushPath({ name: 'SheetDetail', param: param });
   }
 
+  private openAlbum(album: AlbumItem): void {
+    const param: SheetNavParam = {
+      pluginId: album.plugin_id,
+      title: album.title,
+      coverUrl: album.artwork_url,
+      extraJson: album.extra_json,
+      isTopList: false,
+      detailKind: 'album'
+    };
+    this.navPathStack.pushPath({ name: 'SheetDetail', param: param });
+  }
+
+  private openArtist(artist: ArtistItem): void {
+    const param: SheetNavParam = {
+      pluginId: artist.plugin_id,
+      title: artist.name,
+      coverUrl: artist.avatar_url,
+      extraJson: artist.extra_json,
+      isTopList: false,
+      detailKind: 'artist'
+    };
+    this.navPathStack.pushPath({ name: 'SheetDetail', param: param });
+  }
+
   build() {
-    Column({ space: 8 }) {
-      Column({ space: 8 }) {
+    Column({ space: WhaleTheme.GAP_MD }) {
+      Column({ space: WhaleTheme.GAP_MD }) {
         if (!this.embedded) {
           Column() {
             Search({ value: this.query, placeholder: '搜索歌曲、歌手、专辑或歌单' })
               .searchButton('搜索')
               .height(42)
-              .backgroundColor(ImmersiveLight.SURFACE_INPUT)
+              .borderRadius(WhaleTheme.RADIUS_LG)
+              .backgroundColor(WhaleTheme.SURFACE_CARD)
+              .caretStyle({ color: WhaleTheme.ACCENT_PRIMARY })
               .onChange((val: string) => {
                 this.query = val;
+                if (val.trim().length === 0) {
+                  this.hasSearched = false;
+                  this.tracks = [];
+                  this.artists = [];
+                  this.albums = [];
+                  this.sheets = [];
+                }
               })
               .onSubmit(() => {
                 this.runSearch(true);
               })
           }
-          .padding({ left: 16, right: 16, top: 8 })
+          .padding({
+            left: WhaleTheme.pageMargin(this.breakpoint),
+            right: WhaleTheme.pageMargin(this.breakpoint),
+            top: 8
+          })
         }
 
-        if (this.enabledPlugins().length > 0) {
-          ChipGroup({
-            items: this.pluginChipItems(),
-            itemStyle: {
-              size: ChipSize.SMALL,
-              backgroundColor: Color.Transparent,
-              fontColor: ImmersiveLight.TEXT_PRIMARY,
-              selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
-              selectedFontColor: '#FFFFFF'
-            },
-            backgroundSystemMaterial: ImmersiveLight.createUltraThinMaterial(),
-            selectedIndexes: [this.selectedPluginIndex()],
-            multiple: false,
-            chipGroupSpace: { itemSpace: 8, startSpace: 16, endSpace: 16 },
-            chipGroupPadding: { top: 2, bottom: 2 },
-            onChange: (indexes: Array<number>) => {
-              const enabled = this.enabledPlugins();
-              if (indexes.length > 0 && indexes[0] >= 0 && indexes[0] < enabled.length) {
-                this.activePluginId = enabled[indexes[0]].id;
-                if (this.query.trim().length > 0) {
-                  this.runSearch(true);
+        // 未执行真正搜索前不展示分类（单曲/歌手/专辑/歌单）和排序筛选
+        if (this.hasSearched) {
+          Column() {
+            SegmentButton({
+              options: this.typeSegmentOptions,
+              selectedIndexes: $typeSelectedIndexes,
+              enableStateAnimation: true
+            })
+          }
+          .width('100%')
+          .padding({
+            left: WhaleTheme.pageMargin(this.breakpoint),
+            right: WhaleTheme.pageMargin(this.breakpoint)
+          })
+        }
+      }
+
+      if (this.hasSearched && this.enabledBuiltinPlatforms().length > 0) {
+        Row({ space: 8 }) {
+          Text(`共 ${this.totalCount()} 条结果`)
+            .fontSize(WhaleTheme.BODY_S)
+            .fontColor(WhaleTheme.TEXT_MUTED)
+            .layoutWeight(1)
+
+          G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+            Button({ type: ButtonType.Normal, stateEffect: true }) {
+              Row({ space: 6 }) {
+                if (this.sortSourceId.length > 0 && isBuiltinPlatformId(this.sortSourceId)) {
+                  PlatformLogo({ platformId: this.sortSourceId, logoSize: 16 })
+                  Text('优先')
+                    .fontSize(WhaleTheme.BODY_S)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                } else {
+                  Text('默认排序')
+                    .fontSize(WhaleTheme.BODY_S)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(WhaleTheme.TEXT_PRIMARY)
                 }
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(12)
+                  .fontColor([WhaleTheme.TEXT_SECONDARY])
               }
             }
-          })
-        }
-
-        Column() {
-          SegmentButton({
-            options: this.typeSegmentOptions,
-            selectedIndexes: $typeSelectedIndexes,
-            enableStateAnimation: true
-          })
+            .height(WhaleTheme.TOUCH_MIN)
+            .padding({ left: 14, right: 12 })
+            .backgroundColor(WhaleTheme.SURFACE_CARD)
+            .borderRadius(WhaleTheme.RADIUS_LG)
+            .bindMenu(this.SortMenuBuilder(), {
+              systemMaterial: WhaleTheme.createThickMaterial()
+            })
+          }
         }
         .width('100%')
-        .padding({ left: 16, right: 16 })
+        .padding({
+          left: WhaleTheme.pageMargin(this.breakpoint),
+          right: WhaleTheme.pageMargin(this.breakpoint)
+        })
       }
 
-      if (this.toastMsg.length > 0) {
-        Text(this.toastMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_EMERALD)
-          .padding({ left: 16, right: 16 })
-      }
-      if (this.errorMsg.length > 0) {
-        Text(this.errorMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_ROSE)
-          .padding({ left: 16, right: 16 })
-      }
+      if (!this.hasSearched) {
+        if (this.searchHistory.length > 0) {
+          Column({ space: WhaleTheme.GAP_CARD }) {
+            Row() {
+              Text('搜索历史')
+                .fontSize(WhaleTheme.SUBTITLE_M)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(WhaleTheme.TEXT_PRIMARY)
+              Blank()
+              Button('清空', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(WhaleTheme.TOUCH_MIN)
+                .fontSize(WhaleTheme.BODY_S)
+                .fontColor(WhaleTheme.TEXT_MUTED)
+                .onClick(() => {
+                  this.clearHistory();
+                })
+            }
+            .width('100%')
 
-      if (this.loading && this.tracks.length === 0 && this.artists.length === 0 && this.albums.length === 0 && this.sheets.length === 0) {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.searchHistory, (kw: string) => {
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                    Button({ type: ButtonType.Normal, stateEffect: true }) {
+                      Text(kw)
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .height(WhaleTheme.TOUCH_MIN)
+                    .padding({ left: 16, right: 16 })
+                    .backgroundColor(WhaleTheme.SURFACE_CARD)
+                    .borderRadius(WhaleTheme.RADIUS_LG)
+                    .onClick(() => {
+                      this.selectHistoryKeyword(kw);
+                    })
+                  }
+                }
+                .margin({ right: 8, bottom: 8 })
+              }, (kw: string) => kw)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding({
+            left: WhaleTheme.pageMargin(this.breakpoint),
+            right: WhaleTheme.pageMargin(this.breakpoint),
+            top: 8
+          })
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Column() {
+            EmptyStateView({
+              icon: $r('sys.symbol.magnifyingglass'),
+              title: '全源聚合搜索',
+              subtitle: '输入关键词，同时检索全部已启用音乐平台的歌曲、歌手、专辑与歌单'
+            })
+          }
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        }
+      } else if (
+        this.loading &&
+        this.tracks.length === 0 &&
+        this.artists.length === 0 &&
+        this.albums.length === 0 &&
+        this.sheets.length === 0
+      ) {
         Column({ space: 10 }) {
-          LoadingProgress().width(32).height(32).color(ImmersiveLight.ACCENT_PRIMARY)
-          Text('正在搜索...')
-            .fontSize(13)
-            .fontColor(ImmersiveLight.TEXT_SECONDARY)
+          LoadingProgress().width(32).height(32).color(WhaleTheme.ACCENT_PRIMARY)
+          Text('正在全源搜索…')
+            .fontSize(WhaleTheme.BODY_M)
+            .fontColor(WhaleTheme.TEXT_SECONDARY)
         }
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
@@ -266,199 +477,219 @@ export struct SearchView {
         this.albums.length === 0 &&
         this.sheets.length === 0
       ) {
-        Column({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass'))
-            .fontSize(40)
-            .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-          Text(this.enabledPlugins().length === 0 ? '请先在「我的 › 设置」中安装或启用音源' : '输入关键词后点击搜索开始全源检索')
-            .fontSize(14)
-            .fontColor(ImmersiveLight.TEXT_SECONDARY)
-            .textAlign(TextAlign.Center)
-            .padding({ left: 24, right: 24 })
+        Column() {
+          EmptyStateView({
+            icon: $r('sys.symbol.magnifyingglass'),
+            title: this.enabledPlugins().length === 0 ? '请先启用音源' : '未找到相关结果',
+            subtitle: this.enabledPlugins().length === 0
+              ? '前往「我的 › 设置」开启平台或落雪音源后再搜索'
+              : '可尝试更换关键词或切换筛选维度'
+          })
         }
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
       } else {
-        List({ space: 6 }) {
+        List({ space: 10 }) {
           if (this.searchType === 'music') {
             ForEach(this.tracks, (track: Track) => {
               ListItem() {
-                TrackRow({
-                  track: track,
-                  isActive: this.currentTrack?.uid === track.uid,
-                  onPlay: () => {
-                    WhaleStore.get().playTrack(track, this.tracks);
-                  },
-                  onNotify: (msg: string) => {
-                    this.toastMsg = msg;
-                  }
-                })
+                G2Card({
+                  radius: WhaleTheme.RADIUS_MD,
+                  cardPadding: { left: 2, right: 2, top: 2, bottom: 2 }
+                }) {
+                  TrackRow({
+                    track: track,
+                    isActive: this.currentTrack?.uid === track.uid,
+                    showDivider: false,
+                    onPlay: () => {
+                      WhaleStore.get().playTrack(track, this.tracks);
+                    }
+                  })
+                }
               }
             }, (track: Track) => track.uid)
           } else if (this.searchType === 'artist') {
             ForEach(this.artists, (artist: ArtistItem) => {
               ListItem() {
-                Row({ space: 12 }) {
-                  if (artist.avatar_url && artist.avatar_url.length > 0) {
-                    Image(artist.avatar_url)
-                      .width(52)
-                      .height(52)
-                      .borderRadius(26)
-                      .objectFit(ImageFit.Cover)
-                      .clip(true)
-                  } else {
-                    Column() {
-                      SymbolGlyph($r('sys.symbol.person_fill'))
-                        .fontSize(22)
-                        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                    }
-                    .width(52)
-                    .height(52)
-                    .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                    .borderRadius(26)
+                G2Card({
+                  radius: WhaleTheme.RADIUS_MD,
+                  cardPadding: 12,
+                  clickable: true,
+                  onCardClick: () => {
+                    this.openArtist(artist);
                   }
-                  Column({ space: 3 }) {
-                    Text(artist.name)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(artist.works_num !== undefined ? `作品数 ${artist.works_num}` : artist.plugin_id)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .width('100%')
-                .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD)
-                .borderRadius(14)
-              }
-            }, (a: ArtistItem) => `${a.plugin_id}_${a.raw_id}`)
-          } else if (this.searchType === 'album') {
-            ForEach(this.albums, (album: AlbumItem) => {
-              ListItem() {
-                Row({ space: 12 }) {
-                  if (album.artwork_url && album.artwork_url.length > 0) {
-                    Image(album.artwork_url)
-                      .width(52)
-                      .height(52)
-                      .borderRadius(8)
-                      .objectFit(ImageFit.Cover)
-                      .clip(true)
-                  } else {
-                    Column() {
-                      SymbolGlyph($r('sys.symbol.opticaldisc'))
-                        .fontSize(24)
-                        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                    }
-                    .width(52)
-                    .height(52)
-                    .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                    .borderRadius(8)
-                  }
-                  Column({ space: 3 }) {
-                    Text(album.title)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                      .maxLines(1)
-                    Text(`${album.artist ?? '未知歌手'}${album.date ? ` · ${album.date}` : ''}`)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                      .maxLines(1)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .width('100%')
-                .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD)
-                .borderRadius(14)
-              }
-            }, (al: AlbumItem) => `${al.plugin_id}_${al.raw_id}`)
-          } else {
-            ForEach(this.sheets, (sheet: MusicSheet) => {
-              ListItem() {
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
-                  Row({ space: 12 }) {
-                    if (sheet.cover_url && sheet.cover_url.length > 0) {
-                      Image(sheet.cover_url)
-                        .width(52)
-                        .height(52)
-                        .borderRadius(8)
-                        .objectFit(ImageFit.Cover)
-                        .clip(true)
-                    } else {
-                      Column() {
-                        SymbolGlyph($r('sys.symbol.music_note_list'))
-                          .fontSize(24)
-                          .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                      }
-                      .width(52)
-                      .height(52)
-                      .justifyContent(FlexAlign.Center)
-                      .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                      .borderRadius(8)
-                    }
-                    Column({ space: 3 }) {
-                      Text(sheet.title)
-                        .fontSize(15)
+                }) {
+                  Row({ space: WhaleTheme.LIST_TRAILING_GAP }) {
+                    G2Artwork({
+                      imageUrl: artist.avatar_url ?? '',
+                      fixedSize: 52,
+                      isCircle: true,
+                      placeholderIcon: $r('sys.symbol.person_fill'),
+                      iconSize: 22
+                    })
+
+                    Column({ space: WhaleTheme.GAP_TEXT_V }) {
+                      Text(artist.name)
+                        .fontSize(WhaleTheme.BODY_M)
                         .fontWeight(FontWeight.Medium)
-                        .fontColor(ImmersiveLight.TEXT_PRIMARY)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
                         .maxLines(1)
-                      Text(sheet.artist ?? sheet.plugin_id)
-                        .fontSize(12)
-                        .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Row({ space: 6 }) {
+                        PlatformLogo({ platformId: artist.plugin_id, logoSize: 14 })
+                        if (artist.works_num !== undefined) {
+                          Text(`作品数 ${artist.works_num}`)
+                            .fontSize(WhaleTheme.BODY_S)
+                            .fontColor(WhaleTheme.TEXT_SECONDARY)
+                        }
+                      }
                     }
                     .layoutWeight(1)
                     .alignItems(HorizontalAlign.Start)
 
                     SymbolGlyph($r('sys.symbol.chevron_right'))
                       .fontSize(15)
-                      .fontColor([ImmersiveLight.TEXT_MUTED])
+                      .fontColor([WhaleTheme.TEXT_MUTED])
                   }
                   .width('100%')
                 }
-                .width('100%')
-                .padding(12)
-                .backgroundColor(ImmersiveLight.SURFACE_CARD)
-                .borderRadius(14)
-                .onClick(() => {
-                  this.openSheet(sheet);
-                })
+              }
+            }, (a: ArtistItem) => `${a.plugin_id}_${a.raw_id}`)
+          } else if (this.searchType === 'album') {
+            ForEach(this.albums, (album: AlbumItem) => {
+              ListItem() {
+                G2Card({
+                  radius: WhaleTheme.RADIUS_MD,
+                  cardPadding: 12,
+                  clickable: true,
+                  onCardClick: () => {
+                    this.openAlbum(album);
+                  }
+                }) {
+                  Row({ space: WhaleTheme.LIST_TRAILING_GAP }) {
+                    G2Artwork({
+                      imageUrl: album.artwork_url ?? '',
+                      fixedSize: 52,
+                      radius: WhaleTheme.RADIUS_SM,
+                      placeholderIcon: $r('sys.symbol.opticaldisc'),
+                      iconSize: 24
+                    })
+
+                    Column({ space: WhaleTheme.GAP_TEXT_V }) {
+                      Text(album.title)
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Row({ space: 6 }) {
+                        PlatformLogo({ platformId: album.plugin_id, logoSize: 14 })
+                        Text(`${album.artist ?? '未知歌手'}${album.date ? ` · ${album.date}` : ''}`)
+                          .fontSize(WhaleTheme.BODY_S)
+                          .fontColor(WhaleTheme.TEXT_SECONDARY)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                      }
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    SymbolGlyph($r('sys.symbol.chevron_right'))
+                      .fontSize(15)
+                      .fontColor([WhaleTheme.TEXT_MUTED])
+                  }
+                  .width('100%')
+                }
+              }
+            }, (al: AlbumItem) => `${al.plugin_id}_${al.raw_id}`)
+          } else {
+            ForEach(this.sheets, (sheet: MusicSheet) => {
+              ListItem() {
+                G2Card({
+                  radius: WhaleTheme.RADIUS_MD,
+                  cardPadding: 12,
+                  clickable: true,
+                  onCardClick: () => {
+                    this.openSheet(sheet);
+                  }
+                }) {
+                  Row({ space: WhaleTheme.LIST_TRAILING_GAP }) {
+                    G2Artwork({
+                      imageUrl: sheet.cover_url ?? '',
+                      fixedSize: 52,
+                      radius: WhaleTheme.RADIUS_SM,
+                      placeholderIcon: $r('sys.symbol.music_note_list'),
+                      iconSize: 24
+                    })
+
+                    Column({ space: WhaleTheme.GAP_TEXT_V }) {
+                      Text(sheet.title)
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Row({ space: 6 }) {
+                        PlatformLogo({ platformId: sheet.plugin_id, logoSize: 14 })
+                        if ((sheet.artist ?? '').length > 0) {
+                          Text(sheet.artist ?? '')
+                            .fontSize(WhaleTheme.BODY_S)
+                            .fontColor(WhaleTheme.TEXT_SECONDARY)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+                        }
+                      }
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    SymbolGlyph($r('sys.symbol.chevron_right'))
+                      .fontSize(15)
+                      .fontColor([WhaleTheme.TEXT_MUTED])
+                  }
+                  .width('100%')
+                }
               }
             }, (sh: MusicSheet) => `${sh.plugin_id}_${sh.raw_id}`)
           }
 
           if (!this.isEnd) {
             ListItem() {
-              Button(this.loading ? '正在加载更多...' : '加载更多')
-                .width('100%')
-                .height(38)
-                .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                .onClick(() => {
-                  this.runSearch(false);
-                })
+              G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                Button(this.loading ? '正在加载更多…' : '加载更多')
+                  .width('100%')
+                  .height(44)
+                  .fontSize(WhaleTheme.BODY_M)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                  .backgroundColor(WhaleTheme.ACCENT_SOFT)
+                  .borderRadius(WhaleTheme.RADIUS_LG)
+                  .onClick(() => {
+                    this.runSearch(false);
+                  })
+              }
             }
           }
 
           ListItem() {
-            Column().height(160)
+            Column().height(WhaleTheme.tabContentBottomInset(this.bottomSafeVp))
           }
         }
+        .lanes(this.breakpoint === 'sm' ? 1 : 2, WhaleTheme.GAP_CARD)
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: 12, right: 12 })
+        .padding({
+          left: WhaleTheme.pageMargin(this.breakpoint),
+          right: WhaleTheme.pageMargin(this.breakpoint)
+        })
+        .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ImmersiveLight.PAGE_BG)
+    .backgroundColor(this.embedded ? Color.Transparent : WhaleTheme.PAGE_BG)
   }
 }

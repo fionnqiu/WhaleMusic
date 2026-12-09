@@ -46,29 +46,47 @@ struct WhaleMarkShape: Shape {
     }
 }
 
-/// Gradient continuous-corner app icon badge used inside onboarding, empty states, and settings.
+/// Loads bundled high-resolution brand artwork (`AppIcon.png` and transparent `WhaleLogoCutout.png`).
+private enum WhaleBrandResources {
+    static let cutoutImage: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "WhaleLogoCutout", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+
+    static let appIconImage: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+}
+
+/// Transparent cutout brand logo rendered inside sidebar lockups, empty states, and settings.
 struct WhaleAppIconView: View {
     var size: CGFloat = 48
 
     var body: some View {
-        let radius = size * 0.24
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        ZStack {
-            shape.fill(WhaleTheme.brandGradient)
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [.white.opacity(0.45), .white.opacity(0.06)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: max(0.75, size * 0.025)
-            )
-            WhaleMarkShape()
-                .fill(.white)
-                .frame(width: size * 0.68, height: size * 0.68)
+        if let cutout = WhaleBrandResources.cutoutImage {
+            Image(nsImage: cutout)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .shadow(color: WhaleTheme.accentColor.opacity(0.18), radius: size * 0.12, y: size * 0.04)
+        } else {
+            let radius = size * 0.24
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            ZStack {
+                shape.fill(WhaleTheme.brandGradient)
+                WhaleMarkShape()
+                    .fill(.white)
+                    .frame(width: size * 0.68, height: size * 0.68)
+            }
+            .frame(width: size, height: size)
+            .shadow(color: WhaleTheme.accentColor.opacity(0.24), radius: size * 0.16, y: size * 0.06)
         }
-        .frame(width: size, height: size)
-        .shadow(color: WhaleTheme.accentColor.opacity(0.24), radius: size * 0.16, y: size * 0.06)
     }
 }
 
@@ -83,12 +101,8 @@ struct WhaleBrandLockup: View {
                 Text("WhaleMusic")
                     .font(compact ? .subheadline.weight(.bold) : .title3.weight(.bold))
                 if !compact {
-                    Text("鲸音 · 纯本地跨端 Hi-Fi")
+                    Text("纯本地跨端 Hi-Fi")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("鲸音")
-                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -96,11 +110,32 @@ struct WhaleBrandLockup: View {
     }
 }
 
-/// Generates a crisp 512×512 Dock / App icon at runtime (also used by `swift run` launches
-/// where no `.app` bundle Info.plist icon exists yet).
+/// Generates a crisp Dock / App icon at runtime (also used by `swift run` launches
+/// where no `.app` bundle Info.plist icon exists yet), backed by the bundled `AppIcon.png`.
 enum WhaleDockIconFactory {
     static func makeIconImage(pixelSize: Int = 512) -> NSImage {
         let size = CGFloat(pixelSize)
+        if let bundled = WhaleBrandResources.appIconImage,
+           let cgSrc = bundled.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            if let ctx = CGContext(
+                data: nil,
+                width: pixelSize,
+                height: pixelSize,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(cgSrc, in: CGRect(x: 0, y: 0, width: size, height: size))
+                if let resized = ctx.makeImage() {
+                    return NSImage(cgImage: resized, size: NSSize(width: size, height: size))
+                }
+            }
+            return bundled
+        }
+
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(
             data: nil,

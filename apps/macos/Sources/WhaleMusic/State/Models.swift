@@ -146,20 +146,90 @@ extension FfiAudioQuality: CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .low: return "流畅 (128k)"
-        case .standard: return "标准 (192k)"
-        case .high: return "极高 (320k)"
-        case .super: return "无损 (FLAC)"
+        case .low: return "标准"
+        case .standard: return "高品质"
+        case .high: return "极高"
+        case .super: return "无损"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .low: return "流畅"
-        case .standard: return "标准"
+        case .low: return "标准"
+        case .standard: return "高品质"
         case .high: return "极高"
         case .super: return "无损"
         }
+    }
+}
+
+extension FfiQualityOption: Identifiable {
+    /// 不同音质档位对应的 SF Symbol 图标与主题色调，用于播控音质入口直观区分档位。
+    static func visualSpec(forQualityId rawId: String, isLocal: Bool = false) -> (symbol: String, tint: Color) {
+        if isLocal {
+            return ("internaldrive.fill", .green)
+        }
+        switch rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "master":
+            return ("crown.fill", Color(red: 0.96, green: 0.78, blue: 0.37))
+        case "atmos_plus", "atmosplus":
+            return ("dot.radiowaves.left.and.right", Color(red: 0.58, green: 0.77, blue: 0.99))
+        case "atmos", "atmos_2", "spatial":
+            return ("wave.3.right.circle.fill", Color(red: 0.40, green: 0.91, blue: 0.98))
+        case "hires", "hi-res", "hi_res":
+            return ("sparkles", Color(red: 0.98, green: 0.75, blue: 0.14))
+        case "flac24bit", "sq24", "hr":
+            return ("hifispeaker.fill", Color(red: 0.99, green: 0.90, blue: 0.54))
+        case "flac", "super", "lossless", "sq":
+            return ("waveform.circle.fill", Color(red: 0.43, green: 0.91, blue: 0.72))
+        case "320k", "high", "hq":
+            return ("waveform", Color(red: 0.56, green: 0.84, blue: 1.0))
+        case "192k", "standard":
+            return ("music.note", .primary)
+        case "128k", "low":
+            return ("speaker.wave.1", .secondary)
+        default:
+            return ("waveform.circle", .secondary)
+        }
+    }
+
+    var qualitySymbolName: String {
+        Self.visualSpec(forQualityId: id).symbol
+    }
+
+    var qualityTintColor: Color {
+        Self.visualSpec(forQualityId: id).tint
+    }
+}
+
+extension FfiPlayableSource {
+    /// 兼容旧版或本地音源未填写细分音质 ID 时的兜底映射。
+    var resolvedQualityId: String {
+        if let qualityId, !qualityId.isEmpty {
+            return qualityId
+        }
+        switch quality {
+        case .low: return "128k"
+        case .standard: return "192k"
+        case .high: return "320k"
+        case .super: return "flac"
+        }
+    }
+
+    /// 返回当前解析流实际生效的中文音质标签，优先使用内核细分层级名。
+    var resolvedQualityLabel: String {
+        if let qualityLabel, !qualityLabel.isEmpty {
+            return qualityLabel
+        }
+        return quality.shortLabel
+    }
+
+    var qualitySymbolName: String {
+        FfiQualityOption.visualSpec(forQualityId: resolvedQualityId, isLocal: isLocal).symbol
+    }
+
+    var qualityTintColor: Color {
+        FfiQualityOption.visualSpec(forQualityId: resolvedQualityId, isLocal: isLocal).tint
     }
 }
 
@@ -234,7 +304,6 @@ extension FfiTrack: Identifiable {
 extension FfiPlaylist: Identifiable {}
 extension FfiDownloadTask: Identifiable {}
 extension FfiPluginMeta: Identifiable {}
-extension FfiSubscription: Identifiable {}
 extension FfiLocalTrack: Identifiable {}
 extension FfiRecommendTag: Identifiable {}
 
@@ -256,6 +325,10 @@ extension FfiArtistItem: Identifiable {
 
 extension FfiAlbumItem: Identifiable {
     public var id: String { "\(pluginId)::\(rawId)" }
+}
+
+extension FfiTrackSourceOption: Identifiable {
+    public var id: String { pluginId }
 }
 
 extension FfiPluginLogEntry: Identifiable {

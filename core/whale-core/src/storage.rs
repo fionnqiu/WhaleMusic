@@ -1,15 +1,17 @@
+use crate::builtin::stored_builtin_by_id;
 use crate::error::WhaleError;
 use crate::models::{
     AppSettings, AudioQuality, DownloadState, DownloadTask, LocalTrack, Playlist, PluginMeta,
-    Subscription, SyncFavoriteRecord, SyncPlaylistRecord, SyncPlaylistTrackRecord,
-    SyncPluginRecord, SyncSettingRecord, SyncSnapshot, SyncSubscriptionRecord, Track,
+    SyncFavoriteRecord, SyncPlaylistRecord, SyncPlaylistTrackRecord, SyncPluginRecord,
+    SyncSettingRecord, SyncSnapshot, Track,
 };
+use crate::platforms::{canonical_platform_id, is_builtin_platform};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use whale_plugin_runtime::RawUserVariableSpec;
+use whale_plugin_runtime::{looks_like_lx_source, RawUserVariableSpec};
 
 const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -23,6 +25,7 @@ pub struct StoredPlugin {
     pub enabled: bool,
     pub user_vars: HashMap<String, String>,
     pub meta_json: String,
+    pub priority: i32,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
@@ -84,6 +87,7 @@ impl Database {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 user_vars_json TEXT NOT NULL DEFAULT '{}',
                 meta_json TEXT NOT NULL DEFAULT '{}',
+                priority INTEGER NOT NULL DEFAULT 100,
                 updated_at INTEGER NOT NULL,
                 deleted_at INTEGER
             );
@@ -174,7 +178,279 @@ impl Database {
             "#,
         )
         .map_err(|e| WhaleError::StorageError(format!("schema init failed: {e}")))?;
+
+        Self::ensure_plugins_priority_column(&conn)?;
+        Self::migrate_legacy_musicfree_to_lx(&conn)?;
         Ok(())
+    }
+
+    fn ensure_plugins_priority_column(conn: &Connection) -> Result<(), WhaleError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(plugins)")
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?
+            .filter_map(Result::ok)
+            .collect();
+        if !cols.iter().any(|c| c == "priority") {
+            conn.execute(
+                "ALTER TABLE plugins ADD COLUMN priority INTEGER NOT NULL DEFAULT 100",
+                [],
+            )
+            .map_err(|e| WhaleError::StorageError(format!("add priority column failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Smoothly migrates legacy MusicFree-era records (`builtin_netease` /
+    /// `builtin_qq` tracks, favorites, playlists, history, downloads) onto
+    /// canonical LX platform ids (`wy` / `tx`), and soft-deletes legacy
+    /// MusicFree JS plugins and subscriptions. Idempotent across restarts.
+    fn migrate_legacy_musicfree_to_lx(conn: &Connection) -> Result<(), WhaleError> {
+        let now = Utc::now().timestamp_millis();
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| WhaleError::StorageError(format!("migration begin failed: {e}")))?;
+
+        let result = (|| -> Result<(), WhaleError> {
+            // 1. Migrate legacy built-in plugin rows (`builtin_netease` -> `wy`, `builtin_qq` -> `tx`).
+            for (old_id, new_id) in [("builtin_netease", "wy"), ("builtin_qq", "tx")] {
+                let old_row = conn
+                    .query_row(
+                        "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1",
+                        params![old_id],
+                        Self::map_stored_plugin,
+                    )
+                    .optional()
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+
+                if let Some(old_plugin) = old_row {
+                    let has_new: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM plugins WHERE id = ?1",
+                            params![new_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?
+                        .is_some();
+
+                    if !has_new {
+                        if let Some(mut new_rec) = stored_builtin_by_id(new_id, now) {
+                            new_rec.enabled = old_plugin.enabled;
+                            new_rec.user_vars = old_plugin.user_vars;
+                            new_rec.deleted_at = old_plugin.deleted_at;
+                            let vars_json = serde_json::to_string(&new_rec.user_vars)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            conn.execute(
+                                r#"
+                                INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                "#,
+                                params![
+                                    new_rec.id,
+                                    new_rec.name,
+                                    new_rec.version,
+                                    new_rec.src_url,
+                                    new_rec.code,
+                                    if new_rec.enabled { 1i64 } else { 0i64 },
+                                    vars_json,
+                                    new_rec.meta_json,
+                                    new_rec.priority,
+                                    new_rec.updated_at,
+                                    new_rec.deleted_at,
+                                ],
+                            )
+                            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                        }
+                    }
+                    conn.execute("DELETE FROM plugins WHERE id = ?1", params![old_id])
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                }
+            }
+
+            // 2. Migrate legacy tracks & foreign-key-like track_uid references (`builtin_*` -> `wy`/`tx`).
+            let legacy_tracks: Vec<Track> = {
+                let mut stmt = conn
+                    .prepare("SELECT uid, plugin_id, raw_id, title, artist, album, duration_sec, artwork_url, extra_json FROM tracks WHERE plugin_id IN ('builtin_netease', 'builtin_qq')")
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], Self::map_track)
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                let mut list = Vec::new();
+                for r in rows {
+                    list.push(r.map_err(|e| WhaleError::StorageError(e.to_string()))?);
+                }
+                list
+            };
+
+            for old_track in legacy_tracks {
+                let new_pid = canonical_platform_id(&old_track.plugin_id).to_string();
+                let new_uid = Track::compute_uid(&new_pid, &old_track.raw_id);
+                let mut extra_obj = serde_json::from_str::<serde_json::Value>(&old_track.extra_json)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                extra_obj.insert("source".to_string(), serde_json::json!(new_pid));
+                extra_obj
+                    .entry("id")
+                    .or_insert_with(|| serde_json::json!(old_track.raw_id));
+                extra_obj
+                    .entry("songmid")
+                    .or_insert_with(|| serde_json::json!(old_track.raw_id));
+                extra_obj
+                    .entry("name")
+                    .or_insert_with(|| serde_json::json!(old_track.title));
+                extra_obj
+                    .entry("singer")
+                    .or_insert_with(|| serde_json::json!(old_track.artist));
+
+                let migrated_track = Track {
+                    uid: new_uid.clone(),
+                    plugin_id: new_pid,
+                    raw_id: old_track.raw_id.clone(),
+                    title: old_track.title.clone(),
+                    artist: old_track.artist.clone(),
+                    album: old_track.album.clone(),
+                    duration_sec: old_track.duration_sec,
+                    artwork_url: old_track.artwork_url.clone(),
+                    extra_json: serde_json::Value::Object(extra_obj).to_string(),
+                };
+                Self::upsert_track_with_conn(conn, &migrated_track)?;
+
+                // Migrate favorites without violating PRIMARY KEY(track_uid).
+                let old_fav: Option<(i64, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT added_at, deleted_at FROM favorites WHERE track_uid = ?1",
+                        params![old_track.uid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                if let Some((added_at, deleted_at)) = old_fav {
+                    let has_new_fav: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM favorites WHERE track_uid = ?1",
+                            params![new_uid],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?
+                        .is_some();
+                    if has_new_fav {
+                        if deleted_at.is_none() {
+                            conn.execute(
+                                "UPDATE favorites SET deleted_at = NULL, added_at = MAX(added_at, ?2) WHERE track_uid = ?1",
+                                params![new_uid, added_at],
+                            )
+                            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                        }
+                        conn.execute(
+                            "DELETE FROM favorites WHERE track_uid = ?1",
+                            params![old_track.uid],
+                        )
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    } else {
+                        conn.execute(
+                            "UPDATE favorites SET track_uid = ?2 WHERE track_uid = ?1",
+                            params![old_track.uid, new_uid],
+                        )
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    }
+                }
+
+                // Migrate playlist_tracks without violating PRIMARY KEY(playlist_id, track_uid).
+                let pl_ids: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare("SELECT playlist_id FROM playlist_tracks WHERE track_uid = ?1")
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![old_track.uid], |r| r.get::<_, String>(0))
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    rows.filter_map(Result::ok).collect()
+                };
+                for pl_id in pl_ids {
+                    let has_new_pt: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND track_uid = ?2",
+                            params![pl_id, new_uid],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?
+                        .is_some();
+                    if has_new_pt {
+                        conn.execute(
+                            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_uid = ?2",
+                            params![pl_id, old_track.uid],
+                        )
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    } else {
+                        conn.execute(
+                            "UPDATE playlist_tracks SET track_uid = ?3 WHERE playlist_id = ?1 AND track_uid = ?2",
+                            params![pl_id, old_track.uid, new_uid],
+                        )
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    }
+                }
+
+                conn.execute(
+                    "UPDATE play_history SET track_uid = ?2 WHERE track_uid = ?1",
+                    params![old_track.uid, new_uid],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                conn.execute(
+                    "UPDATE download_tasks SET track_uid = ?2 WHERE track_uid = ?1",
+                    params![old_track.uid, new_uid],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                conn.execute(
+                    "DELETE FROM tracks WHERE uid = ?1",
+                    params![old_track.uid],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            }
+
+            // 3. Soft-delete legacy MusicFree JS plugins and subscriptions.
+            let active_plugins: Vec<(String, String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, code, meta_json FROM plugins WHERE deleted_at IS NULL")
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for (id, code, meta_json) in active_plugins {
+                if is_builtin_platform(&id) {
+                    continue;
+                }
+                if !meta_json.contains("lx_source") && !looks_like_lx_source(&code) {
+                    conn.execute(
+                        "UPDATE plugins SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+                        params![id, now],
+                    )
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                }
+            }
+            conn.execute(
+                "UPDATE subscriptions SET deleted_at = ?1, updated_at = ?1 WHERE deleted_at IS NULL",
+                params![now],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .map_err(|e| WhaleError::StorageError(format!("migration commit failed: {e}"))),
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, WhaleError> {
@@ -191,8 +467,8 @@ impl Database {
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         conn.execute(
             r#"
-            INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, updated_at, deleted_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 version = excluded.version,
@@ -201,6 +477,7 @@ impl Database {
                 enabled = excluded.enabled,
                 user_vars_json = excluded.user_vars_json,
                 meta_json = excluded.meta_json,
+                priority = excluded.priority,
                 updated_at = excluded.updated_at,
                 deleted_at = excluded.deleted_at
             "#,
@@ -213,6 +490,7 @@ impl Database {
                 if plugin.enabled { 1i64 } else { 0i64 },
                 user_vars_json,
                 plugin.meta_json,
+                plugin.priority,
                 plugin.updated_at,
                 plugin.deleted_at,
             ],
@@ -225,7 +503,7 @@ impl Database {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, updated_at, deleted_at FROM plugins WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
                 Self::map_stored_plugin,
             )
@@ -237,9 +515,9 @@ impl Database {
     pub fn list_stored_plugins(&self, only_enabled: bool) -> Result<Vec<StoredPlugin>, WhaleError> {
         let conn = self.lock_conn()?;
         let sql = if only_enabled {
-            "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL AND enabled = 1 ORDER BY name ASC"
+            "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL AND enabled = 1 ORDER BY priority ASC, name ASC"
         } else {
-            "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL ORDER BY name ASC"
+            "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL ORDER BY priority ASC, name ASC"
         };
         let mut stmt = conn
             .prepare(sql)
@@ -252,6 +530,42 @@ impl Database {
             out.push(item.map_err(|e| WhaleError::StorageError(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn next_lx_priority(&self) -> Result<i32, WhaleError> {
+        let conn = self.lock_conn()?;
+        let max_p: Option<i32> = conn
+            .query_row(
+                "SELECT MAX(priority) FROM plugins WHERE deleted_at IS NULL AND id NOT IN ('wy', 'tx')",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?
+            .flatten();
+        Ok(max_p.map(|p| p.max(90) + 10).unwrap_or(100))
+    }
+
+    pub fn reorder_lx_sources(&self, ordered_ids: &[String]) -> Result<(), WhaleError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let now = Utc::now().timestamp_millis();
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            if is_builtin_platform(id) {
+                continue;
+            }
+            let priority = 100 + (idx as i32) * 10;
+            tx.execute(
+                "UPDATE plugins SET priority = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
+                params![id, priority, now],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(())
     }
 
     pub fn list_plugins_meta(&self) -> Result<Vec<PluginMeta>, WhaleError> {
@@ -306,6 +620,24 @@ impl Database {
         Ok(())
     }
 
+    /// Loads a plugin row including soft-deleted ones, or `None` if absent.
+    ///
+    /// Built-in source registration needs this distinction: a soft-deleted
+    /// built-in counts as present (so it is not silently re-created on launch),
+    /// while an absent one does not.
+    pub fn get_plugin_any_state(&self, id: &str) -> Result<Option<StoredPlugin>, WhaleError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE id = ?1",
+                params![id],
+                Self::map_stored_plugin,
+            )
+            .optional()
+            .map_err(|e| WhaleError::StorageError(format!("get_plugin_any_state failed: {e}")))?;
+        Ok(row)
+    }
+
     pub fn collect_all_user_var_secrets(&self) -> Vec<String> {
         let Ok(plugins) = self.list_stored_plugins(false) else {
             return Vec::new();
@@ -330,8 +662,9 @@ impl Database {
             enabled: enabled_i != 0,
             user_vars,
             meta_json: row.get(7)?,
-            updated_at: row.get(8)?,
-            deleted_at: row.get(9)?,
+            priority: row.get(8)?,
+            updated_at: row.get(9)?,
+            deleted_at: row.get(10)?,
         })
     }
 
@@ -342,6 +675,12 @@ impl Database {
             #[serde(default)]
             author: Option<String>,
             #[serde(default)]
+            source_kind: Option<String>,
+            #[serde(default)]
+            lx_supported_platforms: Vec<String>,
+            #[serde(default)]
+            lx_sources: HashMap<String, serde_json::Value>,
+            #[serde(default)]
             supported_search_type: Vec<String>,
             #[serde(default)]
             capabilities: Vec<String>,
@@ -349,6 +688,25 @@ impl Database {
             user_variables: Vec<RawUserVariableSpec>,
         }
         let parsed: StoredMetaJson = serde_json::from_str(&p.meta_json).unwrap_or_default();
+        let source_kind = parsed.source_kind.unwrap_or_else(|| {
+            if is_builtin_platform(&p.id) {
+                "builtin_platform".to_string()
+            } else {
+                "lx_source".to_string()
+            }
+        });
+        let lx_supported_platforms = if !parsed.lx_supported_platforms.is_empty() {
+            parsed.lx_supported_platforms
+        } else if !parsed.lx_sources.is_empty() {
+            let mut keys: Vec<String> = parsed.lx_sources.keys().cloned().collect();
+            keys.sort();
+            keys
+        } else if source_kind == "builtin_platform" {
+            vec![canonical_platform_id(&p.id).to_string()]
+        } else {
+            Vec::new()
+        };
+
         PluginMeta {
             id: p.id,
             name: p.name,
@@ -356,6 +714,9 @@ impl Database {
             author: parsed.author,
             src_url: p.src_url,
             enabled: p.enabled,
+            source_kind,
+            lx_supported_platforms,
+            priority: p.priority,
             supported_search_types: if parsed.supported_search_type.is_empty() {
                 vec!["music".to_string()]
             } else {
@@ -375,61 +736,6 @@ impl Database {
             user_vars_values: p.user_vars,
             updated_at: p.updated_at,
         }
-    }
-
-    // --- Subscriptions ---
-
-    pub fn upsert_subscription(&self, sub: &Subscription) -> Result<(), WhaleError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            r#"
-            INSERT INTO subscriptions (id, name, url, last_synced_at, updated_at, deleted_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, NULL)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                url = excluded.url,
-                last_synced_at = excluded.last_synced_at,
-                updated_at = excluded.updated_at,
-                deleted_at = NULL
-            "#,
-            params![sub.id, sub.name, sub.url, sub.last_synced_at, sub.updated_at],
-        )
-        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn list_subscriptions(&self) -> Result<Vec<Subscription>, WhaleError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id, name, url, last_synced_at, updated_at FROM subscriptions WHERE deleted_at IS NULL ORDER BY updated_at DESC")
-            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Subscription {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    url: row.get(2)?,
-                    last_synced_at: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            })
-            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| WhaleError::StorageError(e.to_string()))?);
-        }
-        Ok(out)
-    }
-
-    pub fn soft_delete_subscription(&self, id: &str) -> Result<(), WhaleError> {
-        let conn = self.lock_conn()?;
-        let now = Utc::now().timestamp_millis();
-        conn.execute(
-            "UPDATE subscriptions SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
-            params![id, now],
-        )
-        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        Ok(())
     }
 
     // --- Tracks ---
@@ -537,6 +843,79 @@ impl Database {
         Ok(is_now_fav)
     }
 
+    /// 批量收藏多首曲目：单事务写入以避免多选场景下逐首加锁/提交造成的卡顿。
+    pub fn add_favorites_batch(&self, tracks: &[Track]) -> Result<usize, WhaleError> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let base_now = Utc::now().timestamp_millis();
+        let mut added = 0usize;
+        for (idx, track) in tracks.iter().enumerate() {
+            Self::upsert_track_with_conn(&tx, track)?;
+            // 为同批曲目保留插入相对顺序（越靠前 added_at 略大）
+            let ts = base_now + (tracks.len().saturating_sub(idx) as i64);
+            let existing: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT deleted_at FROM favorites WHERE track_uid = ?1",
+                    params![track.uid],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            match existing {
+                None => {
+                    tx.execute(
+                        "INSERT INTO favorites (track_uid, added_at, deleted_at) VALUES (?1, ?2, NULL)",
+                        params![track.uid, ts],
+                    )
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    added += 1;
+                }
+                Some(Some(_deleted)) => {
+                    tx.execute(
+                        "UPDATE favorites SET added_at = ?2, deleted_at = NULL WHERE track_uid = ?1",
+                        params![track.uid, ts],
+                    )
+                    .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    added += 1;
+                }
+                Some(None) => {}
+            }
+        }
+        tx.commit()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(added)
+    }
+
+    /// 批量取消收藏：单事务软删除指定曲目 UID，兼容同步墓碑机制。
+    pub fn remove_favorites_batch(&self, track_uids: &[String]) -> Result<usize, WhaleError> {
+        if track_uids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let now = Utc::now().timestamp_millis();
+        let mut removed = 0usize;
+        for uid in track_uids {
+            let affected = tx
+                .execute(
+                    "UPDATE favorites SET deleted_at = ?2 WHERE track_uid = ?1 AND deleted_at IS NULL",
+                    params![uid, now],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            removed += affected;
+        }
+        tx.commit()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(removed)
+    }
+
     pub fn list_favorites(&self) -> Result<Vec<Track>, WhaleError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -560,13 +939,30 @@ impl Database {
         Ok(out)
     }
 
+    /// Records playback of `track`, deduplicating by `track_uid` (keeping only the latest
+    /// timestamp) and capping total history retention at 500 distinct tracks.
     pub fn record_play_history(&self, track: &Track) -> Result<(), WhaleError> {
         let conn = self.lock_conn()?;
         Self::upsert_track_with_conn(&conn, track)?;
         let now = Utc::now().timestamp_millis();
         conn.execute(
+            "DELETE FROM play_history WHERE track_uid = ?1",
+            params![track.uid],
+        )
+        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        conn.execute(
             "INSERT INTO play_history (track_uid, played_at) VALUES (?1, ?2)",
             params![track.uid, now],
+        )
+        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        conn.execute(
+            r#"
+            DELETE FROM play_history
+            WHERE id NOT IN (
+                SELECT id FROM play_history ORDER BY played_at DESC, id DESC LIMIT 500
+            )
+            "#,
+            [],
         )
         .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(())
@@ -578,9 +974,13 @@ impl Database {
             .prepare(
                 r#"
                 SELECT t.uid, t.plugin_id, t.raw_id, t.title, t.artist, t.album, t.duration_sec, t.artwork_url, t.extra_json
-                FROM play_history h
+                FROM (
+                    SELECT track_uid, MAX(played_at) AS last_played, MAX(id) AS last_id
+                    FROM play_history
+                    GROUP BY track_uid
+                ) h
                 JOIN tracks t ON t.uid = h.track_uid
-                ORDER BY h.played_at DESC
+                ORDER BY h.last_played DESC, h.last_id DESC
                 LIMIT ?1
                 "#,
             )
@@ -625,12 +1025,95 @@ impl Database {
         })
     }
 
+    /// Finds an active synced playlist by canonical `source_url` (or creates a new one),
+    /// refreshes its metadata, and incrementally upserts the provided tracks without erasing local edits.
+    pub fn upsert_synced_playlist(
+        &self,
+        source_url: &str,
+        name: &str,
+        cover_url: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<Playlist, WhaleError> {
+        let now = Utc::now().timestamp_millis();
+        let playlist_id: String = {
+            let conn = self.lock_conn()?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM playlists WHERE source_url = ?1 AND deleted_at IS NULL LIMIT 1",
+                    params![source_url],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(pid) = existing {
+                conn.execute(
+                    "UPDATE playlists SET name = ?2, cover_url = COALESCE(?3, cover_url), updated_at = ?4 WHERE id = ?1",
+                    params![pid, name, cover_url, now],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                pid
+            } else {
+                drop(conn);
+                let new_id = format!("cloud_{}", uuid::Uuid::new_v4().simple());
+                self.create_playlist(&new_id, name, cover_url, Some(source_url))?;
+                new_id
+            }
+        };
+
+        if !tracks.is_empty() {
+            self.add_tracks_to_playlist(&playlist_id, tracks)?;
+        }
+
+        let playlists = self.list_playlists()?;
+        playlists
+            .into_iter()
+            .find(|p| p.id == playlist_id)
+            .ok_or_else(|| WhaleError::StorageError("synced playlist disappeared".to_string()))
+    }
+
     pub fn list_playlists(&self) -> Result<Vec<Playlist>, WhaleError> {
         let conn = self.lock_conn()?;
+        // 自定义创建与外部导入歌单统一优先选取最上方（第一首）有效曲目的封面，
+        // 仅当歌单为空或无有效曲目封面时回退到存储的 cover_url；云端同步歌单保留其原封面并在缺省时兜底。
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT p.id, p.name, p.cover_url, p.source_url, p.sort_order, p.updated_at,
+                SELECT p.id,
+                       p.name,
+                       CASE
+                           WHEN p.source_url IS NULL OR p.source_url NOT LIKE 'cloud:%' THEN
+                               COALESCE(
+                                   (
+                                       SELECT t.artwork_url
+                                       FROM playlist_tracks pt
+                                       JOIN tracks t ON t.uid = pt.track_uid
+                                       WHERE pt.playlist_id = p.id
+                                         AND pt.deleted_at IS NULL
+                                         AND t.artwork_url IS NOT NULL
+                                         AND TRIM(t.artwork_url) != ''
+                                       ORDER BY pt.position ASC, pt.rowid ASC
+                                       LIMIT 1
+                                   ),
+                                   p.cover_url
+                               )
+                           ELSE
+                               COALESCE(
+                                   NULLIF(TRIM(p.cover_url), ''),
+                                   (
+                                       SELECT t.artwork_url
+                                       FROM playlist_tracks pt
+                                       JOIN tracks t ON t.uid = pt.track_uid
+                                       WHERE pt.playlist_id = p.id
+                                         AND pt.deleted_at IS NULL
+                                         AND t.artwork_url IS NOT NULL
+                                         AND TRIM(t.artwork_url) != ''
+                                       ORDER BY pt.position ASC, pt.rowid ASC
+                                       LIMIT 1
+                                   )
+                               )
+                       END AS effective_cover_url,
+                       p.source_url,
+                       p.sort_order,
+                       p.updated_at,
                        (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id AND pt.deleted_at IS NULL) AS cnt
                 FROM playlists p
                 WHERE p.deleted_at IS NULL
@@ -659,6 +1142,95 @@ impl Database {
         Ok(out)
     }
 
+    /// 同步更新自建/导入歌单在数据库中的 cover_url，使其与最上方（第一首）有效曲目封面保持一致。
+    fn sync_local_playlist_cover_with_conn(
+        conn: &Connection,
+        playlist_id: &str,
+        now: i64,
+    ) -> Result<(), WhaleError> {
+        let source_url: Option<String> = conn
+            .query_row(
+                "SELECT source_url FROM playlists WHERE id = ?1",
+                params![playlist_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?
+            .flatten();
+        let is_cloud_synced = source_url
+            .as_deref()
+            .map(|s| s.starts_with("cloud:"))
+            .unwrap_or(false);
+        if is_cloud_synced {
+            conn.execute(
+                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+                params![playlist_id, now],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            return Ok(());
+        }
+
+        let first_artwork: Option<String> = conn
+            .query_row(
+                r#"
+                SELECT t.artwork_url
+                FROM playlist_tracks pt
+                JOIN tracks t ON t.uid = pt.track_uid
+                WHERE pt.playlist_id = ?1
+                  AND pt.deleted_at IS NULL
+                  AND t.artwork_url IS NOT NULL
+                  AND TRIM(t.artwork_url) != ''
+                ORDER BY pt.position ASC, pt.rowid ASC
+                LIMIT 1
+                "#,
+                params![playlist_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?
+            .flatten();
+
+        conn.execute(
+            "UPDATE playlists SET cover_url = ?2, updated_at = ?3 WHERE id = ?1",
+            params![playlist_id, first_artwork, now],
+        )
+        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 规范化歌曲标题或歌手字符串用于歌单内同曲去重：忽略首尾及多余空白、大小写与歌手分隔符差异。
+    fn normalize_playlist_song_field(raw: &str, split_artists: bool) -> String {
+        if split_artists {
+            let parts: Vec<String> = raw
+                .split(|c| matches!(c, '/' | '&' | ',' | '，' | '、' | ';' | '；' | '+'))
+                .map(|seg| {
+                    seg.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                })
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("|");
+            }
+        }
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    /// 歌单内同曲判定键：歌名一致且歌手一致视为同一首歌（跨平台不同版本互为同一键）。
+    fn playlist_track_dedup_key(title: &str, artist: &str) -> Option<String> {
+        let norm_title = Self::normalize_playlist_song_field(title, false);
+        let norm_artist = Self::normalize_playlist_song_field(artist, true);
+        if norm_title.is_empty() || norm_artist.is_empty() {
+            return None;
+        }
+        Some(format!("{norm_title}\u{0}{norm_artist}"))
+    }
+
     pub fn add_tracks_to_playlist(
         &self,
         playlist_id: &str,
@@ -669,15 +1241,73 @@ impl Database {
             .transaction()
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let now = Utc::now().timestamp_millis();
-        let mut pos: i64 = tx
+
+        // 读取当前歌单内已存在的有效曲目及位次，按「歌名 + 歌手」建立索引以便跨平台同名曲目按最新添加覆盖。
+        let mut existing_by_song: HashMap<String, (String, i64)> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    r#"
+                    SELECT pt.track_uid, pt.position, t.title, t.artist
+                    FROM playlist_tracks pt
+                    JOIN tracks t ON t.uid = pt.track_uid
+                    WHERE pt.playlist_id = ?1 AND pt.deleted_at IS NULL
+                    ORDER BY pt.position ASC, pt.rowid ASC
+                    "#,
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![playlist_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            for row in rows {
+                let (uid, position, title, artist) =
+                    row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                if let Some(key) = Self::playlist_track_dedup_key(&title, &artist) {
+                    existing_by_song.entry(key).or_insert((uid, position));
+                }
+            }
+        }
+
+        let mut next_pos: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1 AND deleted_at IS NULL",
                 params![playlist_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
+
         for track in tracks {
             Self::upsert_track_with_conn(&tx, track)?;
+            let dedup_key = Self::playlist_track_dedup_key(&track.title, &track.artist);
+            let target_pos = if let Some(ref key) = dedup_key {
+                if let Some((old_uid, old_pos)) = existing_by_song.get(key).cloned() {
+                    if old_uid != track.uid {
+                        // 软删除旧平台版本，新版本继承原位次写入（保持歌单顺序并刷新封面）
+                        tx.execute(
+                            "UPDATE playlist_tracks SET deleted_at = ?3 WHERE playlist_id = ?1 AND track_uid = ?2",
+                            params![playlist_id, old_uid, now],
+                        )
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    }
+                    old_pos
+                } else {
+                    let p = next_pos;
+                    next_pos += 1;
+                    p
+                }
+            } else {
+                let p = next_pos;
+                next_pos += 1;
+                p
+            };
+
             tx.execute(
                 r#"
                 INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at, deleted_at)
@@ -687,16 +1317,15 @@ impl Database {
                     added_at = excluded.added_at,
                     deleted_at = NULL
                 "#,
-                params![playlist_id, track.uid, pos, now],
+                params![playlist_id, track.uid, target_pos, now],
             )
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-            pos += 1;
+
+            if let Some(key) = dedup_key {
+                existing_by_song.insert(key, (track.uid.clone(), target_pos));
+            }
         }
-        tx.execute(
-            "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
-            params![playlist_id, now],
-        )
-        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Self::sync_local_playlist_cover_with_conn(&tx, playlist_id, now)?;
         tx.commit()
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(())
@@ -723,6 +1352,36 @@ impl Database {
             out.push(r.map_err(|e| WhaleError::StorageError(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    /// 从歌单中软删除指定曲目，并立即重算歌单封面（自动回落为新的首首有效封面或清空）。
+    pub fn remove_tracks_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_uids: &[String],
+    ) -> Result<usize, WhaleError> {
+        if track_uids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let now = Utc::now().timestamp_millis();
+        let mut removed = 0usize;
+        for uid in track_uids {
+            let affected = tx
+                .execute(
+                    "UPDATE playlist_tracks SET deleted_at = ?3 WHERE playlist_id = ?1 AND track_uid = ?2 AND deleted_at IS NULL",
+                    params![playlist_id, uid, now],
+                )
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            removed += affected;
+        }
+        Self::sync_local_playlist_cover_with_conn(&tx, playlist_id, now)?;
+        tx.commit()
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(removed)
     }
 
     pub fn soft_delete_playlist(&self, id: &str) -> Result<(), WhaleError> {
@@ -903,7 +1562,8 @@ impl Database {
         let conn = self.lock_conn()?;
         conn.query_row(
             r#"
-            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''), d.quality, d.state,
+            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
+                   t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
                    d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
             FROM download_tasks d
             LEFT JOIN tracks t ON t.uid = d.track_uid
@@ -921,7 +1581,8 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''), d.quality, d.state,
+                SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
+                       t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
                        d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
                 FROM download_tasks d
                 LEFT JOIN tracks t ON t.uid = d.track_uid
@@ -943,7 +1604,8 @@ impl Database {
         let conn = self.lock_conn()?;
         conn.query_row(
             r#"
-            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''), d.quality, d.state,
+            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
+                   t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
                    d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
             FROM download_tasks d
             LEFT JOIN tracks t ON t.uid = d.track_uid
@@ -958,6 +1620,51 @@ impl Database {
         .map_err(|e| WhaleError::StorageError(e.to_string()))
     }
 
+    pub fn delete_local_track_by_path(&self, file_path: &str) -> Result<(), WhaleError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM local_tracks WHERE file_path = ?1",
+            params![file_path],
+        )
+        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_completed_downloads_for_track(
+        &self,
+        track_uid: &str,
+    ) -> Result<Vec<DownloadTask>, WhaleError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
+                       t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
+                       d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
+                FROM download_tasks d
+                LEFT JOIN tracks t ON t.uid = d.track_uid
+                WHERE d.track_uid = ?1 AND d.state = 'completed'
+                ORDER BY d.updated_at DESC
+                "#,
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![track_uid], Self::map_download_task)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| WhaleError::StorageError(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_download_task(&self, id: &str) -> Result<(), WhaleError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM download_tasks WHERE id = ?1", params![id])
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn has_active_or_completed_download(
         &self,
         track_uid: &str,
@@ -966,7 +1673,8 @@ impl Database {
         let conn = self.lock_conn()?;
         conn.query_row(
             r#"
-            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''), d.quality, d.state,
+            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
+                   t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
                    d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
             FROM download_tasks d
             LEFT JOIN tracks t ON t.uid = d.track_uid
@@ -981,24 +1689,27 @@ impl Database {
     }
 
     fn map_download_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
-        let q_str: String = row.get(4)?;
-        let st_str: String = row.get(5)?;
-        let recv: i64 = row.get(6)?;
-        let total: Option<i64> = row.get(7)?;
+        let q_str: String = row.get(7)?;
+        let st_str: String = row.get(8)?;
+        let recv: i64 = row.get(9)?;
+        let total: Option<i64> = row.get(10)?;
         Ok(DownloadTask {
             id: row.get(0)?,
             track_uid: row.get(1)?,
             title: row.get(2)?,
             artist: row.get(3)?,
+            album: row.get(4)?,
+            duration_sec: row.get(5)?,
+            artwork_url: row.get(6)?,
             quality: AudioQuality::from_str_lossy(&q_str),
             state: DownloadState::from_str(&st_str),
             received_bytes: recv.max(0) as u64,
             total_bytes: total.map(|b| b.max(0) as u64),
-            temp_path: row.get(8)?,
-            final_path: row.get(9)?,
-            error_msg: row.get(10)?,
-            created_at: row.get(11)?,
-            updated_at: row.get(12)?,
+            temp_path: row.get(11)?,
+            final_path: row.get(12)?,
+            error_msg: row.get(13)?,
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
         })
     }
 
@@ -1047,7 +1758,7 @@ impl Database {
         let mut plugins = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT id, name, version, src_url, code, enabled, user_vars_json, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL OR deleted_at >= ?1")
+                .prepare("SELECT id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at FROM plugins WHERE deleted_at IS NULL OR deleted_at >= ?1")
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             let rows = stmt
                 .query_map(params![cutoff], |r| {
@@ -1059,8 +1770,10 @@ impl Database {
                         code: r.get(4)?,
                         enabled: r.get::<_, i64>(5)? != 0,
                         user_vars_json: r.get(6)?,
-                        updated_at: r.get(7)?,
-                        deleted_at: r.get(8)?,
+                        meta_json: r.get(7)?,
+                        priority: r.get(8)?,
+                        updated_at: r.get(9)?,
+                        deleted_at: r.get(10)?,
                     })
                 })
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
@@ -1069,27 +1782,7 @@ impl Database {
             }
         }
 
-        let mut subscriptions = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT id, name, url, last_synced_at, updated_at, deleted_at FROM subscriptions WHERE deleted_at IS NULL OR deleted_at >= ?1")
-                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![cutoff], |r| {
-                    Ok(SyncSubscriptionRecord {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        url: r.get(2)?,
-                        last_synced_at: r.get(3)?,
-                        updated_at: r.get(4)?,
-                        deleted_at: r.get(5)?,
-                    })
-                })
-                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-            for row in rows {
-                subscriptions.push(row.map_err(|e| WhaleError::StorageError(e.to_string()))?);
-            }
-        }
+        let subscriptions = Vec::new();
 
         let mut tracks = Vec::new();
         {
@@ -1216,25 +1909,71 @@ impl Database {
             settings: 0,
         };
 
+        let mut uid_remap: HashMap<String, String> = HashMap::new();
         for t in &remote.tracks {
-            Self::upsert_track_with_conn(&tx, t)?;
+            let pid = canonical_platform_id(&t.plugin_id).to_string();
+            let uid = Track::compute_uid(&pid, &t.raw_id);
+            if uid != t.uid {
+                uid_remap.insert(t.uid.clone(), uid.clone());
+            }
+            let normalized = Track {
+                uid,
+                plugin_id: pid,
+                raw_id: t.raw_id.clone(),
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                album: t.album.clone(),
+                duration_sec: t.duration_sec,
+                artwork_url: t.artwork_url.clone(),
+                extra_json: t.extra_json.clone(),
+            };
+            Self::upsert_track_with_conn(&tx, &normalized)?;
+        }
+
+        let mut active_track_uids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT uid FROM tracks")
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            for uid in rows.flatten() {
+                active_track_uids.insert(uid);
+            }
         }
 
         for rp in &remote.plugins {
+            let mapped_id = canonical_platform_id(&rp.id);
+            let is_builtin = is_builtin_platform(mapped_id);
+            // Ignore legacy non-LX MusicFree plugins from old backups.
+            if !is_builtin && !rp.meta_json.contains("lx_source") && !looks_like_lx_source(&rp.code) {
+                continue;
+            }
             let local_ts: Option<i64> = tx
                 .query_row(
                     "SELECT MAX(updated_at, COALESCE(deleted_at, 0)) FROM plugins WHERE id = ?1",
-                    params![rp.id],
+                    params![mapped_id],
                     |r| r.get(0),
                 )
                 .optional()
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             let remote_ts = rp.updated_at.max(rp.deleted_at.unwrap_or(0));
             if local_ts.map(|l| remote_ts > l).unwrap_or(true) {
+                let effective_meta = if is_builtin {
+                    stored_builtin_by_id(mapped_id, rp.updated_at)
+                        .map(|b| b.meta_json)
+                        .unwrap_or_else(|| rp.meta_json.clone())
+                } else if rp.meta_json.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    rp.meta_json.clone()
+                };
+                let effective_code = if is_builtin { String::new() } else { rp.code.clone() };
                 tx.execute(
                     r#"
-                    INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, updated_at, deleted_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}', ?8, ?9)
+                    INSERT INTO plugins (id, name, version, src_url, code, enabled, user_vars_json, meta_json, priority, updated_at, deleted_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         version = excluded.version,
@@ -1242,17 +1981,21 @@ impl Database {
                         code = excluded.code,
                         enabled = excluded.enabled,
                         user_vars_json = excluded.user_vars_json,
+                        meta_json = CASE WHEN excluded.meta_json != '{}' THEN excluded.meta_json ELSE plugins.meta_json END,
+                        priority = excluded.priority,
                         updated_at = excluded.updated_at,
                         deleted_at = excluded.deleted_at
                     "#,
                     params![
-                        rp.id,
+                        mapped_id,
                         rp.name,
                         rp.version,
                         rp.src_url,
-                        rp.code,
+                        effective_code,
                         if rp.enabled { 1i64 } else { 0i64 },
                         rp.user_vars_json,
+                        effective_meta,
+                        rp.priority,
                         rp.updated_at,
                         rp.deleted_at,
                     ],
@@ -1262,41 +2005,8 @@ impl Database {
             }
         }
 
-        for rs in &remote.subscriptions {
-            let local_ts: Option<i64> = tx
-                .query_row(
-                    "SELECT MAX(updated_at, COALESCE(deleted_at, 0)) FROM subscriptions WHERE id = ?1",
-                    params![rs.id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-            let remote_ts = rs.updated_at.max(rs.deleted_at.unwrap_or(0));
-            if local_ts.map(|l| remote_ts > l).unwrap_or(true) {
-                tx.execute(
-                    r#"
-                    INSERT INTO subscriptions (id, name, url, last_synced_at, updated_at, deleted_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(id) DO UPDATE SET
-                        name = excluded.name,
-                        url = excluded.url,
-                        last_synced_at = excluded.last_synced_at,
-                        updated_at = excluded.updated_at,
-                        deleted_at = excluded.deleted_at
-                    "#,
-                    params![
-                        rs.id,
-                        rs.name,
-                        rs.url,
-                        rs.last_synced_at,
-                        rs.updated_at,
-                        rs.deleted_at,
-                    ],
-                )
-                .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-                counts.subscriptions += 1;
-            }
-        }
+        // Legacy MusicFree subscriptions in old backups are intentionally skipped.
+        let _ = &remote.subscriptions;
 
         for rpl in &remote.playlists {
             let local_ts: Option<i64> = tx
@@ -1337,10 +2047,17 @@ impl Database {
         }
 
         for rpt in &remote.playlist_tracks {
+            let target_uid = uid_remap
+                .get(&rpt.track_uid)
+                .cloned()
+                .unwrap_or_else(|| rpt.track_uid.clone());
+            if !active_track_uids.contains(&target_uid) {
+                continue;
+            }
             let local_ts: Option<i64> = tx
                 .query_row(
                     "SELECT MAX(added_at, COALESCE(deleted_at, 0)) FROM playlist_tracks WHERE playlist_id = ?1 AND track_uid = ?2",
-                    params![rpt.playlist_id, rpt.track_uid],
+                    params![rpt.playlist_id, target_uid],
                     |r| r.get(0),
                 )
                 .optional()
@@ -1358,7 +2075,7 @@ impl Database {
                     "#,
                     params![
                         rpt.playlist_id,
-                        rpt.track_uid,
+                        target_uid,
                         rpt.position,
                         rpt.added_at,
                         rpt.deleted_at,
@@ -1369,10 +2086,17 @@ impl Database {
         }
 
         for rfav in &remote.favorites {
+            let target_uid = uid_remap
+                .get(&rfav.track_uid)
+                .cloned()
+                .unwrap_or_else(|| rfav.track_uid.clone());
+            if !active_track_uids.contains(&target_uid) {
+                continue;
+            }
             let local_ts: Option<i64> = tx
                 .query_row(
                     "SELECT MAX(added_at, COALESCE(deleted_at, 0)) FROM favorites WHERE track_uid = ?1",
-                    params![rfav.track_uid],
+                    params![target_uid],
                     |r| r.get(0),
                 )
                 .optional()
@@ -1387,7 +2111,7 @@ impl Database {
                         added_at = excluded.added_at,
                         deleted_at = excluded.deleted_at
                     "#,
-                    params![rfav.track_uid, rfav.added_at, rfav.deleted_at],
+                    params![target_uid, rfav.added_at, rfav.deleted_at],
                 )
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
                 counts.favorites += 1;
@@ -1434,5 +2158,81 @@ impl Database {
         tx.commit()
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(uid_suffix: &str, art: Option<&str>) -> Track {
+        Track {
+            uid: format!("tx:{uid_suffix}"),
+            plugin_id: "tx".to_string(),
+            raw_id: uid_suffix.to_string(),
+            title: format!("Song {uid_suffix}"),
+            artist: "Singer".to_string(),
+            album: Some("Album".to_string()),
+            duration_sec: Some(200.0),
+            artwork_url: art.map(String::from),
+            extra_json: "{}".to_string(),
+        }
+    }
+
+    #[test]
+    fn remove_tracks_from_playlist_updates_cover_and_counts() {
+        let db = Database::open_in_memory().expect("open db");
+        let pl = db
+            .create_playlist("pl-1", "我的歌单", None, None)
+            .expect("create playlist");
+        let t1 = sample_track("1", Some("https://img/1.jpg"));
+        let t2 = sample_track("2", Some("https://img/2.jpg"));
+        db.add_tracks_to_playlist(&pl.id, &[t1.clone(), t2.clone()])
+            .expect("add tracks");
+
+        let removed = db
+            .remove_tracks_from_playlist(&pl.id, &[t1.uid.clone()])
+            .expect("remove first");
+        assert_eq!(removed, 1);
+
+        let left = db.get_playlist_tracks(&pl.id).expect("get tracks");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].uid, t2.uid);
+
+        let pls = db.list_playlists().expect("list playlists");
+        assert_eq!(pls[0].track_count, 1);
+        assert_eq!(pls[0].cover_url.as_deref(), Some("https://img/2.jpg"));
+
+        let removed2 = db
+            .remove_tracks_from_playlist(&pl.id, &[t2.uid.clone()])
+            .expect("remove second");
+        assert_eq!(removed2, 1);
+        let pls_empty = db.list_playlists().expect("list playlists");
+        assert_eq!(pls_empty[0].track_count, 0);
+        assert_eq!(pls_empty[0].cover_url, None);
+    }
+
+    #[test]
+    fn batch_favorites_add_and_remove_are_idempotent() {
+        let db = Database::open_in_memory().expect("open db");
+        let t1 = sample_track("a", None);
+        let t2 = sample_track("b", None);
+
+        assert_eq!(db.add_favorites_batch(&[t1.clone(), t2.clone()]).unwrap(), 2);
+        assert_eq!(db.add_favorites_batch(&[t1.clone(), t2.clone()]).unwrap(), 0);
+        assert_eq!(db.list_favorites().unwrap().len(), 2);
+
+        assert_eq!(
+            db.remove_favorites_batch(&[t1.uid.clone(), "tx:missing".to_string()])
+                .unwrap(),
+            1
+        );
+        let remaining = db.list_favorites().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].uid, t2.uid);
+
+        // Re-adding soft-deleted favorite restores it cleanly.
+        assert_eq!(db.add_favorites_batch(&[t1.clone()]).unwrap(), 1);
+        assert_eq!(db.list_favorites().unwrap().len(), 2);
     }
 }

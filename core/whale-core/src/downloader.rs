@@ -1,14 +1,19 @@
 use crate::error::WhaleError;
 use crate::logging::RedactingLogBuffer;
-use crate::models::{AudioQuality, DownloadState, DownloadTask, Track, WhaleEvent};
-use crate::resolver::{build_plugin_music_item, PlayableResolver};
+use crate::models::{
+    AudioQuality, DownloadState, DownloadTask, PlayableSource, StreamCacheLimitMode, Track,
+    WhaleEvent,
+};
+use crate::platforms::{canonical_platform_id, is_builtin_platform, PlatformRegistry};
+use crate::resolver::PlayableResolver;
 use crate::storage::Database;
 use crate::tagger;
 use chrono::Utc;
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use reqwest::StatusCode;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -25,6 +30,17 @@ enum TaskControl {
     Cancel,
 }
 
+/// Maps the 4 download quality tiers onto a strict ascending rank so higher-quality
+/// downloads can recognize and supersede older lower-quality local files.
+fn quality_rank(quality: AudioQuality) -> u8 {
+    match quality {
+        AudioQuality::Low => 0,
+        AudioQuality::Standard => 1,
+        AudioQuality::High => 2,
+        AudioQuality::Super => 3,
+    }
+}
+
 /// Persistent concurrent audio downloader with HTTP Range resume, magic-byte
 /// validation, and automatic `lofty` metadata/artwork/lyrics embedding.
 #[derive(Clone)]
@@ -32,6 +48,7 @@ pub struct DownloadManager {
     db: Database,
     resolver: PlayableResolver,
     runtime: PluginRuntime,
+    platforms: PlatformRegistry,
     logs: RedactingLogBuffer,
     event_tx: broadcast::Sender<WhaleEvent>,
     default_download_dir: PathBuf,
@@ -40,10 +57,12 @@ pub struct DownloadManager {
 }
 
 impl DownloadManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Database,
         resolver: PlayableResolver,
         runtime: PluginRuntime,
+        platforms: PlatformRegistry,
         logs: RedactingLogBuffer,
         event_tx: broadcast::Sender<WhaleEvent>,
         default_download_dir: PathBuf,
@@ -54,6 +73,7 @@ impl DownloadManager {
             db,
             resolver,
             runtime,
+            platforms,
             logs,
             event_tx,
             default_download_dir,
@@ -110,6 +130,9 @@ impl DownloadManager {
                 track_uid: track.uid.clone(),
                 title: track.title.clone(),
                 artist: track.artist.clone(),
+                album: track.album.clone(),
+                duration_sec: track.duration_sec,
+                artwork_url: track.artwork_url.clone(),
                 quality,
                 state: DownloadState::Pending,
                 received_bytes: 0,
@@ -347,13 +370,69 @@ impl DownloadManager {
             }
         }
 
-        let final_str = final_path.to_string_lossy().into_owned();
+        let mut final_path = final_path;
+        let mut final_str = final_path.to_string_lossy().into_owned();
         self.db.update_download_task_state(
             &task.id,
             DownloadState::Completed,
             Some(&final_str),
             None,
         )?;
+
+        // 高音质下载完成后视为版本升级：清理同一曲目已下载的低音质本地文件与任务记录，
+        // 避免保留重复低音质副本；若旧文件占用了默认无编号文件名，则将新文件平滑回迁至标准文件名。
+        if let Ok(completed_tasks) = self.db.list_completed_downloads_for_track(&task.track_uid) {
+            let new_rank = quality_rank(task.quality);
+            let new_lrc_path = final_path.with_extension("lrc");
+            let mut removed_any_lower = false;
+
+            for old in completed_tasks {
+                if old.id == task.id || quality_rank(old.quality) >= new_rank {
+                    continue;
+                }
+                if let Some(old_path_str) = old.final_path.as_deref() {
+                    if old_path_str != final_str {
+                        let old_path = Path::new(old_path_str);
+                        let _ = std::fs::remove_file(old_path);
+                        let old_lrc = old_path.with_extension("lrc");
+                        if old_lrc != new_lrc_path {
+                            let _ = std::fs::remove_file(&old_lrc);
+                        }
+                        let _ = self.db.delete_local_track_by_path(old_path_str);
+                    }
+                }
+                let _ = self.db.delete_download_task(&old.id);
+                removed_any_lower = true;
+            }
+
+            if removed_any_lower {
+                let clean_path = tagger::resolve_target_audio_path(
+                    &target_dir,
+                    &settings.filename_template,
+                    &track,
+                    detected_fmt.extension(),
+                );
+                if clean_path != final_path && !clean_path.exists() {
+                    if std::fs::rename(&final_path, &clean_path).is_ok() {
+                        if settings.write_sibling_lrc && new_lrc_path.exists() {
+                            let clean_lrc = clean_path.with_extension("lrc");
+                            if clean_lrc != new_lrc_path {
+                                let _ = std::fs::rename(&new_lrc_path, &clean_lrc);
+                            }
+                        }
+                        final_path = clean_path;
+                        final_str = final_path.to_string_lossy().into_owned();
+                        let _ = self.db.update_download_task_state(
+                            &task.id,
+                            DownloadState::Completed,
+                            Some(&final_str),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
         let _ = self.event_tx.send(WhaleEvent::DownloadStateChanged {
             task_id: task.id,
             state: DownloadState::Completed,
@@ -504,16 +583,22 @@ impl DownloadManager {
     }
 
     async fn fetch_raw_lyric(&self, track: &Track) -> Option<String> {
-        let plugin = self.db.get_plugin(&track.plugin_id).ok()??;
-        let item = build_plugin_music_item(track);
-        let val = self
-            .runtime
-            .invoke_method(&plugin.code, &plugin.user_vars, "getLyric", vec![item])
+        let platform_id = canonical_platform_id(&track.plugin_id);
+        if !is_builtin_platform(platform_id) {
+            return None;
+        }
+        let cookie = self
+            .db
+            .get_plugin(platform_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.user_vars.get("cookie").cloned());
+        let (raw_lrc, _) = self
+            .platforms
+            .get_lyric(platform_id, track, cookie.as_deref())
             .await
             .ok()?;
-        val.get("rawLrc")
-            .and_then(|v| v.as_str())
-            .map(String::from)
+        raw_lrc
     }
 
     fn fail_task(&self, task_id: &str, msg: &str, local_path: Option<String>) {
@@ -536,19 +621,131 @@ enum StreamOutcome {
 }
 
 /// Separate LRU cache manager for online preview streams, strictly isolated from user downloads.
+///
+/// Tracks played online are transparently cached under `stream_cache/` using deterministic
+/// `<sha256_prefix>_<quality>.<ext>` filenames so subsequent plays work offline without network.
 #[derive(Clone)]
 pub struct StreamCacheManager {
     cache_dir: PathBuf,
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl StreamCacheManager {
+    const MIN_VALID_CACHE_BYTES: u64 = 8 * 1024;
+
     pub fn new(cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
-        Self { cache_dir }
+        Self {
+            cache_dir,
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     pub fn dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    fn track_hash(track_uid: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(track_uid.as_bytes());
+        let digest = hasher.finalize();
+        hex::encode(&digest[..8])
+    }
+
+    fn is_completed_cache_file(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if name.ends_with(".tmp") || name.starts_with('.') {
+            return false;
+        }
+        path.metadata()
+            .map(|m| m.len() >= Self::MIN_VALID_CACHE_BYTES)
+            .unwrap_or(false)
+    }
+
+    fn parse_quality_from_filename(name: &str, hash_prefix: &str) -> Option<AudioQuality> {
+        let rest = name.strip_prefix(hash_prefix)?.strip_prefix('_')?;
+        let stem = rest.split('.').next()?;
+        match stem {
+            "super" => Some(AudioQuality::Super),
+            "high" => Some(AudioQuality::High),
+            "standard" => Some(AudioQuality::Standard),
+            "low" => Some(AudioQuality::Low),
+            _ => None,
+        }
+    }
+
+    fn guess_audio_ext(url: &str, content_type: Option<&str>) -> &'static str {
+        if let Some(ct) = content_type {
+            let lower = ct.to_ascii_lowercase();
+            if lower.contains("flac") {
+                return "flac";
+            }
+            if lower.contains("mp4") || lower.contains("m4a") || lower.contains("aac") {
+                return "m4a";
+            }
+            if lower.contains("ogg") {
+                return "ogg";
+            }
+            if lower.contains("wav") {
+                return "wav";
+            }
+            if lower.contains("mpeg") || lower.contains("mp3") {
+                return "mp3";
+            }
+        }
+        let path_part = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+        for ext in ["flac", "m4a", "mp3", "ogg", "wav", "aac"] {
+            if path_part.ends_with(&format!(".{ext}")) {
+                return ext;
+            }
+        }
+        "mp3"
+    }
+
+    /// Looks up a previously cached audio file for `track_uid`.
+    /// Prefers cached copies at or above `preferred` quality, falling back to the
+    /// highest available cached quality for offline playback.
+    pub fn lookup(&self, track_uid: &str, preferred: AudioQuality) -> Option<(PathBuf, AudioQuality)> {
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return None;
+        };
+        let hash_prefix = Self::track_hash(track_uid);
+        let mut matches: Vec<(PathBuf, AudioQuality)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !Self::is_completed_cache_file(&path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(q) = Self::parse_quality_from_filename(name, &hash_prefix) {
+                matches.push((path, q));
+            }
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        // Prefer exact match, then lowest tier >= preferred, otherwise highest available tier.
+        if let Some(exact) = matches.iter().find(|(_, q)| *q == preferred) {
+            return Some(exact.clone());
+        }
+        let mut above: Vec<(PathBuf, AudioQuality)> = matches
+            .iter()
+            .filter(|(_, q)| q.rank() >= preferred.rank())
+            .cloned()
+            .collect();
+        if !above.is_empty() {
+            above.sort_by_key(|(_, q)| q.rank());
+            return above.into_iter().next();
+        }
+        matches.sort_by(|a, b| b.1.rank().cmp(&a.1.rank()));
+        matches.into_iter().next()
     }
 
     pub fn current_size_bytes(&self) -> u64 {
@@ -557,10 +754,20 @@ impl StreamCacheManager {
         };
         entries
             .flatten()
+            .filter(|e| Self::is_completed_cache_file(&e.path()))
             .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
             .map(|m| m.len())
             .sum()
+    }
+
+    pub fn current_track_count(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| Self::is_completed_cache_file(&e.path()))
+            .count()
     }
 
     pub fn clear(&self) -> Result<(), WhaleError> {
@@ -578,6 +785,16 @@ impl StreamCacheManager {
     }
 
     pub fn enforce_lru_limit(&self, max_bytes: u64) -> Result<(), WhaleError> {
+        self.enforce_limits(StreamCacheLimitMode::Bytes, max_bytes, usize::MAX)
+    }
+
+    /// Evicts least-recently-used cached streams according to either total bytes or track count.
+    pub fn enforce_limits(
+        &self,
+        mode: StreamCacheLimitMode,
+        max_bytes: u64,
+        max_tracks: usize,
+    ) -> Result<(), WhaleError> {
         if !self.cache_dir.exists() {
             return Ok(());
         }
@@ -587,30 +804,125 @@ impl StreamCacheManager {
             .map_err(|e| WhaleError::StorageError(e.to_string()))?
             .flatten()
         {
+            let path = entry.path();
+            if !Self::is_completed_cache_file(&path) {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let sz = meta.len();
-                    total += sz;
-                    let ts = meta
-                        .accessed()
-                        .or_else(|_| meta.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    files.push((entry.path(), sz, ts));
-                }
+                let sz = meta.len();
+                total += sz;
+                let ts = meta
+                    .accessed()
+                    .or_else(|_| meta.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                files.push((path, sz, ts));
             }
         }
-        if total <= max_bytes {
-            return Ok(());
-        }
         files.sort_by_key(|f| f.2);
+        let mut count = files.len();
         for (path, sz, _) in files {
-            if total <= max_bytes {
+            let over_limit = match mode {
+                StreamCacheLimitMode::Bytes => total > max_bytes,
+                StreamCacheLimitMode::Count => count > max_tracks,
+            };
+            if !over_limit {
                 break;
             }
             if std::fs::remove_file(path).is_ok() {
                 total = total.saturating_sub(sz);
+                count = count.saturating_sub(1);
             }
         }
         Ok(())
+    }
+
+    /// Silently downloads a remote playable stream into `stream_cache/` in the background so
+    /// subsequent plays of `track_uid` succeed offline without network access.
+    pub async fn cache_remote_source(
+        &self,
+        client: reqwest::Client,
+        track_uid: String,
+        source: PlayableSource,
+        mode: StreamCacheLimitMode,
+        max_bytes: u64,
+        max_tracks: usize,
+    ) {
+        if source.is_local
+            || !(source.uri.starts_with("http://") || source.uri.starts_with("https://"))
+        {
+            return;
+        }
+        // Respect explicit zero-cache configuration.
+        match mode {
+            StreamCacheLimitMode::Bytes if max_bytes == 0 => return,
+            StreamCacheLimitMode::Count if max_tracks == 0 => return,
+            _ => {}
+        }
+        let hash_prefix = Self::track_hash(&track_uid);
+        let dedup_key = format!("{}_{}", hash_prefix, source.quality.as_str());
+        if let Some((_, existing_q)) = self.lookup(&track_uid, source.quality) {
+            if existing_q == source.quality {
+                return;
+            }
+        }
+        {
+            let Ok(mut guard) = self.in_flight.lock() else {
+                return;
+            };
+            if !guard.insert(dedup_key.clone()) {
+                return;
+            }
+        }
+
+        let _ = std::fs::create_dir_all(&self.cache_dir);
+        let tmp_path = self.cache_dir.join(format!("{dedup_key}.tmp"));
+
+        let cache_result: Result<(), ()> = async {
+            let mut req = client.get(&source.uri).timeout(Duration::from_secs(90));
+            for (k, v) in &source.headers {
+                if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                    req = req.header(hn, hv);
+                }
+            }
+            let resp = req.send().await.map_err(|_| ())?;
+            if !resp.status().is_success() {
+                return Err(());
+            }
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let ext = Self::guess_audio_ext(&source.uri, content_type.as_deref());
+            let final_path = self.cache_dir.join(format!("{dedup_key}.{ext}"));
+
+            let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|_| ())?;
+            let mut stream = resp.bytes_stream();
+            let mut written = 0u64;
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|_| ())?;
+                written += chunk.len() as u64;
+                if matches!(mode, StreamCacheLimitMode::Bytes) && written > max_bytes {
+                    return Err(());
+                }
+                file.write_all(&chunk).await.map_err(|_| ())?;
+            }
+            file.flush().await.map_err(|_| ())?;
+            drop(file);
+            if written < Self::MIN_VALID_CACHE_BYTES {
+                return Err(());
+            }
+            std::fs::rename(&tmp_path, &final_path).map_err(|_| ())?;
+            let _ = self.enforce_limits(mode, max_bytes, max_tracks);
+            Ok(())
+        }
+        .await;
+
+        if cache_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.remove(&dedup_key);
+        }
     }
 }

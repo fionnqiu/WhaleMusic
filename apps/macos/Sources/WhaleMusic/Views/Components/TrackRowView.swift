@@ -31,20 +31,12 @@ struct TrackRowView: View {
             TrackArtworkView(urlString: track.artworkUrl, size: 42, cornerRadius: WhaleRadius.artworkSmall)
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(track.title)
-                        .font(.body.weight(isCurrent ? .semibold : .regular))
-                        .foregroundStyle(isCurrent ? Color.accentColor : .primary)
-                        .lineLimit(1)
+                Text(track.title)
+                    .font(.body.weight(isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                    .lineLimit(1)
 
-                    Text(track.pluginId)
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-
+                // 来源并入副标题，避免长音源名挤压主标题。
                 Text(subtitleText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -138,9 +130,10 @@ struct TrackRowView: View {
     }
 
     private var subtitleText: String {
+        let source = appState.pluginName(for: track.pluginId)
         if let album = track.album, !album.isEmpty {
-            return "\(track.artist) · \(album)"
+            return "\(source) · \(track.artist) · \(album)"
         }
-        return track.artist
+        return "\(source) · \(track.artist)"
     }
 }

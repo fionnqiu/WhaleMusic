@@ -1,21 +1,25 @@
 use crate::http_bridge::{HttpBridge, HttpBridgeRequest};
-use crate::{PluginLogCallback, RawPluginMeta, RuntimeConfig, RuntimeError};
+use crate::{LxSourceMeta, PluginLogCallback, RuntimeConfig, RuntimeError};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use flate2::read::{DeflateDecoder, ZlibDecoder};
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use rquickjs::prelude::{Async, Func};
-use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Error as QjsError, Value};
-use std::collections::HashMap;
+use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Error as QjsError};
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MUSICFREE_SHIM_JS: &str = include_str!("../shim/dist/musicfree-shim.js");
+const LX_SHIM_JS: &str = include_str!("../shim/dist/lx-shim.js");
 
-/// Isolated QuickJS-NG plugin runtime.
+/// Isolated QuickJS-NG runtime for LX Music custom source scripts.
 ///
-/// Each inspection or method call creates a dedicated QuickJS `AsyncRuntime` and
-/// `AsyncContext` inside a `spawn_blocking` thread with its own current-thread
-/// Tokio runtime. That isolates plugin heap state (64 MB cap), prevents `!Send`
-/// QuickJS values from leaking across async boundaries, and guarantees an
-/// interrupt handler can break out of infinite JS loops cleanly.
+/// Each inspection or `request` invocation creates a dedicated QuickJS
+/// `AsyncRuntime` and `AsyncContext` inside a `spawn_blocking` thread with its
+/// own current-thread Tokio runtime. That isolates script heap state (64 MB cap),
+/// prevents `!Send` QuickJS values from leaking across async boundaries, and
+/// guarantees an interrupt handler can break out of infinite JS loops cleanly.
 #[derive(Clone)]
 pub struct PluginRuntime {
     config: RuntimeConfig,
@@ -39,60 +43,53 @@ impl PluginRuntime {
         self.http_bridge.client()
     }
 
-    pub async fn inspect_plugin(
-        &self,
-        code: &str,
-        user_vars: &HashMap<String, String>,
-    ) -> Result<RawPluginMeta, RuntimeError> {
+    /// Evaluates an LX custom source script, waits for `EVENT_NAMES.inited`, and
+    /// returns its header metadata and supported platform capability matrix.
+    pub async fn inspect_lx_source(&self, code: &str) -> Result<LxSourceMeta, RuntimeError> {
         let code = code.to_string();
-        let user_vars_json = serde_json::to_string(user_vars)
-            .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
         let runtime = self.clone();
 
-        tokio::task::spawn_blocking(move || {
-            runtime.run_in_sandbox(&code, &user_vars_json, SandboxTask::Inspect)
-        })
-        .await
-        .map_err(|e| RuntimeError::Execution(format!("sandbox join error: {e}")))?
-        .and_then(|val| {
-            serde_json::from_value(val).map_err(|e| {
-                RuntimeError::Serialization(format!("invalid plugin metadata JSON: {e}"))
+        tokio::task::spawn_blocking(move || runtime.run_in_sandbox(&code, SandboxTask::Inspect))
+            .await
+            .map_err(|e| RuntimeError::Execution(format!("sandbox join error: {e}")))?
+            .and_then(|val| {
+                serde_json::from_value(val).map_err(|e| {
+                    RuntimeError::Serialization(format!("invalid LX source metadata JSON: {e}"))
+                })
             })
-        })
     }
 
-    pub async fn invoke_method(
+    /// Invokes the LX custom source's registered `EVENT_NAMES.request` handler
+    /// with `{ source, action, info }`.
+    pub async fn invoke_lx_request(
         &self,
         code: &str,
-        user_vars: &HashMap<String, String>,
-        method: &str,
-        args: Vec<serde_json::Value>,
+        source_key: &str,
+        action: &str,
+        info: serde_json::Value,
     ) -> Result<serde_json::Value, RuntimeError> {
         let code = code.to_string();
-        let method = method.to_string();
-        let user_vars_json = serde_json::to_string(user_vars)
-            .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
-        let args_json = serde_json::to_string(&args)
-            .map_err(|e| RuntimeError::Serialization(e.to_string()))?;
+        let source_key = source_key.to_string();
+        let action = action.to_string();
+        let info_json =
+            serde_json::to_string(&info).map_err(|e| RuntimeError::Serialization(e.to_string()))?;
         let runtime = self.clone();
 
         tokio::task::spawn_blocking(move || {
             runtime.run_in_sandbox(
                 &code,
-                &user_vars_json,
-                SandboxTask::Invoke { method, args_json },
+                SandboxTask::InvokeLx {
+                    source_key,
+                    action,
+                    info_json,
+                },
             )
         })
         .await
         .map_err(|e| RuntimeError::Execution(format!("sandbox join error: {e}")))?
     }
 
-    fn run_in_sandbox(
-        &self,
-        code: &str,
-        user_vars_json: &str,
-        task: SandboxTask,
-    ) -> Result<serde_json::Value, RuntimeError> {
+    fn run_in_sandbox(&self, code: &str, task: SandboxTask) -> Result<serde_json::Value, RuntimeError> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -104,7 +101,6 @@ impl PluginRuntime {
         let http_bridge = self.http_bridge.clone();
         let log_callback = self.log_callback.clone();
         let code = code.to_string();
-        let user_vars_json = user_vars_json.to_string();
 
         rt.block_on(async move {
             let qjs_rt = AsyncRuntime::new()
@@ -169,24 +165,63 @@ impl PluginRuntime {
                     )
                     .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
 
-                // Evaluate pre-bundled MusicFree compatibility shim.
-                ctx.eval::<(), _>(MUSICFREE_SHIM_JS)
+                // Inject zlib inflate/deflate backed by flate2 so `lx.utils.zlib` works natively.
+                globals
+                    .set(
+                        "__whale_zlib_inflate",
+                        Func::from(move |b64: String| -> Result<String, QjsError> {
+                            zlib_inflate_b64(&b64)
+                                .map_err(|e| QjsError::new_from_js_message("string", "zlib_inflate", e))
+                        }),
+                    )
+                    .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
+
+                globals
+                    .set(
+                        "__whale_zlib_deflate",
+                        Func::from(move |b64: String| -> Result<String, QjsError> {
+                            zlib_deflate_b64(&b64)
+                                .map_err(|e| QjsError::new_from_js_message("string", "zlib_deflate", e))
+                        }),
+                    )
+                    .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
+
+                // Timer bridge for QuickJS (no native event loop). `setTimeout`
+                // in the shim awaits this host function so LX sources can use
+                // request timeouts without blocking the sandbox thread.
+                globals
+                    .set(
+                        "__whale_sleep",
+                        Func::from(Async(move |ms: f64| async move {
+                            let clamped = ms.max(0.0).min(60_000.0) as u64;
+                            tokio::time::sleep(Duration::from_millis(clamped)).await;
+                        })),
+                    )
+                    .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
+
+                // Evaluate pre-bundled pure LX Music compatibility shim.
+                ctx.eval::<(), _>(LX_SHIM_JS)
                     .catch(&ctx)
                     .map_err(|e| map_caught_err(e, &timed_out, timeout_ms))?;
 
-                // Load plugin source with user variables.
+                // Load LX source and wait for its `inited` handshake.
                 let load_fn: rquickjs::Function = globals
-                    .get("__whale_load_plugin")
+                    .get("__whale_load_lx")
                     .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
-                load_fn
-                    .call::<_, Value>((code.clone(), user_vars_json.clone()))
+                let load_promise: rquickjs::Promise = load_fn
+                    .call::<_, rquickjs::Promise>((code.clone(),))
+                    .catch(&ctx)
+                    .map_err(|e| map_caught_err(e, &timed_out, timeout_ms))?;
+                let _: bool = load_promise
+                    .into_future::<bool>()
+                    .await
                     .catch(&ctx)
                     .map_err(|e| map_caught_err(e, &timed_out, timeout_ms))?;
 
                 match task {
                     SandboxTask::Inspect => {
                         let meta_fn: rquickjs::Function = globals
-                            .get("__whale_get_meta")
+                            .get("__whale_get_lx_meta")
                             .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
                         let meta_str: String = meta_fn
                             .call(())
@@ -195,12 +230,16 @@ impl PluginRuntime {
                         serde_json::from_str(&meta_str)
                             .map_err(|e| RuntimeError::Serialization(e.to_string()))
                     }
-                    SandboxTask::Invoke { method, args_json } => {
+                    SandboxTask::InvokeLx {
+                        source_key,
+                        action,
+                        info_json,
+                    } => {
                         let invoke_fn: rquickjs::Function = globals
-                            .get("__whale_invoke")
+                            .get("__whale_invoke_lx")
                             .map_err(|e| map_qjs_err(&ctx, e, &timed_out, timeout_ms))?;
                         let promise: rquickjs::Promise = invoke_fn
-                            .call((method, args_json))
+                            .call((source_key, action, info_json))
                             .catch(&ctx)
                             .map_err(|e| map_caught_err(e, &timed_out, timeout_ms))?;
                         let result_str: String = promise
@@ -230,7 +269,39 @@ impl PluginRuntime {
 
 enum SandboxTask {
     Inspect,
-    Invoke { method: String, args_json: String },
+    InvokeLx {
+        source_key: String,
+        action: String,
+        info_json: String,
+    },
+}
+
+fn zlib_inflate_b64(b64: &str) -> Result<String, String> {
+    let bytes = B64.decode(b64).map_err(|e| format!("invalid base64: {e}"))?;
+    let mut out = Vec::new();
+    // Prefer standard zlib wrapper; fall back to raw deflate if header is absent.
+    let mut zlib_dec = ZlibDecoder::new(&bytes[..]);
+    if zlib_dec.read_to_end(&mut out).is_ok() {
+        return Ok(B64.encode(out));
+    }
+    out.clear();
+    let mut raw_dec = DeflateDecoder::new(&bytes[..]);
+    raw_dec
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zlib inflate failed: {e}"))?;
+    Ok(B64.encode(out))
+}
+
+fn zlib_deflate_b64(b64: &str) -> Result<String, String> {
+    let bytes = B64.decode(b64).map_err(|e| format!("invalid base64: {e}"))?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&bytes)
+        .map_err(|e| format!("zlib write failed: {e}"))?;
+    let out = encoder
+        .finish()
+        .map_err(|e| format!("zlib finish failed: {e}"))?;
+    Ok(B64.encode(out))
 }
 
 fn map_qjs_err(

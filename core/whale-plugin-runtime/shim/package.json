@@ -1,16 +1,11 @@
 {
-  "name": "whalemusic-musicfree-shim",
-  "version": "0.1.0",
+  "name": "whalemusic-lx-shim",
+  "version": "0.2.0",
   "private": true,
-  "description": "MusicFree-compatible CommonJS runtime shim bundled for QuickJS-NG",
+  "description": "LX Music custom-source runtime shim bundled for QuickJS-NG",
   "dependencies": {
-    "big-integer": "^1.6.52",
     "buffer": "^6.0.3",
-    "cheerio": "1.0.0-rc.12",
-    "crypto-js": "^4.2.0",
-    "dayjs": "^1.11.13",
-    "he": "^1.2.0",
-    "qs": "^6.13.1"
+    "crypto-js": "^4.2.0"
   },
   "devDependencies": {
     "esbuild": "^0.24.2"

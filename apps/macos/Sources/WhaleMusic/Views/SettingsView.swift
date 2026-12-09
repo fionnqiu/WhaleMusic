@@ -82,7 +82,7 @@ struct SettingsView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
-                    Text("在线试听默认音质")
+                    Text("播放音质")
                         .foregroundStyle(.secondary)
                     Picker("", selection: Binding(
                         get: { appState.settings.preferredQuality },
@@ -296,7 +296,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("局域网直连同步 (LAN P2P · 零云端)")
                         .font(.headline)
-                    Text("同 Wi-Fi 下通过临时 AES-256-GCM 加密通道双向合并音源、订阅、歌单、收藏与设置。")
+                    Text("同 Wi-Fi 下通过临时 AES-256-GCM 加密通道双向合并音源、歌单、收藏与设置。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

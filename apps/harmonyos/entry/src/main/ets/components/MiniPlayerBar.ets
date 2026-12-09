@@ -1,185 +1,529 @@
-import { PlayableSource, Track } from '../bridge/WhaleCoreBridge';
-import { ImmersiveLight } from '../theme/ImmersiveLight';
+import { curves } from '@kit.ArkUI';
+import { Track } from '../bridge/WhaleCoreBridge';
+import { WhaleTheme } from '../theme/WhaleTheme';
 import { WhaleStore } from '../state/WhaleStore';
 
 /**
- * Apple Music 风格悬浮迷你播控胶囊，悬停于底部页签上方。
- * 使用自适应背板与高对比度文本色，支持点击展开沉浸播放页及左右滑动切歌。
+ * 方案 A 一体式居中沉浸光感 Dock 暨播控胶囊：
+ * - 外层唯一胶囊：仅直接挂载系统原生 `ImmersiveMaterial`（不传实色 `materialColor`、不叠人工底色/边框/阴影），
+ *   完整保留鸿蒙 7 原生光学折射、边缘流光与指尖光感形变；
+ * - 内部彻底扁平：无竖向分隔线、无页签底块、无播控嵌套盒子，所有元素在同一层排布：
+ *   - 一级页（`showNavTabs = true`）：左「首页」· 中「封面环 + 歌名/歌手 + 单键播放/暂停」· 右「我的」；
+ *   - 二级页（`showNavTabs = false`）：页签平滑隐去，居中收窄并切换为 **3 键播控（上一首 / 播放暂停 / 下一首）**；
+ * - 实时上报胶囊与封面全局坐标，供 `NowPlayingSheet` 以播控台为起点与终点执行点对点一镜到底展开/收起。
  */
 @Component
 export struct MiniPlayerBar {
+  @Prop showNavTabs: boolean = true;
+  @Prop activeTabIndex: number = 0;
+  /** 预览模式：在外观设置中直接渲染真实播控栏，禁止触发全局切页/切歌/坐标覆写 */
+  @Prop previewMode: boolean = false;
+  onSelectTab?: (index: number) => void;
+
   @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
-  @StorageProp('wm_currentSource') currentSource: PlayableSource | null = null;
+  @StorageProp('wm_queue') queue: Track[] = [];
+  @StorageProp('wm_queueIndex') queueIndex: number = -1;
   @StorageProp('wm_isPlaying') isPlaying: boolean = false;
   @StorageProp('wm_isBuffering') isBuffering: boolean = false;
   @StorageProp('wm_positionMs') positionMs: number = 0;
   @StorageProp('wm_durationMs') durationMs: number = 0;
+  @StorageProp('isDarkMode') isDarkMode: boolean = false;
+  @StorageProp('wm_materialRev') materialRev: number = 0;
   @StorageLink('wm_showNowPlaying') showNowPlaying: boolean = false;
-  @State private dragOffsetX: number = 0;
-  @State private pressed: boolean = false;
 
-  private progressRatio(): number {
+  @State private swipeOffsetX: number = 0;
+  @State private swipeViewportW: number = 186;
+  @State private homeBounceTick: number = 0;
+  @State private mineBounceTick: number = 0;
+
+  /** 封面直径 30vp；环形进度 36vp，配合缩窄至 80% 的一体式悬浮胶囊 */
+  private readonly COVER_SIZE: number = 30;
+  private readonly RING_SIZE: number = 36;
+  /** 播控滑槽左侧安全缩进，保证常驻左边缘模糊羽化绝不遮挡静止态封面图标 */
+  private readonly SLOT_SAFE_INSET_LEFT: number = 10;
+  private readonly SLOT_SAFE_INSET_RIGHT: number = 12;
+
+  private progressPercent(): number {
     if (this.durationMs <= 0) {
       return 0;
     }
-    return Math.min(1, Math.max(0, this.positionMs / this.durationMs));
+    return Math.min(100, Math.max(0, (this.positionMs / this.durationMs) * 100));
   }
 
-  private badgeText(src: PlayableSource): string {
-    const q = ImmersiveLight.qualityShortBadge(src.quality);
-    if (src.is_local) {
-      return `本地 · ${q}`;
+  private normalizedArtworkUrl(track?: Track | null): string {
+    const target = track !== undefined ? track : this.currentTrack;
+    const raw = (target?.artwork_url ?? '').trim();
+    if (raw.length === 0) {
+      return '';
     }
-    if (src.fallback_used) {
-      return `换源 · ${q}`;
+    if (raw.startsWith('//')) {
+      return `https:${raw}`;
     }
-    return q;
+    if (raw.startsWith('http://')) {
+      return `https://${raw.substring(7)}`;
+    }
+    return raw;
+  }
+
+  private adjacentTrack(delta: -1 | 1): Track | null {
+    if (this.queue.length <= 1) {
+      return null;
+    }
+    const baseIdx = this.queueIndex >= 0 && this.queueIndex < this.queue.length ? this.queueIndex : 0;
+    const targetIdx = (baseIdx + delta + this.queue.length) % this.queue.length;
+    return this.queue[targetIdx] ?? null;
+  }
+
+  private triggerTabSelect(idx: number): void {
+    if (idx === 0) {
+      this.homeBounceTick += 1;
+    } else {
+      this.mineBounceTick += 1;
+    }
+    if (!this.previewMode && this.onSelectTab !== undefined) {
+      this.onSelectTab(idx);
+    }
+  }
+
+  /**
+   * 跑马灯式连续切歌结束处理：
+   * - 加长切歌触发距离（>= max(54vp, 视口宽度 42%)，或快速轻甩速度 > 520vp/s 且位移超过 20vp）；
+   * - 达到阈值时继续把当前曲目滑出视口、下一首/上一首曲目完整滑入中心，完成后再静默重置偏移，杜绝回弹闪跳。
+   */
+  private handleSwipeEnd(offsetX: number, velocityX: number): void {
+    if (this.previewMode) {
+      this.getUIContext().animateTo({
+        curve: WhaleTheme.SPRING_GESTURE
+      }, () => {
+        this.swipeOffsetX = 0;
+      });
+      return;
+    }
+    const w = Math.max(120, this.swipeViewportW);
+    const triggerDist = Math.max(54, w * 0.42);
+    const hasNext = this.adjacentTrack(1) !== null;
+    const hasPrev = this.adjacentTrack(-1) !== null;
+
+    if ((offsetX <= -triggerDist || (offsetX < -20 && velocityX < -520)) && hasNext) {
+      this.getUIContext().animateTo({
+        curve: curves.springMotion(0.28, 1.0),
+        onFinish: () => {
+          WhaleStore.get().playNext();
+          this.swipeOffsetX = 0;
+        }
+      }, () => {
+        this.swipeOffsetX = -w;
+      });
+      return;
+    }
+
+    if ((offsetX >= triggerDist || (offsetX > 20 && velocityX > 520)) && hasPrev) {
+      this.getUIContext().animateTo({
+        curve: curves.springMotion(0.28, 1.0),
+        onFinish: () => {
+          WhaleStore.get().playPrevious();
+          this.swipeOffsetX = 0;
+        }
+      }, () => {
+        this.swipeOffsetX = w;
+      });
+      return;
+    }
+
+    this.getUIContext().animateTo({
+      curve: WhaleTheme.SPRING_GESTURE
+    }, () => {
+      this.swipeOffsetX = 0;
+    });
+  }
+
+  private updateDockBounds(area: Area): void {
+    if (this.previewMode) {
+      return;
+    }
+    const w = typeof area.width === 'number' ? area.width : 0;
+    const h = typeof area.height === 'number' ? area.height : 0;
+    const gx = typeof area.globalPosition.x === 'number' ? area.globalPosition.x : -1;
+    const gy = typeof area.globalPosition.y === 'number' ? area.globalPosition.y : -1;
+    if (w > 0 && h > 0 && gx >= 0 && gy >= 0) {
+      AppStorage.setOrCreate<number>('wm_dockX', gx);
+      AppStorage.setOrCreate<number>('wm_dockY', gy);
+      AppStorage.setOrCreate<number>('wm_dockW', w);
+      AppStorage.setOrCreate<number>('wm_dockH', h);
+
+      // 同步计算 Dock 中间播控区域的精确坐标，作为全屏播放页漏斗展开/收起的起点与终点
+      const insetH = this.showNavTabs ? 46 : 6;
+      const playW = Math.max(100, w - insetH * 2);
+      const playX = gx + (w - playW) / 2;
+      const playY = gy + 4;
+      const playH = Math.max(40, h - 8);
+      AppStorage.setOrCreate<number>('wm_dockPlayX', playX);
+      AppStorage.setOrCreate<number>('wm_dockPlayY', playY);
+      AppStorage.setOrCreate<number>('wm_dockPlayW', playW);
+      AppStorage.setOrCreate<number>('wm_dockPlayH', playH);
+    }
+  }
+
+  private updateCoverBounds(area: Area): void {
+    if (this.previewMode) {
+      return;
+    }
+    const w = typeof area.width === 'number' ? area.width : 0;
+    const gx = typeof area.globalPosition.x === 'number' ? area.globalPosition.x : -1;
+    const gy = typeof area.globalPosition.y === 'number' ? area.globalPosition.y : -1;
+    if (w > 0 && gx >= 0 && gy >= 0) {
+      AppStorage.setOrCreate<number>('wm_dockCoverX', gx + (w - this.COVER_SIZE) / 2);
+      AppStorage.setOrCreate<number>('wm_dockCoverY', gy + (w - this.COVER_SIZE) / 2);
+      AppStorage.setOrCreate<number>('wm_dockCoverSize', this.COVER_SIZE);
+    }
+  }
+
+  @Builder
+  CoverDisc() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.normalizedArtworkUrl().length > 0) {
+        Image(this.normalizedArtworkUrl())
+          .width(this.COVER_SIZE)
+          .height(this.COVER_SIZE)
+          .objectFit(ImageFit.Cover)
+          .borderRadius(this.COVER_SIZE / 2)
+          .clip(true)
+      } else {
+        Column() {
+          SymbolGlyph($r('sys.symbol.music_fill'))
+            .fontSize(15)
+            .fontColor([WhaleTheme.ACCENT_PRIMARY])
+        }
+        .width(this.COVER_SIZE)
+        .height(this.COVER_SIZE)
+        .borderRadius(this.COVER_SIZE / 2)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(WhaleTheme.ACCENT_SOFT)
+        .clip(true)
+      }
+
+      if (this.isBuffering) {
+        LoadingProgress()
+          .width(16)
+          .height(16)
+          .color('#FFFFFF')
+      }
+
+      if (this.currentTrack !== null) {
+        Progress({ value: this.progressPercent(), total: 100, type: ProgressType.Ring })
+          .width(this.RING_SIZE)
+          .height(this.RING_SIZE)
+          .style({ strokeWidth: 2 })
+          .color(WhaleTheme.ACCENT_PRIMARY)
+          .backgroundColor(WhaleTheme.DIVIDER)
+          .opacity(this.isPlaying ? 1 : 0.55)
+      }
+    }
+    .width(this.RING_SIZE)
+    .height(this.RING_SIZE)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.updateCoverBounds(newVal);
+    })
+    .onClick(() => {
+      this.showNowPlaying = true;
+    })
+  }
+
+  @Builder
+  AdjacentTrackPreviewSlot(track: Track) {
+    Row({ space: 7 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.normalizedArtworkUrl(track).length > 0) {
+          Image(this.normalizedArtworkUrl(track))
+            .width(this.COVER_SIZE)
+            .height(this.COVER_SIZE)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(this.COVER_SIZE / 2)
+            .clip(true)
+        } else {
+          Column() {
+            SymbolGlyph($r('sys.symbol.music_fill'))
+              .fontSize(15)
+              .fontColor([WhaleTheme.ACCENT_PRIMARY])
+          }
+          .width(this.COVER_SIZE)
+          .height(this.COVER_SIZE)
+          .borderRadius(this.COVER_SIZE / 2)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor(WhaleTheme.ACCENT_SOFT)
+          .clip(true)
+        }
+      }
+      .width(this.RING_SIZE)
+      .height(this.RING_SIZE)
+
+      Column({ space: 1 }) {
+        Text(track.title)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(WhaleTheme.TEXT_PRIMARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(track.artist)
+          .fontSize(11)
+          .fontColor(WhaleTheme.TEXT_SECONDARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .layoutWeight(1)
+      .height(WhaleTheme.TOUCH_RECOMMENDED)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 1, right: 1 })
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: this.SLOT_SAFE_INSET_LEFT, right: this.SLOT_SAFE_INSET_RIGHT })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  DockTabItem(
+    index: number,
+    label: string,
+    normalIcon: Resource,
+    selectedIcon: Resource,
+    bounceTick: number
+  ) {
+    Button({ type: ButtonType.Normal, stateEffect: true }) {
+      Column({ space: 2 }) {
+        SymbolGlyph(this.activeTabIndex === index ? selectedIcon : normalIcon)
+          .fontSize(19)
+          .fontColor([this.activeTabIndex === index ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY])
+          .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.DOWN), bounceTick)
+
+        Text(label)
+          .fontSize(10)
+          .fontWeight(this.activeTabIndex === index ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.activeTabIndex === index ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY)
+      }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+    }
+    .width(42)
+    .height(46)
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .borderRadius(21)
+    .accessibilityText(label)
+    .onClick(() => {
+      this.triggerTabSelect(index);
+    })
   }
 
   build() {
-    if (this.currentTrack !== null) {
-      Stack({ alignContent: Alignment.BottomStart }) {
-        Row({ space: 12 }) {
-          if (this.currentTrack.artwork_url && this.currentTrack.artwork_url.length > 0) {
-            Image(this.currentTrack.artwork_url)
-              .width(42)
-              .height(42)
-              .objectFit(ImageFit.Cover)
-              .borderRadius(8)
-              .clip(true)
-          } else {
-            Column() {
-              SymbolGlyph($r('sys.symbol.music_fill'))
-                .fontSize(19)
-                .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-            }
-            .width(42)
-            .height(42)
-            .justifyContent(FlexAlign.Center)
-            .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-            .borderRadius(8)
-            .clip(true)
+    // 直接使用鸿蒙原生 .borderRadius(28) + .backgroundEffect + .shadow，保证标准半圆胶囊与阴影轮廓完全重合、无四角重影
+    Row({ space: 2 }) {
+      if (this.showNavTabs) {
+        this.DockTabItem(
+          0,
+          '首页',
+          $r('sys.symbol.house'),
+          $r('sys.symbol.house_fill'),
+          this.homeBounceTick
+        )
+      }
+
+      // 跑马灯式三槽滑动播控视口：常驻离屏 DST_IN 左右双侧模糊羽化边缘过渡；
+      // 槽内左侧预留 10vp 安全缩进确保封面图标完整清晰不被左羽化遮盖，滑动时内容从两侧羽化区平滑进出。
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.adjacentTrack(-1) !== null && this.swipeOffsetX > 0.5) {
+          Column() {
+            this.AdjacentTrackPreviewSlot(this.adjacentTrack(-1)!)
           }
+          .width('100%')
+          .height('100%')
+          .translate({ x: -this.swipeViewportW + this.swipeOffsetX })
+        }
 
-          Column({ space: 2 }) {
-            Row({ space: 6 }) {
-              Text(this.currentTrack.title)
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
+        Row({ space: 7 }) {
+          this.CoverDisc()
 
-              if (this.currentSource !== null) {
-                Text(this.badgeText(this.currentSource))
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(
-                    this.currentSource.fallback_used
-                      ? ImmersiveLight.BADGE_WARN_TEXT
-                      : ImmersiveLight.ACCENT_PRIMARY
-                  )
-                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .backgroundColor(
-                    this.currentSource.fallback_used
-                      ? ImmersiveLight.BADGE_WARN_BG
-                      : ImmersiveLight.ACCENT_SOFT
-                  )
-                  .borderRadius(6)
-              }
-            }
-            .width('100%')
-
-            Text(this.currentTrack.artist)
-              .fontSize(12)
-              .fontColor(ImmersiveLight.TEXT_SECONDARY)
+          Column({ space: 1 }) {
+            Text(this.currentTrack?.title ?? '暂无播放')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(WhaleTheme.TEXT_PRIMARY)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-
-          Button({ type: ButtonType.Circle }) {
-            if (this.isBuffering) {
-              LoadingProgress()
-                .width(18)
-                .height(18)
-                .color(ImmersiveLight.ACCENT_PRIMARY)
-            } else {
-              SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause') : $r('sys.symbol.play_fill'))
-                .fontSize(19)
-                .fontColor([ImmersiveLight.TEXT_PRIMARY])
+            if (this.currentTrack !== null) {
+              Text(this.currentTrack.artist)
+                .fontSize(11)
+                .fontColor(WhaleTheme.TEXT_SECONDARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
           }
-          .width(36)
-          .height(36)
-          .backgroundColor(ImmersiveLight.SURFACE_CARD)
-          .onClick(() => {
-            WhaleStore.get().togglePlayPause();
-          })
+          .layoutWeight(1)
+          .height(WhaleTheme.TOUCH_RECOMMENDED)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 1, right: 1 })
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: this.SLOT_SAFE_INSET_LEFT, right: this.SLOT_SAFE_INSET_RIGHT })
+        .alignItems(VerticalAlign.Center)
+        .translate({ x: this.swipeOffsetX })
 
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.forward_end_fill'))
-              .fontSize(17)
-              .fontColor([ImmersiveLight.TEXT_PRIMARY])
+        if (this.adjacentTrack(1) !== null && this.swipeOffsetX < -0.5) {
+          Column() {
+            this.AdjacentTrackPreviewSlot(this.adjacentTrack(1)!)
           }
-          .width(34)
-          .height(34)
-          .backgroundColor(Color.Transparent)
-          .onClick(() => {
-            WhaleStore.get().playNext();
-          })
+          .width('100%')
+          .height('100%')
+          .translate({ x: this.swipeViewportW + this.swipeOffsetX })
         }
-        .width('100%')
-        .padding({ left: 10, right: 8, top: 8, bottom: 10 })
 
-        // 底部播放进度细线
-        Row() {
-          Row()
-            .width(`${(this.progressRatio() * 100).toFixed(1)}%`)
-            .height(2)
-            .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-            .borderRadius(1)
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, bottom: 2 })
+        // 常驻左右两侧模糊羽化渐变遮罩：左缘 0~4.5%（约 8~9.5vp，小于 10vp 安全缩进不遮封面），右缘 90~100% 柔化文本与滑切边界
+        Row()
+          .width('100%')
+          .height('100%')
+          .linearGradient({
+            direction: GradientDirection.Right,
+            colors: [
+              ['#00FFFFFF', 0.0],
+              ['#FFFFFFFF', 0.045],
+              ['#FFFFFFFF', 0.90],
+              ['#00FFFFFF', 1.0]
+            ]
+          })
+          .blendMode(BlendMode.DST_IN, BlendApplyType.FAST)
+          .hitTestBehavior(HitTestMode.None)
       }
-      .width('100%')
-      .constraintSize({ maxWidth: 680 })
-      .backgroundColor(ImmersiveLight.SURFACE_FLOATING)
-      .systemMaterial(ImmersiveLight.createThinMaterial(true))
-      .borderRadius(16)
-      .border({ width: 0.5, color: ImmersiveLight.DIVIDER })
+      .layoutWeight(1)
+      .height(WhaleTheme.TOUCH_RECOMMENDED)
       .clip(true)
-      .shadow({ radius: 18, color: '#24000000', offsetY: 6 })
-      .translate({ x: this.dragOffsetX })
-      .scale({ x: this.pressed ? 0.985 : 1, y: this.pressed ? 0.985 : 1 })
-      .animation({ curve: ImmersiveLight.SPRING_GESTURE })
-      .onTouch((ev: TouchEvent) => {
-        if (ev.type === TouchType.Down) {
-          this.pressed = true;
-        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-          this.pressed = false;
+      .blendMode(BlendMode.SRC_OVER, BlendApplyType.OFFSCREEN)
+      .onAreaChange((_oldVal: Area, newVal: Area) => {
+        const vw = typeof newVal.width === 'number' ? newVal.width : 0;
+        if (vw > 0 && Math.abs(vw - this.swipeViewportW) > 0.5) {
+          this.swipeViewportW = vw;
+        }
+      })
+      .accessibilityText('打开全屏播放页，左右滑动切换曲目')
+      .onClick(() => {
+        if (!this.previewMode) {
+          this.showNowPlaying = true;
         }
       })
       .gesture(
-        PanGesture({ direction: PanDirection.Horizontal, distance: 12 })
+        PanGesture({ direction: PanDirection.Horizontal, distance: 10 })
           .onActionUpdate((event: GestureEvent) => {
-            this.dragOffsetX = Math.max(-72, Math.min(72, event.offsetX * 0.45));
+            const w = Math.max(100, this.swipeViewportW);
+            const hasPrev = this.adjacentTrack(-1) !== null;
+            const hasNext = this.adjacentTrack(1) !== null;
+            let raw = event.offsetX;
+            if ((raw > 0 && !hasPrev) || (raw < 0 && !hasNext)) {
+              // 无相邻曲目时提供温和阻尼回弹
+              raw = raw * 0.25;
+            }
+            this.swipeOffsetX = Math.max(-w, Math.min(w, raw));
           })
           .onActionEnd((event: GestureEvent) => {
-            if (event.offsetX < -48) {
-              WhaleStore.get().playNext();
-            } else if (event.offsetX > 48) {
-              WhaleStore.get().playPrevious();
-            }
-            this.dragOffsetX = 0;
+            this.handleSwipeEnd(event.offsetX, event.velocityX);
+          })
+          .onActionCancel(() => {
+            this.getUIContext().animateTo({
+              curve: WhaleTheme.SPRING_GESTURE
+            }, () => {
+              this.swipeOffsetX = 0;
+            });
           })
       )
-      .onClick(() => {
-        this.showNowPlaying = true;
-      })
+
+      // 播控按键直接放置在外层胶囊中：一级页极简单键，进入二级页自动展开为 3 键（上一首 / 播放暂停 / 下一首）
+      Row({ space: 0 }) {
+        if (!this.showNavTabs) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.backward_end_fill'))
+              .fontSize(15)
+              .fontColor([WhaleTheme.TEXT_PRIMARY])
+          }
+          .width(30)
+          .height(30)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText('上一首')
+          .onClick(() => {
+            if (!this.previewMode) {
+              WhaleStore.get().playPrevious();
+            }
+          })
+        }
+
+        Button({ type: ButtonType.Circle }) {
+          if (this.isBuffering) {
+            LoadingProgress()
+              .width(17)
+              .height(17)
+              .color(WhaleTheme.ACCENT_PRIMARY)
+          } else {
+            SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+              .fontSize(18)
+              .fontColor([WhaleTheme.TEXT_PRIMARY])
+          }
+        }
+        .width(34)
+        .height(34)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText(this.isPlaying ? '暂停' : '播放')
+        .onClick(() => {
+          if (!this.previewMode) {
+            WhaleStore.get().togglePlayPause();
+          }
+        })
+
+        if (!this.showNavTabs) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.forward_end_fill'))
+              .fontSize(15)
+              .fontColor([WhaleTheme.TEXT_PRIMARY])
+          }
+          .width(30)
+          .height(30)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText('下一首')
+          .onClick(() => {
+            if (!this.previewMode) {
+              WhaleStore.get().playNext();
+            }
+          })
+        }
+      }
+      .alignItems(VerticalAlign.Center)
+
+      if (this.showNavTabs) {
+        this.DockTabItem(
+          1,
+          '我的',
+          $r('sys.symbol.person'),
+          $r('sys.symbol.person_fill'),
+          this.mineBounceTick
+        )
+      }
     }
+    // 一级页与二级页宽度同步调整为上一版的 92%（一级 350 -> 322vp / 86%，二级 292 -> 269vp / 71%）
+    .width(this.showNavTabs ? '86%' : '71%')
+    .constraintSize({ maxWidth: this.showNavTabs ? 322 : 269 })
+    .height(WhaleTheme.TABBAR_HEIGHT)
+    .padding({ left: 8, right: 8 })
+    .borderRadius(28)
+    .backgroundColor(Color.Transparent)
+    // 使用按组件配置的 GPU 光学模糊 + 描边 + 阴影（自定义悬浮胶囊在 API 26 不支持 .systemMaterial）
+    .backgroundEffect(
+      this.materialRev >= 0 ? WhaleTheme.createComponentBackgroundEffect('dock', this.isDarkMode) : undefined
+    )
+    .border(this.materialRev >= 0 ? WhaleTheme.createComponentBorder('dock', this.isDarkMode) : undefined)
+    .shadow(this.materialRev >= 0 ? WhaleTheme.createComponentShadow('dock', this.isDarkMode) : undefined)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.updateDockBounds(newVal);
+    })
+    .animation({ curve: WhaleTheme.SPRING_TRANSITION })
   }
 }

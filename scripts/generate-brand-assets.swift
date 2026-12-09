@@ -1,118 +1,31 @@
 #!/usr/bin/env swift
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
-// MARK: - Brand Asset Generator (WhaleMusic · 深海鲸蓝)
+// MARK: - Brand Asset Generator (WhaleMusic)
 //
-// Generates canonical SVG vector sources and rasterized PNG/ICNS assets for both
-// HarmonyOS 7 (layered foreground/background + startIcon + in-app logo) and macOS (.icns).
-// Using CoreGraphics guarantees consistent anti-aliased Bezier rendering without external dependencies.
+// Generates all HarmonyOS 7 and macOS brand icons & transparent in-app logo cutouts
+// from `assets/brand/whale-app-icon-source.jpg` using Vision foreground segmentation
+// plus CoreGraphics / CoreImage / iconutil.
 
 let fileManager = FileManager.default
 let repoRoot = URL(fileURLWithPath: fileManager.currentDirectoryPath)
+let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
 func ensureDir(_ url: URL) throws {
     try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
 }
 
-// Canonical 64x64 "Whale Tail × Soundwave" SVGs matching UI shapes across platforms.
-let whaleLogoSvg = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <path d="M32 50C32 42.5 29.5 36.2 24.5 31.8C19.8 27.6 12.2 26.2 9 20.5C7.4 17.6 8.8 14.5 11.8 15.1C18.5 16.5 24.5 21.8 29.2 28.4C30.3 30 31.3 31.6 32 33.4C32.7 31.6 33.7 30 34.8 28.4C39.5 21.8 45.5 16.5 52.2 15.1C55.2 14.5 56.6 17.6 55 20.5C51.8 26.2 44.2 27.6 39.5 31.8C34.5 36.2 32 42.5 32 50Z" fill="currentColor"/>
-  <rect x="29.5" y="10" width="5" height="16" rx="2.5" fill="currentColor"/>
-  <rect x="21" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-  <rect x="38.6" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-</svg>
-"""
-
-let whaleAppIconSvg = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
-  <defs>
-    <linearGradient id="whaleBg" x1="160" y1="90" x2="864" y2="934" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34A2FF"/>
-      <stop offset="100%" stop-color="#0047CC"/>
-    </linearGradient>
-    <linearGradient id="glassRim" x1="512" y1="80" x2="512" y2="944" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-    </linearGradient>
-  </defs>
-  <rect x="80" y="80" width="864" height="864" rx="196" fill="url(#whaleBg)"/>
-  <rect x="82" y="82" width="860" height="860" rx="194" stroke="url(#glassRim)" stroke-width="4"/>
-  <g transform="translate(212, 212) scale(9.375)" color="#FFFFFF">
-    <path d="M32 50C32 42.5 29.5 36.2 24.5 31.8C19.8 27.6 12.2 26.2 9 20.5C7.4 17.6 8.8 14.5 11.8 15.1C18.5 16.5 24.5 21.8 29.2 28.4C30.3 30 31.3 31.6 32 33.4C32.7 31.6 33.7 30 34.8 28.4C39.5 21.8 45.5 16.5 52.2 15.1C55.2 14.5 56.6 17.6 55 20.5C51.8 26.2 44.2 27.6 39.5 31.8C34.5 36.2 32 42.5 32 50Z" fill="currentColor"/>
-    <rect x="29.5" y="10" width="5" height="16" rx="2.5" fill="currentColor"/>
-    <rect x="21" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-    <rect x="38.6" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-  </g>
-</svg>
-"""
-
-let whaleOhosBgSvg = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <radialGradient id="ohosBg" cx="32%" cy="24%" r="82%">
-      <stop offset="0%" stop-color="#34A2FF"/>
-      <stop offset="100%" stop-color="#0047CC"/>
-    </radialGradient>
-  </defs>
-  <rect width="1024" height="1024" fill="url(#ohosBg)"/>
-</svg>
-"""
-
-let whaleOhosFgSvg = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
-  <g transform="translate(224, 224) scale(9)" color="#FFFFFF">
-    <path d="M32 50C32 42.5 29.5 36.2 24.5 31.8C19.8 27.6 12.2 26.2 9 20.5C7.4 17.6 8.8 14.5 11.8 15.1C18.5 16.5 24.5 21.8 29.2 28.4C30.3 30 31.3 31.6 32 33.4C32.7 31.6 33.7 30 34.8 28.4C39.5 21.8 45.5 16.5 52.2 15.1C55.2 14.5 56.6 17.6 55 20.5C51.8 26.2 44.2 27.6 39.5 31.8C34.5 36.2 32 42.5 32 50Z" fill="currentColor"/>
-    <rect x="29.5" y="10" width="5" height="16" rx="2.5" fill="currentColor"/>
-    <rect x="21" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-    <rect x="38.6" y="13.5" width="4.4" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.92"/>
-  </g>
-</svg>
-"""
-
-// Draws the 64x64 coordinate space "Whale Tail × Soundwave" symbol in a top-left flipped context.
-func drawWhaleMark(in ctx: CGContext, rect: CGRect, fillColor: CGColor, barSecondaryAlpha: CGFloat = 0.92) {
-    let scale = min(rect.width, rect.height) / 64.0
-    ctx.saveGState()
-    ctx.translateBy(x: rect.minX, y: rect.minY)
-    ctx.scaleBy(x: scale, y: scale)
-
-    // Flowing symmetric whale tail silhouette
-    let tail = CGMutablePath()
-    tail.move(to: CGPoint(x: 32, y: 50))
-    tail.addCurve(to: CGPoint(x: 24.5, y: 31.8), control1: CGPoint(x: 32, y: 42.5), control2: CGPoint(x: 29.5, y: 36.2))
-    tail.addCurve(to: CGPoint(x: 9, y: 20.5), control1: CGPoint(x: 19.8, y: 27.6), control2: CGPoint(x: 12.2, y: 26.2))
-    tail.addCurve(to: CGPoint(x: 11.8, y: 15.1), control1: CGPoint(x: 7.4, y: 17.6), control2: CGPoint(x: 8.8, y: 14.5))
-    tail.addCurve(to: CGPoint(x: 29.2, y: 28.4), control1: CGPoint(x: 18.5, y: 16.5), control2: CGPoint(x: 24.5, y: 21.8))
-    tail.addCurve(to: CGPoint(x: 32, y: 33.4), control1: CGPoint(x: 30.3, y: 30.0), control2: CGPoint(x: 31.3, y: 31.6))
-    tail.addCurve(to: CGPoint(x: 34.8, y: 28.4), control1: CGPoint(x: 32.7, y: 31.6), control2: CGPoint(x: 33.7, y: 30.0))
-    tail.addCurve(to: CGPoint(x: 52.2, y: 15.1), control1: CGPoint(x: 39.5, y: 21.8), control2: CGPoint(x: 45.5, y: 16.5))
-    tail.addCurve(to: CGPoint(x: 55, y: 20.5), control1: CGPoint(x: 55.2, y: 14.5), control2: CGPoint(x: 56.6, y: 17.6))
-    tail.addCurve(to: CGPoint(x: 39.5, y: 31.8), control1: CGPoint(x: 51.8, y: 26.2), control2: CGPoint(x: 44.2, y: 27.6))
-    tail.addCurve(to: CGPoint(x: 32, y: 50), control1: CGPoint(x: 34.5, y: 36.2), control2: CGPoint(x: 32, y: 42.5))
-    tail.closeSubpath()
-
-    ctx.setFillColor(fillColor)
-    ctx.addPath(tail)
-    ctx.fillPath()
-
-    // Three harmonic soundwave bars above the tail notch
-    let centerBar = CGPath(roundedRect: CGRect(x: 29.5, y: 10, width: 5.0, height: 16.0), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
-    ctx.addPath(centerBar)
-    ctx.fillPath()
-
-    ctx.setAlpha(barSecondaryAlpha)
-    let leftBar = CGPath(roundedRect: CGRect(x: 21.0, y: 13.5, width: 4.4, height: 9.5), cornerWidth: 2.2, cornerHeight: 2.2, transform: nil)
-    let rightBar = CGPath(roundedRect: CGRect(x: 38.6, y: 13.5, width: 4.4, height: 9.5), cornerWidth: 2.2, cornerHeight: 2.2, transform: nil)
-    ctx.addPath(leftBar)
-    ctx.fillPath()
-    ctx.addPath(rightBar)
-    ctx.fillPath()
-
-    ctx.restoreGState()
+func loadCGImage(at url: URL) -> CGImage {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        fatalError("Failed to load source image at \(url.path)")
+    }
+    return img
 }
 
 func makeBitmapContext(pixelSize: Int) -> CGContext {
@@ -132,16 +45,10 @@ func makeBitmapContext(pixelSize: Int) -> CGContext {
     ctx.interpolationQuality = .high
     ctx.setShouldAntialias(true)
     ctx.setAllowsAntialiasing(true)
-    // Flip Y axis so (0, 0) sits at top-left, aligning with SVG/SwiftUI coordinates.
-    ctx.translateBy(x: 0, y: CGFloat(pixelSize))
-    ctx.scaleBy(x: 1, y: -1)
     return ctx
 }
 
-func savePNG(context: CGContext, to url: URL) throws {
-    guard let image = context.makeImage() else {
-        fatalError("Failed to make CGImage for \(url.path)")
-    }
+func savePNG(_ image: CGImage, to url: URL) throws {
     guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
         fatalError("Failed to create PNG destination at \(url.path)")
     }
@@ -151,28 +58,181 @@ func savePNG(context: CGContext, to url: URL) throws {
     }
 }
 
-func renderGradientIcon(pixelSize: Int, insetRatio: CGFloat, cornerRatio: CGFloat, addShadow: Bool) -> CGContext {
-    let ctx = makeBitmapContext(pixelSize: pixelSize)
-    let size = CGFloat(pixelSize)
-    let inset = size * insetRatio
-    let tileRect = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
-    let radius = tileRect.width * cornerRatio
-    let tilePath = CGPath(roundedRect: tileRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+/// Uses macOS Vision foreground instance segmentation to cut out the vinyl + whale-note mark
+/// cleanly from the studio backdrop, then crops to its tight non-transparent bounding box.
+func extractForegroundCutout(from sourceImage: CGImage) throws -> CGImage {
+    let request = VNGenerateForegroundInstanceMaskRequest()
+    let handler = VNImageRequestHandler(cgImage: sourceImage, options: [:])
+    try handler.perform([request])
 
+    guard let result = request.results?.first else {
+        fatalError("Vision foreground segmentation produced no result")
+    }
+
+    let maskPixelBuffer = try result.generateScaledMaskForImage(
+        forInstances: result.allInstances,
+        from: handler
+    )
+    let srcCI = CIImage(cgImage: sourceImage)
+    let maskCI = CIImage(cvPixelBuffer: maskPixelBuffer)
+    let transparentCI = CIImage(color: .clear).cropped(to: srcCI.extent)
+
+    guard let blendFilter = CIFilter(name: "CIBlendWithMask") else {
+        fatalError("CIBlendWithMask filter unavailable")
+    }
+    blendFilter.setValue(srcCI, forKey: kCIInputImageKey)
+    blendFilter.setValue(transparentCI, forKey: kCIInputBackgroundImageKey)
+    blendFilter.setValue(maskCI, forKey: kCIInputMaskImageKey)
+
+    guard let outputCI = blendFilter.outputImage,
+          let maskedCG = ciContext.createCGImage(outputCI, from: srcCI.extent) else {
+        fatalError("Failed to composite foreground cutout")
+    }
+
+    return cropToVisibleBounds(maskedCG, alphaThreshold: 12)
+}
+
+/// Tightly crops a transparent CGImage to the bounding box of pixels with alpha >= alphaThreshold.
+func cropToVisibleBounds(_ image: CGImage, alphaThreshold: UInt8) -> CGImage {
+    let w = image.width
+    let h = image.height
+    let bytesPerPixel = 4
+    let bytesPerRow = w * bytesPerPixel
+    var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    let startColor = CGColor(colorSpace: colorSpace, components: [0.204, 0.635, 1.0, 1.0])!   // #34A2FF
-    let endColor = CGColor(colorSpace: colorSpace, components: [0.0, 0.278, 0.8, 1.0])!      // #0047CC
-    let gradient = CGGradient(colorsSpace: colorSpace, colors: [startColor, endColor] as CFArray, locations: [0.0, 1.0])!
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        return image
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-    if addShadow {
+    var minX = w
+    var minY = h
+    var maxX = 0
+    var maxY = 0
+    for y in 0..<h {
+        let rowStart = y * bytesPerRow
+        for x in 0..<w {
+            let a = pixels[rowStart + x * 4 + 3]
+            if a >= alphaThreshold {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+    }
+
+    guard maxX >= minX, maxY >= minY else {
+        return image
+    }
+
+    // Keep a small 4px breathing margin so anti-aliased edge pixels are never clipped.
+    let pad = 4
+    let cropX = max(0, minX - pad)
+    let cropY = max(0, minY - pad)
+    let cropW = min(w - cropX, (maxX - minX + 1) + pad * 2)
+    let cropH = min(h - cropY, (maxY - minY + 1) + pad * 2)
+    let cropRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+    return image.cropping(to: cropRect) ?? image
+}
+
+/// Renders a transparent cutout centered inside a square canvas at the given fill ratio.
+func renderCenteredCutout(
+    _ cutout: CGImage,
+    pixelSize: Int,
+    fillRatio: CGFloat,
+    addSoftShadow: Bool = false
+) -> CGImage {
+    let ctx = makeBitmapContext(pixelSize: pixelSize)
+    let canvas = CGFloat(pixelSize)
+    let maxSide = canvas * fillRatio
+    let srcW = CGFloat(cutout.width)
+    let srcH = CGFloat(cutout.height)
+    let scale = min(maxSide / srcW, maxSide / srcH)
+    let drawW = srcW * scale
+    let drawH = srcH * scale
+    let drawRect = CGRect(
+        x: (canvas - drawW) / 2.0,
+        y: (canvas - drawH) / 2.0,
+        width: drawW,
+        height: drawH
+    )
+
+    if addSoftShadow {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         ctx.saveGState()
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -size * 0.014),
+            offset: CGSize(width: 0, height: -canvas * 0.016),
+            blur: canvas * 0.036,
+            color: CGColor(colorSpace: colorSpace, components: [0.06, 0.14, 0.28, 0.18])!
+        )
+        ctx.draw(cutout, in: drawRect)
+        ctx.restoreGState()
+    } else {
+        ctx.draw(cutout, in: drawRect)
+    }
+
+    guard let result = ctx.makeImage() else {
+        fatalError("Failed to render centered cutout")
+    }
+    return result
+}
+
+/// Renders the soft off-white luminous studio backdrop for HarmonyOS 7 layered icons.
+func renderOhosStudioBackground(pixelSize: Int) -> CGImage {
+    let ctx = makeBitmapContext(pixelSize: pixelSize)
+    let size = CGFloat(pixelSize)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let centerColor = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!
+    let edgeColor = CGColor(colorSpace: colorSpace, components: [0.925, 0.949, 0.976, 1.0])!
+    let gradient = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [centerColor, edgeColor] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+
+    ctx.drawRadialGradient(
+        gradient,
+        startCenter: CGPoint(x: size * 0.36, y: size * 0.68),
+        startRadius: size * 0.04,
+        endCenter: CGPoint(x: size * 0.50, y: size * 0.50),
+        endRadius: size * 0.80,
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    )
+
+    guard let result = ctx.makeImage() else {
+        fatalError("Failed to render HarmonyOS studio background")
+    }
+    return result
+}
+
+/// Renders a macOS squircle icon tile clipped directly from the high-res brand artwork.
+func renderMacSquircleIcon(from sourceImage: CGImage, pixelSize: Int) -> CGImage {
+    let ctx = makeBitmapContext(pixelSize: pixelSize)
+    let size = CGFloat(pixelSize)
+    let inset = size * 0.095
+    let tileRect = CGRect(x: inset, y: inset, width: size - inset * 2.0, height: size - inset * 2.0)
+    let radius = tileRect.width * 0.225
+    let tilePath = CGPath(roundedRect: tileRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    if pixelSize >= 64 {
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -size * 0.015),
             blur: size * 0.032,
-            color: CGColor(colorSpace: colorSpace, components: [0.0, 0.14, 0.45, 0.34])!
+            color: CGColor(colorSpace: colorSpace, components: [0.04, 0.10, 0.24, 0.22])!
         )
         ctx.addPath(tilePath)
-        ctx.setFillColor(endColor)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.96, 0.97, 0.99, 1.0])!)
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -180,79 +240,49 @@ func renderGradientIcon(pixelSize: Int, insetRatio: CGFloat, cornerRatio: CGFloa
     ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
-    ctx.drawLinearGradient(
-        gradient,
-        start: CGPoint(x: tileRect.minX + tileRect.width * 0.12, y: tileRect.minY),
-        end: CGPoint(x: tileRect.maxX - tileRect.width * 0.12, y: tileRect.maxY),
-        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    // Slightly zoom the source artwork (1.06x) so the vinyl disc and whale note sit generously inside the macOS tile.
+    let zoom: CGFloat = 1.06
+    let drawW = tileRect.width * zoom
+    let drawH = tileRect.height * zoom
+    let drawRect = CGRect(
+        x: tileRect.midX - drawW / 2.0,
+        y: tileRect.midY - drawH / 2.0,
+        width: drawW,
+        height: drawH
     )
+    ctx.draw(sourceImage, in: drawRect)
 
-    // Subtle specular glass highlight along top edge inside the rounded tile
-    let rimRect = tileRect.insetBy(dx: max(1.0, size * 0.002), dy: max(1.0, size * 0.002))
-    let rimPath = CGPath(roundedRect: rimRect, cornerWidth: max(1.0, radius - 2), cornerHeight: max(1.0, radius - 2), transform: nil)
+    // Subtle crisp glass border around the white studio tile so it stays defined on light macOS Docks.
+    let rimInset = max(0.5, size * 0.002)
+    let rimRect = tileRect.insetBy(dx: rimInset, dy: rimInset)
+    let rimPath = CGPath(roundedRect: rimRect, cornerWidth: max(1.0, radius - rimInset), cornerHeight: max(1.0, radius - rimInset), transform: nil)
     ctx.addPath(rimPath)
-    ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.34])!)
+    ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.10, 0.22, 0.42, 0.14])!)
     ctx.setLineWidth(max(1.0, size * 0.004))
     ctx.strokePath()
     ctx.restoreGState()
 
-    // Centered crisp white Whale Tail × Soundwave mark
-    let markSize = tileRect.width * 0.68
-    let markRect = CGRect(
-        x: (size - markSize) / 2.0,
-        y: (size - markSize) / 2.0,
-        width: markSize,
-        height: markSize
-    )
-    let white = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!
-    drawWhaleMark(in: ctx, rect: markRect, fillColor: white)
-    return ctx
-}
-
-func renderOhosBackground(pixelSize: Int) -> CGContext {
-    let ctx = makeBitmapContext(pixelSize: pixelSize)
-    let size = CGFloat(pixelSize)
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    let startColor = CGColor(colorSpace: colorSpace, components: [0.204, 0.635, 1.0, 1.0])! // #34A2FF
-    let endColor = CGColor(colorSpace: colorSpace, components: [0.0, 0.278, 0.8, 1.0])!    // #0047CC
-    let gradient = CGGradient(colorsSpace: colorSpace, colors: [startColor, endColor] as CFArray, locations: [0.0, 1.0])!
-
-    ctx.drawRadialGradient(
-        gradient,
-        startCenter: CGPoint(x: size * 0.32, y: size * 0.24),
-        startRadius: size * 0.06,
-        endCenter: CGPoint(x: size * 0.62, y: size * 0.72),
-        endRadius: size * 0.92,
-        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-    )
-    return ctx
-}
-
-func renderOhosForeground(pixelSize: Int) -> CGContext {
-    let ctx = makeBitmapContext(pixelSize: pixelSize)
-    let size = CGFloat(pixelSize)
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    // Keep foreground glyph ~56% of canvas so adaptive icon masking never clips the whale wings.
-    let markSize = size * 0.56
-    let markRect = CGRect(
-        x: (size - markSize) / 2.0,
-        y: (size - markSize) / 2.0,
-        width: markSize,
-        height: markSize
-    )
-    let white = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!
-    drawWhaleMark(in: ctx, rect: markRect, fillColor: white)
-    return ctx
+    guard let result = ctx.makeImage() else {
+        fatalError("Failed to render macOS squircle icon of size \(pixelSize)")
+    }
+    return result
 }
 
 do {
-    // 1. Canonical SVGs under assets/brand/
     let brandDir = repoRoot.appendingPathComponent("assets/brand", isDirectory: true)
     try ensureDir(brandDir)
-    try whaleLogoSvg.write(to: brandDir.appendingPathComponent("whale-logo.svg"), atomically: true, encoding: .utf8)
-    try whaleAppIconSvg.write(to: brandDir.appendingPathComponent("whale-app-icon.svg"), atomically: true, encoding: .utf8)
-    try whaleOhosBgSvg.write(to: brandDir.appendingPathComponent("whale-ohos-bg.svg"), atomically: true, encoding: .utf8)
-    try whaleOhosFgSvg.write(to: brandDir.appendingPathComponent("whale-ohos-fg.svg"), atomically: true, encoding: .utf8)
+
+    let sourceUrl = brandDir.appendingPathComponent("whale-app-icon-source.jpg")
+    guard fileManager.fileExists(atPath: sourceUrl.path) else {
+        fatalError("Missing source artwork at \(sourceUrl.path)")
+    }
+
+    let sourceImage = loadCGImage(at: sourceUrl)
+    let tightCutout = try extractForegroundCutout(from: sourceImage)
+
+    // 1. Canonical high-res transparent cutout in assets/brand/
+    let brandCutout = renderCenteredCutout(tightCutout, pixelSize: 1024, fillRatio: 0.90, addSoftShadow: false)
+    try savePNG(brandCutout, to: brandDir.appendingPathComponent("whale-logo-cutout.png"))
 
     // 2. HarmonyOS 7 AppScope & entry layered icons + startIcon + in-app whale_logo
     let appScopeMedia = repoRoot.appendingPathComponent("apps/harmonyos/AppScope/resources/base/media", isDirectory: true)
@@ -260,22 +290,30 @@ do {
     try ensureDir(appScopeMedia)
     try ensureDir(entryMedia)
 
-    let ohosBgCtx = renderOhosBackground(pixelSize: 1024)
-    let ohosFgCtx = renderOhosForeground(pixelSize: 1024)
-    try savePNG(context: ohosBgCtx, to: appScopeMedia.appendingPathComponent("background.png"))
-    try savePNG(context: ohosFgCtx, to: appScopeMedia.appendingPathComponent("foreground.png"))
-    try savePNG(context: ohosBgCtx, to: entryMedia.appendingPathComponent("background.png"))
-    try savePNG(context: ohosFgCtx, to: entryMedia.appendingPathComponent("foreground.png"))
+    let ohosBg = renderOhosStudioBackground(pixelSize: 1024)
+    // Keep foreground subject at ~72% so HarmonyOS adaptive squircle/circle masking frames the glass vinyl + whale note cleanly.
+    let ohosFg = renderCenteredCutout(tightCutout, pixelSize: 1024, fillRatio: 0.72, addSoftShadow: true)
+    try savePNG(ohosBg, to: appScopeMedia.appendingPathComponent("background.png"))
+    try savePNG(ohosFg, to: appScopeMedia.appendingPathComponent("foreground.png"))
+    try savePNG(ohosBg, to: entryMedia.appendingPathComponent("background.png"))
+    try savePNG(ohosFg, to: entryMedia.appendingPathComponent("foreground.png"))
 
-    let startIconCtx = renderGradientIcon(pixelSize: 144, insetRatio: 0.04, cornerRatio: 0.24, addShadow: false)
-    try savePNG(context: startIconCtx, to: entryMedia.appendingPathComponent("startIcon.png"))
+    let startIcon = renderCenteredCutout(tightCutout, pixelSize: 256, fillRatio: 0.86, addSoftShadow: false)
+    try savePNG(startIcon, to: entryMedia.appendingPathComponent("startIcon.png"))
 
-    let inAppLogoCtx = renderGradientIcon(pixelSize: 256, insetRatio: 0.0, cornerRatio: 0.24, addShadow: false)
-    try savePNG(context: inAppLogoCtx, to: entryMedia.appendingPathComponent("whale_logo.png"))
+    let inAppOhosLogo = renderCenteredCutout(tightCutout, pixelSize: 512, fillRatio: 0.92, addSoftShadow: false)
+    try savePNG(inAppOhosLogo, to: entryMedia.appendingPathComponent("whale_logo.png"))
 
-    // 3. macOS .iconset -> .icns via iconutil
+    // 3. macOS .iconset -> .icns + SwiftPM bundled PNGs (AppIcon.png & WhaleLogoCutout.png)
     let macResourcesDir = repoRoot.appendingPathComponent("apps/macos/Resources", isDirectory: true)
+    let macBundledResDir = repoRoot.appendingPathComponent("apps/macos/Sources/WhaleMusic/Resources", isDirectory: true)
     try ensureDir(macResourcesDir)
+    try ensureDir(macBundledResDir)
+
+    let macBundledAppIcon = renderMacSquircleIcon(from: sourceImage, pixelSize: 512)
+    try savePNG(macBundledAppIcon, to: macBundledResDir.appendingPathComponent("AppIcon.png"))
+    try savePNG(inAppOhosLogo, to: macBundledResDir.appendingPathComponent("WhaleLogoCutout.png"))
+
     let tempIconset = fileManager.temporaryDirectory.appendingPathComponent("WhaleMusic-\(UUID().uuidString).iconset", isDirectory: true)
     try ensureDir(tempIconset)
     defer {
@@ -296,9 +334,8 @@ do {
     ]
 
     for (filename, px) in macSizes {
-        // Apple macOS icon grid keeps ~10% transparent margin around the squircle body.
-        let ctx = renderGradientIcon(pixelSize: px, insetRatio: 0.095, cornerRatio: 0.225, addShadow: px >= 64)
-        try savePNG(context: ctx, to: tempIconset.appendingPathComponent(filename))
+        let iconImg = renderMacSquircleIcon(from: sourceImage, pixelSize: px)
+        try savePNG(iconImg, to: tempIconset.appendingPathComponent(filename))
     }
 
     let icnsOutput = macResourcesDir.appendingPathComponent("AppIcon.icns")
@@ -311,10 +348,11 @@ do {
         fatalError("iconutil exited with status \(process.terminationStatus)")
     }
 
-    print("Brand assets generated successfully:")
-    print("  - assets/brand/*.svg")
+    print("Brand assets generated successfully from \(sourceUrl.lastPathComponent):")
+    print("  - Cutout tight bounds: \(tightCutout.width)x\(tightCutout.height)")
+    print("  - assets/brand/whale-logo-cutout.png")
     print("  - HarmonyOS media PNGs in AppScope & entry")
-    print("  - macOS \(icnsOutput.path)")
+    print("  - macOS \(icnsOutput.path) + bundled AppIcon.png & WhaleLogoCutout.png")
 } catch {
     fputs("Error generating brand assets: \(error)\n", stderr)
     exit(1)

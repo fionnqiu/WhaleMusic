@@ -228,7 +228,33 @@ impl SyncManager {
             }
         }
 
-        let snapshot = self.db.export_sync_snapshot()?;
+        let mut snapshot = self.db.export_sync_snapshot()?;
+        // Offline backup default scope: local self-created playlists + favorites only
+        // (exclude cloud synced playlists, plugins, subscriptions, and settings).
+        snapshot.plugins.clear();
+        snapshot.subscriptions.clear();
+        snapshot.settings.clear();
+        snapshot.playlists.retain(|p| {
+            p.deleted_at.is_none() && !p.source_url.as_deref().unwrap_or("").starts_with("cloud:")
+        });
+        let kept_playlist_ids: std::collections::HashSet<String> =
+            snapshot.playlists.iter().map(|p| p.id.clone()).collect();
+        snapshot
+            .playlist_tracks
+            .retain(|pt| pt.deleted_at.is_none() && kept_playlist_ids.contains(&pt.playlist_id));
+        snapshot.favorites.retain(|f| f.deleted_at.is_none());
+        let mut kept_track_uids: std::collections::HashSet<String> = snapshot
+            .playlist_tracks
+            .iter()
+            .map(|pt| pt.track_uid.clone())
+            .collect();
+        for fav in &snapshot.favorites {
+            kept_track_uids.insert(fav.track_uid.clone());
+        }
+        snapshot
+            .tracks
+            .retain(|t| kept_track_uids.contains(&t.uid));
+
         let snapshot_bytes =
             serde_json::to_vec_pretty(&snapshot).map_err(|e| WhaleError::SyncError(e.to_string()))?;
 

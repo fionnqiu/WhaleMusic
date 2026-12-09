@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+flate2.workspace = true
 reqwest.workspace = true
 rquickjs.workspace = true
 serde.workspace = true

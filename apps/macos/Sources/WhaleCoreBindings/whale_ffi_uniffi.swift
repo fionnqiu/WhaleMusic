@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
     typealias FfiType = UInt16
     typealias SwiftType = UInt16
@@ -424,6 +440,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     }
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -546,9 +578,13 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 public protocol FfiWhaleEngineProtocol : AnyObject {
     
-    func addSubscription(name: String, url: String) throws  -> FfiSubscription
-    
     func addTracksToPlaylist(playlistId: String, tracks: [FfiTrack]) throws 
+    
+    /**
+     * Cross-source home feed: merged charts + recommended sheets, deduplicated
+     * in the Rust core so every shell shares the same ordering/merge rules.
+     */
+    func aggregateHomeFeed(trackLimit: UInt32, sheetLimit: UInt32) async throws  -> FfiHomeFeed
     
     func cancelDownload(taskId: String) async throws 
     
@@ -563,6 +599,14 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     func enqueueDownload(tracks: [FfiTrack], quality: FfiAudioQuality, targetDir: String?) async throws  -> [FfiDownloadTask]
     
     func exportBackup(path: String, passphrase: String?) throws  -> FfiBackupSummary
+    
+    func findTrackSources(track: FfiTrack) async throws  -> [FfiTrackSourceOption]
+    
+    func getAlbumInfo(pluginId: String, extraJson: String, page: UInt32) async throws  -> FfiMusicSheet
+    
+    func getArtistWorks(pluginId: String, extraJson: String, page: UInt32) async throws  -> FfiMusicSheet
+    
+    func getAvailableQualities(track: FfiTrack) async throws  -> [FfiQualityOption]
     
     func getLyric(track: FfiTrack) async throws  -> FfiLyricData
     
@@ -584,6 +628,8 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     
     func importMusicSheet(pluginId: String, urlLike: String) async throws  -> FfiPlaylist
     
+    func importPluginsFromUrl(url: String) async throws  -> [FfiPluginMeta]
+    
     func installPluginFromCode(code: String, srcUrl: String?) async throws  -> FfiPluginMeta
     
     func installPluginFromUrl(url: String) async throws  -> FfiPluginMeta
@@ -602,8 +648,6 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     
     func listPlugins() throws  -> [FfiPluginMeta]
     
-    func listSubscriptions() throws  -> [FfiSubscription]
-    
     func pauseDownload(taskId: String) async throws 
     
     func ping()  -> String
@@ -612,9 +656,19 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     
     func removePlugin(pluginId: String) throws 
     
-    func removeSubscription(subscriptionId: String) throws 
+    func reorderLxSources(orderedIds: [String]) throws 
     
     func resolvePlayable(track: FfiTrack, qualityPref: FfiAudioQuality) async throws  -> FfiPlayableSource
+    
+    func resolvePlayableAuto(track: FfiTrack, qualityId: String?, allowCrossSource: Bool) async throws  -> FfiPlayableSource
+    
+    func resolvePlayableStrict(track: FfiTrack, qualityPref: FfiAudioQuality) async throws  -> FfiPlayableSource
+    
+    /**
+     * Restores built-in platforms the user deleted; disabled ones stay disabled.
+     * Returns the ids that were restored.
+     */
+    func restoreBuiltinPlugins() throws  -> [String]
     
     func resumeDownload(taskId: String) async throws 
     
@@ -623,6 +677,18 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     func scanLocalDirectory(dirPath: String) throws  -> [FfiLocalTrack]
     
     func search(pluginId: String, query: String, page: UInt32, searchType: FfiSearchType) async throws  -> FfiSearchResult
+    
+    /**
+     * Unified search across every enabled source: results are merged
+     * round-robin and deduplicated in the Rust core (same rules as the home feed).
+     */
+    func searchAll(query: String, page: UInt32, searchType: FfiSearchType) async throws  -> FfiSearchResult
+    
+    /**
+     * Unified search with optional preferred-platform priority ordering so the
+     * chosen platform's matches come first and win cross-source deduplication.
+     */
+    func searchAllSorted(query: String, page: UInt32, searchType: FfiSearchType, preferredSource: String?) async throws  -> FfiSearchResult
     
     func setEventListener(listener: FfiWhaleEventListener?) 
     
@@ -635,8 +701,6 @@ public protocol FfiWhaleEngineProtocol : AnyObject {
     func stopLanSyncHost() async throws 
     
     func streamCacheSizeBytes()  -> UInt64
-    
-    func syncSubscriptions() async throws  -> [FfiPluginMeta]
     
     func syncWithLanPeer(pairingPayload: String) async throws  -> FfiLanSyncResult
     
@@ -704,21 +768,33 @@ public convenience init(dataDir: String)throws  {
     
 
     
-open func addSubscription(name: String, url: String)throws  -> FfiSubscription {
-    return try  FfiConverterTypeFfiSubscription.lift(try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
-    uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_add_subscription(self.uniffiClonePointer(),
-        FfiConverterString.lower(name),
-        FfiConverterString.lower(url),$0
-    )
-})
-}
-    
 open func addTracksToPlaylist(playlistId: String, tracks: [FfiTrack])throws  {try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
     uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_add_tracks_to_playlist(self.uniffiClonePointer(),
         FfiConverterString.lower(playlistId),
         FfiConverterSequenceTypeFfiTrack.lower(tracks),$0
     )
 }
+}
+    
+    /**
+     * Cross-source home feed: merged charts + recommended sheets, deduplicated
+     * in the Rust core so every shell shares the same ordering/merge rules.
+     */
+open func aggregateHomeFeed(trackLimit: UInt32, sheetLimit: UInt32)async throws  -> FfiHomeFeed {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_aggregate_home_feed(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt32.lower(trackLimit),FfiConverterUInt32.lower(sheetLimit)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiHomeFeed.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
 }
     
 open func cancelDownload(taskId: String)async throws  {
@@ -800,6 +876,74 @@ open func exportBackup(path: String, passphrase: String?)throws  -> FfiBackupSum
         FfiConverterOptionString.lower(passphrase),$0
     )
 })
+}
+    
+open func findTrackSources(track: FfiTrack)async throws  -> [FfiTrackSourceOption] {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_find_track_sources(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeFfiTrack.lower(track)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFfiTrackSourceOption.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+open func getAlbumInfo(pluginId: String, extraJson: String, page: UInt32)async throws  -> FfiMusicSheet {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_get_album_info(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(pluginId),FfiConverterString.lower(extraJson),FfiConverterUInt32.lower(page)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiMusicSheet.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+open func getArtistWorks(pluginId: String, extraJson: String, page: UInt32)async throws  -> FfiMusicSheet {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_get_artist_works(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(pluginId),FfiConverterString.lower(extraJson),FfiConverterUInt32.lower(page)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiMusicSheet.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+open func getAvailableQualities(track: FfiTrack)async throws  -> [FfiQualityOption] {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_get_available_qualities(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeFfiTrack.lower(track)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFfiQualityOption.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
 }
     
 open func getLyric(track: FfiTrack)async throws  -> FfiLyricData {
@@ -945,6 +1089,23 @@ open func importMusicSheet(pluginId: String, urlLike: String)async throws  -> Ff
         )
 }
     
+open func importPluginsFromUrl(url: String)async throws  -> [FfiPluginMeta] {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_import_plugins_from_url(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(url)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFfiPluginMeta.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
 open func installPluginFromCode(code: String, srcUrl: String?)async throws  -> FfiPluginMeta {
     return
         try  await uniffiRustCallAsync(
@@ -1031,13 +1192,6 @@ open func listPlugins()throws  -> [FfiPluginMeta] {
 })
 }
     
-open func listSubscriptions()throws  -> [FfiSubscription] {
-    return try  FfiConverterSequenceTypeFfiSubscription.lift(try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
-    uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_list_subscriptions(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
 open func pauseDownload(taskId: String)async throws  {
     return
         try  await uniffiRustCallAsync(
@@ -1076,9 +1230,9 @@ open func removePlugin(pluginId: String)throws  {try rustCallWithError(FfiConver
 }
 }
     
-open func removeSubscription(subscriptionId: String)throws  {try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
-    uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_remove_subscription(self.uniffiClonePointer(),
-        FfiConverterString.lower(subscriptionId),$0
+open func reorderLxSources(orderedIds: [String])throws  {try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
+    uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_reorder_lx_sources(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(orderedIds),$0
     )
 }
 }
@@ -1098,6 +1252,51 @@ open func resolvePlayable(track: FfiTrack, qualityPref: FfiAudioQuality)async th
             liftFunc: FfiConverterTypeFfiPlayableSource.lift,
             errorHandler: FfiConverterTypeFfiWhaleError.lift
         )
+}
+    
+open func resolvePlayableAuto(track: FfiTrack, qualityId: String?, allowCrossSource: Bool)async throws  -> FfiPlayableSource {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_resolve_playable_auto(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeFfiTrack.lower(track),FfiConverterOptionString.lower(qualityId),FfiConverterBool.lower(allowCrossSource)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPlayableSource.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+open func resolvePlayableStrict(track: FfiTrack, qualityPref: FfiAudioQuality)async throws  -> FfiPlayableSource {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_resolve_playable_strict(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeFfiTrack.lower(track),FfiConverterTypeFfiAudioQuality.lower(qualityPref)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPlayableSource.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+    /**
+     * Restores built-in platforms the user deleted; disabled ones stay disabled.
+     * Returns the ids that were restored.
+     */
+open func restoreBuiltinPlugins()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiWhaleError.lift) {
+    uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_restore_builtin_plugins(self.uniffiClonePointer(),$0
+    )
+})
 }
     
 open func resumeDownload(taskId: String)async throws  {
@@ -1139,6 +1338,48 @@ open func search(pluginId: String, query: String, page: UInt32, searchType: FfiS
                 uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_search(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(pluginId),FfiConverterString.lower(query),FfiConverterUInt32.lower(page),FfiConverterTypeFfiSearchType.lower(searchType)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiSearchResult.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+    /**
+     * Unified search across every enabled source: results are merged
+     * round-robin and deduplicated in the Rust core (same rules as the home feed).
+     */
+open func searchAll(query: String, page: UInt32, searchType: FfiSearchType)async throws  -> FfiSearchResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_search_all(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(query),FfiConverterUInt32.lower(page),FfiConverterTypeFfiSearchType.lower(searchType)
+                )
+            },
+            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiSearchResult.lift,
+            errorHandler: FfiConverterTypeFfiWhaleError.lift
+        )
+}
+    
+    /**
+     * Unified search with optional preferred-platform priority ordering so the
+     * chosen platform's matches come first and win cross-source deduplication.
+     */
+open func searchAllSorted(query: String, page: UInt32, searchType: FfiSearchType, preferredSource: String?)async throws  -> FfiSearchResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_search_all_sorted(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(query),FfiConverterUInt32.lower(page),FfiConverterTypeFfiSearchType.lower(searchType),FfiConverterOptionString.lower(preferredSource)
                 )
             },
             pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -1211,23 +1452,6 @@ open func streamCacheSizeBytes() -> UInt64 {
     uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_stream_cache_size_bytes(self.uniffiClonePointer(),$0
     )
 })
-}
-    
-open func syncSubscriptions()async throws  -> [FfiPluginMeta] {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_whale_ffi_uniffi_fn_method_ffiwhaleengine_sync_subscriptions(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_whale_ffi_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_whale_ffi_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_whale_ffi_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeFfiPluginMeta.lift,
-            errorHandler: FfiConverterTypeFfiWhaleError.lift
-        )
 }
     
 open func syncWithLanPeer(pairingPayload: String)async throws  -> FfiLanSyncResult {
@@ -1746,6 +1970,9 @@ public struct FfiDownloadTask {
     public var trackUid: String
     public var title: String
     public var artist: String
+    public var album: String?
+    public var durationSec: Double?
+    public var artworkUrl: String?
     public var quality: FfiAudioQuality
     public var state: FfiDownloadState
     public var receivedBytes: UInt64
@@ -1758,11 +1985,14 @@ public struct FfiDownloadTask {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, trackUid: String, title: String, artist: String, quality: FfiAudioQuality, state: FfiDownloadState, receivedBytes: UInt64, totalBytes: UInt64?, tempPath: String, finalPath: String?, errorMsg: String?, createdAt: Int64, updatedAt: Int64) {
+    public init(id: String, trackUid: String, title: String, artist: String, album: String?, durationSec: Double?, artworkUrl: String?, quality: FfiAudioQuality, state: FfiDownloadState, receivedBytes: UInt64, totalBytes: UInt64?, tempPath: String, finalPath: String?, errorMsg: String?, createdAt: Int64, updatedAt: Int64) {
         self.id = id
         self.trackUid = trackUid
         self.title = title
         self.artist = artist
+        self.album = album
+        self.durationSec = durationSec
+        self.artworkUrl = artworkUrl
         self.quality = quality
         self.state = state
         self.receivedBytes = receivedBytes
@@ -1789,6 +2019,15 @@ extension FfiDownloadTask: Equatable, Hashable {
             return false
         }
         if lhs.artist != rhs.artist {
+            return false
+        }
+        if lhs.album != rhs.album {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.artworkUrl != rhs.artworkUrl {
             return false
         }
         if lhs.quality != rhs.quality {
@@ -1826,6 +2065,9 @@ extension FfiDownloadTask: Equatable, Hashable {
         hasher.combine(trackUid)
         hasher.combine(title)
         hasher.combine(artist)
+        hasher.combine(album)
+        hasher.combine(durationSec)
+        hasher.combine(artworkUrl)
         hasher.combine(quality)
         hasher.combine(state)
         hasher.combine(receivedBytes)
@@ -1850,6 +2092,9 @@ public struct FfiConverterTypeFfiDownloadTask: FfiConverterRustBuffer {
                 trackUid: FfiConverterString.read(from: &buf), 
                 title: FfiConverterString.read(from: &buf), 
                 artist: FfiConverterString.read(from: &buf), 
+                album: FfiConverterOptionString.read(from: &buf), 
+                durationSec: FfiConverterOptionDouble.read(from: &buf), 
+                artworkUrl: FfiConverterOptionString.read(from: &buf), 
                 quality: FfiConverterTypeFfiAudioQuality.read(from: &buf), 
                 state: FfiConverterTypeFfiDownloadState.read(from: &buf), 
                 receivedBytes: FfiConverterUInt64.read(from: &buf), 
@@ -1867,6 +2112,9 @@ public struct FfiConverterTypeFfiDownloadTask: FfiConverterRustBuffer {
         FfiConverterString.write(value.trackUid, into: &buf)
         FfiConverterString.write(value.title, into: &buf)
         FfiConverterString.write(value.artist, into: &buf)
+        FfiConverterOptionString.write(value.album, into: &buf)
+        FfiConverterOptionDouble.write(value.durationSec, into: &buf)
+        FfiConverterOptionString.write(value.artworkUrl, into: &buf)
         FfiConverterTypeFfiAudioQuality.write(value.quality, into: &buf)
         FfiConverterTypeFfiDownloadState.write(value.state, into: &buf)
         FfiConverterUInt64.write(value.receivedBytes, into: &buf)
@@ -1892,6 +2140,72 @@ public func FfiConverterTypeFfiDownloadTask_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiDownloadTask_lower(_ value: FfiDownloadTask) -> RustBuffer {
     return FfiConverterTypeFfiDownloadTask.lower(value)
+}
+
+
+public struct FfiHomeFeed {
+    public var tracks: [FfiTrack]
+    public var sheets: [FfiMusicSheet]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tracks: [FfiTrack], sheets: [FfiMusicSheet]) {
+        self.tracks = tracks
+        self.sheets = sheets
+    }
+}
+
+
+
+extension FfiHomeFeed: Equatable, Hashable {
+    public static func ==(lhs: FfiHomeFeed, rhs: FfiHomeFeed) -> Bool {
+        if lhs.tracks != rhs.tracks {
+            return false
+        }
+        if lhs.sheets != rhs.sheets {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tracks)
+        hasher.combine(sheets)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiHomeFeed: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiHomeFeed {
+        return
+            try FfiHomeFeed(
+                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
+                sheets: FfiConverterSequenceTypeFfiMusicSheet.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiHomeFeed, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiTrack.write(value.tracks, into: &buf)
+        FfiConverterSequenceTypeFfiMusicSheet.write(value.sheets, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiHomeFeed_lift(_ buf: RustBuffer) throws -> FfiHomeFeed {
+    return try FfiConverterTypeFfiHomeFeed.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiHomeFeed_lower(_ value: FfiHomeFeed) -> RustBuffer {
+    return FfiConverterTypeFfiHomeFeed.lower(value)
 }
 
 
@@ -2480,6 +2794,8 @@ public struct FfiPlayableSource {
     public var isLocal: Bool
     public var headers: [String: String]
     public var quality: FfiAudioQuality
+    public var qualityId: String?
+    public var qualityLabel: String?
     public var mimeHint: String?
     public var resolvedPluginId: String?
     public var fallbackUsed: Bool
@@ -2487,11 +2803,13 @@ public struct FfiPlayableSource {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(uri: String, isLocal: Bool, headers: [String: String], quality: FfiAudioQuality, mimeHint: String?, resolvedPluginId: String?, fallbackUsed: Bool, expiresAtMs: Int64?) {
+    public init(uri: String, isLocal: Bool, headers: [String: String], quality: FfiAudioQuality, qualityId: String?, qualityLabel: String?, mimeHint: String?, resolvedPluginId: String?, fallbackUsed: Bool, expiresAtMs: Int64?) {
         self.uri = uri
         self.isLocal = isLocal
         self.headers = headers
         self.quality = quality
+        self.qualityId = qualityId
+        self.qualityLabel = qualityLabel
         self.mimeHint = mimeHint
         self.resolvedPluginId = resolvedPluginId
         self.fallbackUsed = fallbackUsed
@@ -2515,6 +2833,12 @@ extension FfiPlayableSource: Equatable, Hashable {
         if lhs.quality != rhs.quality {
             return false
         }
+        if lhs.qualityId != rhs.qualityId {
+            return false
+        }
+        if lhs.qualityLabel != rhs.qualityLabel {
+            return false
+        }
         if lhs.mimeHint != rhs.mimeHint {
             return false
         }
@@ -2535,6 +2859,8 @@ extension FfiPlayableSource: Equatable, Hashable {
         hasher.combine(isLocal)
         hasher.combine(headers)
         hasher.combine(quality)
+        hasher.combine(qualityId)
+        hasher.combine(qualityLabel)
         hasher.combine(mimeHint)
         hasher.combine(resolvedPluginId)
         hasher.combine(fallbackUsed)
@@ -2554,6 +2880,8 @@ public struct FfiConverterTypeFfiPlayableSource: FfiConverterRustBuffer {
                 isLocal: FfiConverterBool.read(from: &buf), 
                 headers: FfiConverterDictionaryStringString.read(from: &buf), 
                 quality: FfiConverterTypeFfiAudioQuality.read(from: &buf), 
+                qualityId: FfiConverterOptionString.read(from: &buf), 
+                qualityLabel: FfiConverterOptionString.read(from: &buf), 
                 mimeHint: FfiConverterOptionString.read(from: &buf), 
                 resolvedPluginId: FfiConverterOptionString.read(from: &buf), 
                 fallbackUsed: FfiConverterBool.read(from: &buf), 
@@ -2566,6 +2894,8 @@ public struct FfiConverterTypeFfiPlayableSource: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isLocal, into: &buf)
         FfiConverterDictionaryStringString.write(value.headers, into: &buf)
         FfiConverterTypeFfiAudioQuality.write(value.quality, into: &buf)
+        FfiConverterOptionString.write(value.qualityId, into: &buf)
+        FfiConverterOptionString.write(value.qualityLabel, into: &buf)
         FfiConverterOptionString.write(value.mimeHint, into: &buf)
         FfiConverterOptionString.write(value.resolvedPluginId, into: &buf)
         FfiConverterBool.write(value.fallbackUsed, into: &buf)
@@ -2874,6 +3204,9 @@ public struct FfiPluginMeta {
     public var author: String?
     public var srcUrl: String?
     public var enabled: Bool
+    public var sourceKind: String
+    public var lxSupportedPlatforms: [String]
+    public var priority: Int32
     public var supportedSearchTypes: [String]
     public var capabilities: [String]
     public var userVariables: [FfiUserVariableSpec]
@@ -2882,13 +3215,16 @@ public struct FfiPluginMeta {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, version: String, author: String?, srcUrl: String?, enabled: Bool, supportedSearchTypes: [String], capabilities: [String], userVariables: [FfiUserVariableSpec], userVarsValues: [String: String], updatedAt: Int64) {
+    public init(id: String, name: String, version: String, author: String?, srcUrl: String?, enabled: Bool, sourceKind: String, lxSupportedPlatforms: [String], priority: Int32, supportedSearchTypes: [String], capabilities: [String], userVariables: [FfiUserVariableSpec], userVarsValues: [String: String], updatedAt: Int64) {
         self.id = id
         self.name = name
         self.version = version
         self.author = author
         self.srcUrl = srcUrl
         self.enabled = enabled
+        self.sourceKind = sourceKind
+        self.lxSupportedPlatforms = lxSupportedPlatforms
+        self.priority = priority
         self.supportedSearchTypes = supportedSearchTypes
         self.capabilities = capabilities
         self.userVariables = userVariables
@@ -2919,6 +3255,15 @@ extension FfiPluginMeta: Equatable, Hashable {
         if lhs.enabled != rhs.enabled {
             return false
         }
+        if lhs.sourceKind != rhs.sourceKind {
+            return false
+        }
+        if lhs.lxSupportedPlatforms != rhs.lxSupportedPlatforms {
+            return false
+        }
+        if lhs.priority != rhs.priority {
+            return false
+        }
         if lhs.supportedSearchTypes != rhs.supportedSearchTypes {
             return false
         }
@@ -2944,6 +3289,9 @@ extension FfiPluginMeta: Equatable, Hashable {
         hasher.combine(author)
         hasher.combine(srcUrl)
         hasher.combine(enabled)
+        hasher.combine(sourceKind)
+        hasher.combine(lxSupportedPlatforms)
+        hasher.combine(priority)
         hasher.combine(supportedSearchTypes)
         hasher.combine(capabilities)
         hasher.combine(userVariables)
@@ -2966,6 +3314,9 @@ public struct FfiConverterTypeFfiPluginMeta: FfiConverterRustBuffer {
                 author: FfiConverterOptionString.read(from: &buf), 
                 srcUrl: FfiConverterOptionString.read(from: &buf), 
                 enabled: FfiConverterBool.read(from: &buf), 
+                sourceKind: FfiConverterString.read(from: &buf), 
+                lxSupportedPlatforms: FfiConverterSequenceString.read(from: &buf), 
+                priority: FfiConverterInt32.read(from: &buf), 
                 supportedSearchTypes: FfiConverterSequenceString.read(from: &buf), 
                 capabilities: FfiConverterSequenceString.read(from: &buf), 
                 userVariables: FfiConverterSequenceTypeFfiUserVariableSpec.read(from: &buf), 
@@ -2981,6 +3332,9 @@ public struct FfiConverterTypeFfiPluginMeta: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.author, into: &buf)
         FfiConverterOptionString.write(value.srcUrl, into: &buf)
         FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterString.write(value.sourceKind, into: &buf)
+        FfiConverterSequenceString.write(value.lxSupportedPlatforms, into: &buf)
+        FfiConverterInt32.write(value.priority, into: &buf)
         FfiConverterSequenceString.write(value.supportedSearchTypes, into: &buf)
         FfiConverterSequenceString.write(value.capabilities, into: &buf)
         FfiConverterSequenceTypeFfiUserVariableSpec.write(value.userVariables, into: &buf)
@@ -3002,6 +3356,80 @@ public func FfiConverterTypeFfiPluginMeta_lift(_ buf: RustBuffer) throws -> FfiP
 #endif
 public func FfiConverterTypeFfiPluginMeta_lower(_ value: FfiPluginMeta) -> RustBuffer {
     return FfiConverterTypeFfiPluginMeta.lower(value)
+}
+
+
+public struct FfiQualityOption {
+    public var id: String
+    public var label: String
+    public var tier: FfiAudioQuality
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, label: String, tier: FfiAudioQuality) {
+        self.id = id
+        self.label = label
+        self.tier = tier
+    }
+}
+
+
+
+extension FfiQualityOption: Equatable, Hashable {
+    public static func ==(lhs: FfiQualityOption, rhs: FfiQualityOption) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.tier != rhs.tier {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(label)
+        hasher.combine(tier)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiQualityOption: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQualityOption {
+        return
+            try FfiQualityOption(
+                id: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                tier: FfiConverterTypeFfiAudioQuality.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiQualityOption, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterTypeFfiAudioQuality.write(value.tier, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQualityOption_lift(_ buf: RustBuffer) throws -> FfiQualityOption {
+    return try FfiConverterTypeFfiQualityOption.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQualityOption_lower(_ value: FfiQualityOption) -> RustBuffer {
+    return FfiConverterTypeFfiQualityOption.lower(value)
 }
 
 
@@ -3077,15 +3505,31 @@ public struct FfiSearchResult {
     public var artists: [FfiArtistItem]
     public var albums: [FfiAlbumItem]
     public var sheets: [FfiMusicSheet]
+    /**
+     * Sources that answered successfully (aggregate search only; 0 for single-source).
+     */
+    public var sourcesSearched: UInt32
+    /**
+     * Sources that errored or timed out during aggregate search.
+     */
+    public var sourcesFailed: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(isEnd: Bool, tracks: [FfiTrack], artists: [FfiArtistItem], albums: [FfiAlbumItem], sheets: [FfiMusicSheet]) {
+    public init(isEnd: Bool, tracks: [FfiTrack], artists: [FfiArtistItem], albums: [FfiAlbumItem], sheets: [FfiMusicSheet], 
+        /**
+         * Sources that answered successfully (aggregate search only; 0 for single-source).
+         */sourcesSearched: UInt32, 
+        /**
+         * Sources that errored or timed out during aggregate search.
+         */sourcesFailed: UInt32) {
         self.isEnd = isEnd
         self.tracks = tracks
         self.artists = artists
         self.albums = albums
         self.sheets = sheets
+        self.sourcesSearched = sourcesSearched
+        self.sourcesFailed = sourcesFailed
     }
 }
 
@@ -3108,6 +3552,12 @@ extension FfiSearchResult: Equatable, Hashable {
         if lhs.sheets != rhs.sheets {
             return false
         }
+        if lhs.sourcesSearched != rhs.sourcesSearched {
+            return false
+        }
+        if lhs.sourcesFailed != rhs.sourcesFailed {
+            return false
+        }
         return true
     }
 
@@ -3117,6 +3567,8 @@ extension FfiSearchResult: Equatable, Hashable {
         hasher.combine(artists)
         hasher.combine(albums)
         hasher.combine(sheets)
+        hasher.combine(sourcesSearched)
+        hasher.combine(sourcesFailed)
     }
 }
 
@@ -3132,7 +3584,9 @@ public struct FfiConverterTypeFfiSearchResult: FfiConverterRustBuffer {
                 tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
                 artists: FfiConverterSequenceTypeFfiArtistItem.read(from: &buf), 
                 albums: FfiConverterSequenceTypeFfiAlbumItem.read(from: &buf), 
-                sheets: FfiConverterSequenceTypeFfiMusicSheet.read(from: &buf)
+                sheets: FfiConverterSequenceTypeFfiMusicSheet.read(from: &buf), 
+                sourcesSearched: FfiConverterUInt32.read(from: &buf), 
+                sourcesFailed: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -3142,6 +3596,8 @@ public struct FfiConverterTypeFfiSearchResult: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiArtistItem.write(value.artists, into: &buf)
         FfiConverterSequenceTypeFfiAlbumItem.write(value.albums, into: &buf)
         FfiConverterSequenceTypeFfiMusicSheet.write(value.sheets, into: &buf)
+        FfiConverterUInt32.write(value.sourcesSearched, into: &buf)
+        FfiConverterUInt32.write(value.sourcesFailed, into: &buf)
     }
 }
 
@@ -3158,96 +3614,6 @@ public func FfiConverterTypeFfiSearchResult_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiSearchResult_lower(_ value: FfiSearchResult) -> RustBuffer {
     return FfiConverterTypeFfiSearchResult.lower(value)
-}
-
-
-public struct FfiSubscription {
-    public var id: String
-    public var name: String
-    public var url: String
-    public var lastSyncedAt: Int64?
-    public var updatedAt: Int64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, name: String, url: String, lastSyncedAt: Int64?, updatedAt: Int64) {
-        self.id = id
-        self.name = name
-        self.url = url
-        self.lastSyncedAt = lastSyncedAt
-        self.updatedAt = updatedAt
-    }
-}
-
-
-
-extension FfiSubscription: Equatable, Hashable {
-    public static func ==(lhs: FfiSubscription, rhs: FfiSubscription) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.name != rhs.name {
-            return false
-        }
-        if lhs.url != rhs.url {
-            return false
-        }
-        if lhs.lastSyncedAt != rhs.lastSyncedAt {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(name)
-        hasher.combine(url)
-        hasher.combine(lastSyncedAt)
-        hasher.combine(updatedAt)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiSubscription: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSubscription {
-        return
-            try FfiSubscription(
-                id: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                url: FfiConverterString.read(from: &buf), 
-                lastSyncedAt: FfiConverterOptionInt64.read(from: &buf), 
-                updatedAt: FfiConverterInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiSubscription, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterString.write(value.url, into: &buf)
-        FfiConverterOptionInt64.write(value.lastSyncedAt, into: &buf)
-        FfiConverterInt64.write(value.updatedAt, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubscription_lift(_ buf: RustBuffer) throws -> FfiSubscription {
-    return try FfiConverterTypeFfiSubscription.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubscription_lower(_ value: FfiSubscription) -> RustBuffer {
-    return FfiConverterTypeFfiSubscription.lower(value)
 }
 
 
@@ -3534,6 +3900,96 @@ public func FfiConverterTypeFfiTrack_lift(_ buf: RustBuffer) throws -> FfiTrack 
 #endif
 public func FfiConverterTypeFfiTrack_lower(_ value: FfiTrack) -> RustBuffer {
     return FfiConverterTypeFfiTrack.lower(value)
+}
+
+
+public struct FfiTrackSourceOption {
+    public var pluginId: String
+    public var pluginName: String
+    public var score: UInt8
+    public var isOriginal: Bool
+    public var track: FfiTrack
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pluginId: String, pluginName: String, score: UInt8, isOriginal: Bool, track: FfiTrack) {
+        self.pluginId = pluginId
+        self.pluginName = pluginName
+        self.score = score
+        self.isOriginal = isOriginal
+        self.track = track
+    }
+}
+
+
+
+extension FfiTrackSourceOption: Equatable, Hashable {
+    public static func ==(lhs: FfiTrackSourceOption, rhs: FfiTrackSourceOption) -> Bool {
+        if lhs.pluginId != rhs.pluginId {
+            return false
+        }
+        if lhs.pluginName != rhs.pluginName {
+            return false
+        }
+        if lhs.score != rhs.score {
+            return false
+        }
+        if lhs.isOriginal != rhs.isOriginal {
+            return false
+        }
+        if lhs.track != rhs.track {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pluginId)
+        hasher.combine(pluginName)
+        hasher.combine(score)
+        hasher.combine(isOriginal)
+        hasher.combine(track)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTrackSourceOption: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTrackSourceOption {
+        return
+            try FfiTrackSourceOption(
+                pluginId: FfiConverterString.read(from: &buf), 
+                pluginName: FfiConverterString.read(from: &buf), 
+                score: FfiConverterUInt8.read(from: &buf), 
+                isOriginal: FfiConverterBool.read(from: &buf), 
+                track: FfiConverterTypeFfiTrack.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTrackSourceOption, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pluginId, into: &buf)
+        FfiConverterString.write(value.pluginName, into: &buf)
+        FfiConverterUInt8.write(value.score, into: &buf)
+        FfiConverterBool.write(value.isOriginal, into: &buf)
+        FfiConverterTypeFfiTrack.write(value.track, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTrackSourceOption_lift(_ buf: RustBuffer) throws -> FfiTrackSourceOption {
+    return try FfiConverterTypeFfiTrackSourceOption.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTrackSourceOption_lower(_ value: FfiTrackSourceOption) -> RustBuffer {
+    return FfiConverterTypeFfiTrackSourceOption.lower(value)
 }
 
 
@@ -4648,6 +5104,31 @@ fileprivate struct FfiConverterSequenceTypeFfiPluginMeta: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiQualityOption: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiQualityOption]
+
+    public static func write(_ value: [FfiQualityOption], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiQualityOption.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiQualityOption] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiQualityOption]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiQualityOption.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiRecommendTag: FfiConverterRustBuffer {
     typealias SwiftType = [FfiRecommendTag]
 
@@ -4665,31 +5146,6 @@ fileprivate struct FfiConverterSequenceTypeFfiRecommendTag: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiRecommendTag.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeFfiSubscription: FfiConverterRustBuffer {
-    typealias SwiftType = [FfiSubscription]
-
-    public static func write(_ value: [FfiSubscription], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFfiSubscription.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSubscription] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [FfiSubscription]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFfiSubscription.read(from: &buf))
         }
         return seq
     }
@@ -4765,6 +5221,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTrack: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiTrack.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTrackSourceOption: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTrackSourceOption]
+
+    public static func write(_ value: [FfiTrackSourceOption], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTrackSourceOption.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTrackSourceOption] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTrackSourceOption]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTrackSourceOption.read(from: &buf))
         }
         return seq
     }
@@ -4882,10 +5363,10 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_add_subscription() != 23998) {
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_add_tracks_to_playlist() != 29220) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_add_tracks_to_playlist() != 29220) {
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_aggregate_home_feed() != 41305) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_cancel_download() != 14611) {
@@ -4907,6 +5388,18 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_export_backup() != 57910) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_find_track_sources() != 3180) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_get_album_info() != 65045) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_get_artist_works() != 31630) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_get_available_qualities() != 21716) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_get_lyric() != 56827) {
@@ -4939,6 +5432,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_import_music_sheet() != 26602) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_import_plugins_from_url() != 7493) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_install_plugin_from_code() != 57270) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4966,9 +5462,6 @@ private var initializationResult: InitializationResult = {
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_list_plugins() != 32463) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_list_subscriptions() != 18852) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_pause_download() != 54466) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4981,10 +5474,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_remove_plugin() != 4705) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_remove_subscription() != 46626) {
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_reorder_lx_sources() != 20138) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_resolve_playable() != 34542) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_resolve_playable_auto() != 14144) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_resolve_playable_strict() != 31965) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_restore_builtin_plugins() != 61113) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_resume_download() != 27730) {
@@ -4997,6 +5499,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_search() != 37030) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_search_all() != 60462) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_search_all_sorted() != 12480) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_set_event_listener() != 47672) {
@@ -5015,9 +5523,6 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_stream_cache_size_bytes() != 52284) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_sync_subscriptions() != 31424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_whale_ffi_uniffi_checksum_method_ffiwhaleengine_sync_with_lan_peer() != 23889) {

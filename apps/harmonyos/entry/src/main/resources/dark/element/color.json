@@ -2,43 +2,63 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#0D1017"
+      "value": "#000000"
     },
     {
       "name": "page_bg",
-      "value": "#0D1017"
+      "value": "#000000"
     },
     {
       "name": "surface_elevated",
-      "value": "#1C2331"
+      "value": "#26282B"
     },
     {
       "name": "surface_card",
-      "value": "#171C26"
+      "value": "#191A1C"
     },
     {
       "name": "surface_floating",
-      "value": "#EB1C2331"
+      "value": "#D9202224"
+    },
+    {
+      "name": "dock_glass",
+      "value": "#A622252B"
+    },
+    {
+      "name": "dock_border",
+      "value": "#29FFFFFF"
+    },
+    {
+      "name": "dock_highlight",
+      "value": "#1CFFFFFF"
+    },
+    {
+      "name": "surface_sheet_card",
+      "value": "#E6202226"
     },
     {
       "name": "surface_input",
-      "value": "#252D3D"
+      "value": "#14FFFFFF"
     },
     {
       "name": "text_primary",
-      "value": "#F3F4F6"
+      "value": "#E5FFFFFF"
     },
     {
       "name": "text_secondary",
-      "value": "#AEAEB2"
+      "value": "#99FFFFFF"
     },
     {
       "name": "text_muted",
-      "value": "#8E96A4"
+      "value": "#66FFFFFF"
     },
     {
       "name": "divider",
-      "value": "#22FFFFFF"
+      "value": "#1FFFFFFF"
+    },
+    {
+      "name": "card_border",
+      "value": "#14FFFFFF"
     },
     {
       "name": "accent_primary",
@@ -71,6 +91,14 @@
     {
       "name": "badge_warn_text",
       "value": "#FBBF24"
+    },
+    {
+      "name": "tabbar_mask_start",
+      "value": "#00000000"
+    },
+    {
+      "name": "tabbar_mask",
+      "value": "#99000000"
     }
   ]
 }

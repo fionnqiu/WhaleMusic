@@ -58,7 +58,7 @@ final class BookmarkManager {
     /// Presents `NSOpenPanel` to choose a `.js` plugin script file.
     func pickPluginJavaScriptFile() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = "选择 MusicFree 音源脚本 (.js)"
+        panel.title = "选择落雪 (LX Music) 自定义音源脚本 (.js)"
         panel.prompt = "导入"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false

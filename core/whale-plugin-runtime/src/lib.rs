@@ -9,9 +9,9 @@ use thiserror::Error;
 pub use http_bridge::{HttpBridge, HttpBridgeRequest, HttpBridgeResponse};
 pub use sandbox::PluginRuntime;
 
-/// Default maximum JS execution duration per plugin call (15 seconds per spec 3.1).
+/// Default maximum JS execution duration per LX source call (15 seconds).
 pub const DEFAULT_PLUGIN_TIMEOUT_MS: u64 = 15_000;
-/// Default QuickJS heap memory cap (64 MB per spec 3.1).
+/// Default QuickJS heap memory cap (64 MB).
 pub const DEFAULT_PLUGIN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// Default QuickJS stack size limit (2 MB).
 pub const DEFAULT_PLUGIN_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -35,19 +35,20 @@ impl Default for RuntimeConfig {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
-    #[error("plugin syntax or runtime error: {0}")]
+    #[error("LX 音源语法或运行时错误: {0}")]
     Execution(String),
-    #[error("plugin execution timed out after {0} ms")]
+    #[error("LX 音源执行超时（{0} ms）")]
     Timeout(u64),
-    #[error("plugin HTTP bridge error: {0}")]
+    #[error("LX 音源网络桥接错误: {0}")]
     Http(String),
-    #[error("plugin serialization error: {0}")]
+    #[error("LX 音源序列化错误: {0}")]
     Serialization(String),
 }
 
-/// Callback invoked whenever a plugin calls `console.log/info/warn/error/debug`.
+/// Callback invoked whenever an LX script calls `console.log/info/warn/error/debug`.
 pub type PluginLogCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// User-configurable variable descriptor (used by built-in platforms such as optional cookies).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawUserVariableSpec {
@@ -60,31 +61,46 @@ pub struct RawUserVariableSpec {
     pub secret: Option<bool>,
 }
 
+/// Declared capability of one platform inside an LX Music custom source `inited` payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RawPluginMeta {
-    pub platform: String,
+pub struct LxPlatformCapability {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub source_type: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub qualitys: Vec<String>,
+}
+
+/// Metadata extracted after evaluating an LX custom source and receiving `EVENT_NAMES.inited`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LxSourceMeta {
+    pub name: String,
     #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
-    pub src_url: Option<String>,
+    pub description: Option<String>,
     #[serde(default)]
-    pub primary_key: Vec<String>,
+    pub homepage: Option<String>,
     #[serde(default)]
-    pub supported_search_type: Vec<String>,
-    #[serde(default)]
-    pub user_variables: Vec<RawUserVariableSpec>,
-    #[serde(default)]
-    pub hints: Option<serde_json::Value>,
-    #[serde(default)]
-    pub whale_ext: Option<serde_json::Value>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
+    pub sources: HashMap<String, LxPlatformCapability>,
 }
 
-/// Helper to prepare user variables map for plugin loading.
+/// Heuristic check used during database migration to distinguish LX scripts from legacy MusicFree plugins.
+pub fn looks_like_lx_source(code: &str) -> bool {
+    code.contains("EVENT_NAMES")
+        || code.contains("globalThis.lx")
+        || code.contains("window.lx")
+        || code.contains("self.lx")
+}
+
+/// Helper to prepare an empty variable map.
 pub fn empty_user_vars() -> HashMap<String, String> {
     HashMap::new()
 }

@@ -24,6 +24,6 @@ mkdir -p "$SHIM_DIR/dist"
   --format=iife \
   --platform=browser \
   --target=es2020 \
-  --outfile="$SHIM_DIR/dist/musicfree-shim.js"
+  --outfile="$SHIM_DIR/dist/lx-shim.js"
 
-ls -lh "$SHIM_DIR/dist/musicfree-shim.js"
+ls -lh "$SHIM_DIR/dist/lx-shim.js"

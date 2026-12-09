@@ -1,0 +1,1206 @@
+//! Built-in NetEase Cloud Music (`wy`) provider using EAPI + optional cookie.
+
+use crate::error::WhaleError;
+use crate::models::{
+    AlbumItem, ArtistItem, AudioQuality, MusicSheet, PlatformAccountInfo, PlayableSource,
+    RecommendTag, SearchResult, SearchType, TopListGroup, TopListItem, Track,
+};
+use crate::platforms::crypto::netease_eapi_params;
+use crate::platforms::{clean_cdn_url, format_interval, PLATFORM_WY};
+use chrono::Utc;
+use regex::Regex;
+use serde_json::json;
+use std::collections::HashMap;
+
+const DEFAULT_WY_BASE: &str = "https://music.163.com";
+const CHART_NAMES: [&str; 4] = ["飙升榜", "新歌榜", "热歌榜", "原创榜"];
+const PAGE_SIZE: usize = 30;
+
+#[derive(Clone)]
+pub struct NeteasePlatform {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl NeteasePlatform {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self::with_base_url(http, DEFAULT_WY_BASE.to_string())
+    }
+
+    pub fn with_base_url(http: reqwest::Client, base_url: String) -> Self {
+        Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+        }
+    }
+
+    async fn post_eapi(
+        &self,
+        api_path: &str,
+        eapi_path: &str,
+        body: serde_json::Value,
+        cookie: Option<&str>,
+    ) -> Result<serde_json::Value, WhaleError> {
+        let body_json = body.to_string();
+        let params = netease_eapi_params(api_path, &body_json);
+        let url = format!("{}{}", self.base_url, eapi_path);
+
+        let cookie_header = match cookie.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(user_cookie) => {
+                if user_cookie.contains("os=") {
+                    user_cookie.to_string()
+                } else {
+                    format!("{user_cookie}; os=pc; appver=2.9.7")
+                }
+            }
+            None => "os=pc; appver=2.9.7".to_string(),
+        };
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("Referer", "https://music.163.com/")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 11; M2007J3SC) NeteaseMusic/8.7.01",
+            )
+            .header("Cookie", cookie_header)
+            .form(&[("params", params)])
+            .send()
+            .await
+            .map_err(|e| WhaleError::NetworkError(format!("网易云接口请求失败: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(WhaleError::NetworkError(format!(
+                "网易云接口返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| WhaleError::PluginError(format!("网易云响应 JSON 解析失败: {e}")))
+    }
+
+    fn normalize_song(&self, raw: &serde_json::Value) -> Option<Track> {
+        let raw_id = raw
+            .get("id")
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())?;
+
+        let title = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未知歌曲")
+            .to_string();
+
+        let artists_arr = raw
+            .get("ar")
+            .or_else(|| raw.get("artists"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let artist_entries: Vec<serde_json::Value> = artists_arr
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name").and_then(|n| n.as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+                let id = id_string(a.get("id")).filter(|s| s != "0");
+                let mut obj = serde_json::Map::new();
+                obj.insert("name".to_string(), json!(name));
+                if let Some(aid) = id {
+                    obj.insert("id".to_string(), json!(aid));
+                }
+                Some(serde_json::Value::Object(obj))
+            })
+            .collect();
+        let artist_names: Vec<String> = artists_arr
+            .iter()
+            .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(String::from))
+            .collect();
+        let first_artist_id = artists_arr
+            .iter()
+            .find_map(|a| id_string(a.get("id")).filter(|s| s != "0"));
+        let artist = if artist_names.is_empty() {
+            "未知歌手".to_string()
+        } else {
+            artist_names.join(" / ")
+        };
+
+        let album_obj = raw.get("al").or_else(|| raw.get("album"));
+        let album = album_obj
+            .and_then(|a| a.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let album_id = album_obj.and_then(|a| a.get("id")).and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+
+        let artwork_url = album_obj
+            .and_then(|a| {
+                a.get("picUrl")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| {
+                        a.get("pic")
+                            .or_else(|| a.get("picId"))
+                            .and_then(|v| match v {
+                                serde_json::Value::Number(n) => Some(n.to_string()),
+                                serde_json::Value::String(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .map(|pid| format!("{}/api/img/blur/{pid}", self.base_url))
+                    })
+            })
+            .map(|u| u.replace("http://", "https://"));
+
+        let duration_ms = raw
+            .get("dt")
+            .or_else(|| raw.get("duration"))
+            .and_then(|v| v.as_f64());
+        let duration_sec = duration_ms.map(|ms| (ms / 1000.0).round());
+        let fee = raw.get("fee").and_then(|v| v.as_i64()).unwrap_or(0);
+
+        // Emit standard LX `musicInfo` fields so any LX source receives expected aliases.
+        let mut extra = serde_json::Map::new();
+        extra.insert("source".to_string(), json!(PLATFORM_WY));
+        extra.insert("id".to_string(), json!(raw_id));
+        extra.insert("songmid".to_string(), json!(raw_id));
+        extra.insert("name".to_string(), json!(title));
+        extra.insert("singer".to_string(), json!(artist));
+        if let Some(aid) = &first_artist_id {
+            extra.insert("artistId".to_string(), json!(aid));
+        }
+        if !artist_entries.is_empty() {
+            extra.insert("artists".to_string(), serde_json::Value::Array(artist_entries));
+        }
+        if let Some(alb) = &album {
+            extra.insert("albumName".to_string(), json!(alb));
+        }
+        if let Some(aid) = &album_id {
+            extra.insert("albumId".to_string(), json!(aid));
+        }
+        if let Some(d) = duration_sec {
+            extra.insert("duration".to_string(), json!(d));
+        }
+        if let Some(iv) = format_interval(duration_sec) {
+            extra.insert("interval".to_string(), json!(iv));
+        }
+        if let Some(art) = &artwork_url {
+            extra.insert("pic".to_string(), json!(art));
+        }
+        extra.insert("fee".to_string(), json!(fee));
+
+        Some(Track {
+            uid: Track::compute_uid(PLATFORM_WY, &raw_id),
+            plugin_id: PLATFORM_WY.to_string(),
+            raw_id,
+            title,
+            artist,
+            album,
+            duration_sec,
+            artwork_url,
+            extra_json: serde_json::Value::Object(extra).to_string(),
+        })
+    }
+
+    pub async fn search(
+        &self,
+        query: &str,
+        page: u32,
+        search_type: SearchType,
+        cookie: Option<&str>,
+    ) -> Result<SearchResult, WhaleError> {
+        let p = page.max(1);
+        let offset = (p - 1) as usize * PAGE_SIZE;
+        let wy_type = match search_type {
+            SearchType::Music => 1,
+            SearchType::Album => 10,
+            SearchType::Artist => 100,
+            SearchType::Sheet => 1000,
+        };
+
+        let val = self
+            .post_eapi(
+                "/api/cloudsearch/pc",
+                "/eapi/cloudsearch/pc",
+                json!({
+                    "s": query,
+                    "type": wy_type,
+                    "offset": offset,
+                    "limit": PAGE_SIZE,
+                    "total": true
+                }),
+                cookie,
+            )
+            .await?;
+
+        let result = val.get("result").unwrap_or(&val);
+        let mut out = SearchResult {
+            is_end: true,
+            tracks: Vec::new(),
+            artists: Vec::new(),
+            albums: Vec::new(),
+            sheets: Vec::new(),
+            sources_searched: 1,
+            sources_failed: 0,
+        };
+
+        match search_type {
+            SearchType::Music => {
+                let songs = result
+                    .get("songs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                out.is_end = songs.len() < PAGE_SIZE;
+                out.tracks = songs.iter().filter_map(|s| self.normalize_song(s)).collect();
+            }
+            SearchType::Artist => {
+                let artists = result
+                    .get("artists")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                out.is_end = artists.len() < PAGE_SIZE;
+                for a in artists {
+                    if let Some(id) = id_string(a.get("id")) {
+                        out.artists.push(ArtistItem {
+                            plugin_id: PLATFORM_WY.to_string(),
+                            raw_id: id,
+                            name: a
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("未知歌手")
+                                .to_string(),
+                            avatar_url: a
+                                .get("picUrl")
+                                .or_else(|| a.get("img1v1Url"))
+                                .and_then(|v| v.as_str())
+                                .map(|u| u.replace("http://", "https://")),
+                            works_num: a
+                                .get("musicSize")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32),
+                            extra_json: a.to_string(),
+                        });
+                    }
+                }
+            }
+            SearchType::Album => {
+                let albums = result
+                    .get("albums")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                out.is_end = albums.len() < PAGE_SIZE;
+                for a in albums {
+                    if let Some(id) = id_string(a.get("id")) {
+                        let artwork = a
+                            .get("picUrl")
+                            .and_then(|v| v.as_str())
+                            .map(|u| u.replace("http://", "https://"))
+                            .or_else(|| {
+                                id_string(a.get("picId"))
+                                    .map(|pid| format!("{}/api/img/blur/{pid}", self.base_url))
+                            });
+                        out.albums.push(AlbumItem {
+                            plugin_id: PLATFORM_WY.to_string(),
+                            raw_id: id,
+                            title: a
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("未知专辑")
+                                .to_string(),
+                            artist: a
+                                .get("artist")
+                                .and_then(|ar| ar.get("name"))
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
+                            artwork_url: artwork,
+                            date: a
+                                .get("publishTime")
+                                .and_then(|v| v.as_i64())
+                                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms))
+                                .map(|dt| dt.format("%Y").to_string()),
+                            extra_json: a.to_string(),
+                        });
+                    }
+                }
+            }
+            SearchType::Sheet => {
+                let sheets = result
+                    .get("playlists")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                out.is_end = sheets.len() < PAGE_SIZE;
+                for p in sheets {
+                    if let Some(id) = id_string(p.get("id")) {
+                        out.sheets.push(MusicSheet {
+                            plugin_id: PLATFORM_WY.to_string(),
+                            raw_id: id,
+                            title: p
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("未命名歌单")
+                                .to_string(),
+                            artist: p
+                                .get("creator")
+                                .and_then(|c| c.get("nickname"))
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
+                            cover_url: p
+                                .get("coverImgUrl")
+                                .and_then(|v| v.as_str())
+                                .map(|u| u.replace("http://", "https://")),
+                            description: p
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
+                            play_count: p.get("playCount").and_then(|v| v.as_u64()),
+                            tracks: Vec::new(),
+                            extra_json: p.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_top_lists(&self, cookie: Option<&str>) -> Result<Vec<TopListGroup>, WhaleError> {
+        let val = self
+            .post_eapi("/api/toplist/detail", "/eapi/toplist/detail", json!({}), cookie)
+            .await?;
+        let all = val
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut picked: Vec<serde_json::Value> = CHART_NAMES
+            .iter()
+            .filter_map(|name| {
+                all.iter()
+                    .find(|item| item.get("name").and_then(|n| n.as_str()) == Some(*name))
+                    .cloned()
+            })
+            .collect();
+
+        if picked.is_empty() {
+            picked = all.into_iter().take(4).collect();
+        }
+
+        let items = picked
+            .into_iter()
+            .filter_map(|p| {
+                let id = id_string(p.get("id"))?;
+                let title = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("官方榜单")
+                    .to_string();
+                let cover = p
+                    .get("coverImgUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| {
+                        if u.starts_with("//") {
+                            format!("https:{u}")
+                        } else {
+                            u.replace("http://", "https://")
+                        }
+                    });
+                let desc = p
+                    .get("updateFrequency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("网易云音乐官方榜单")
+                    .to_string();
+                let extra = json!({
+                    "id": id,
+                    "title": title,
+                    "coverImg": cover,
+                    "description": desc,
+                })
+                .to_string();
+                Some(TopListItem {
+                    plugin_id: PLATFORM_WY.to_string(),
+                    raw_id: id,
+                    title,
+                    cover_url: cover,
+                    description: Some(desc),
+                    extra_json: extra,
+                })
+            })
+            .collect();
+
+        Ok(vec![TopListGroup {
+            title: "网易云音乐榜单".to_string(),
+            items,
+        }])
+    }
+
+    pub async fn get_top_list_detail(
+        &self,
+        extra_json: &str,
+        _page: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<Track>, WhaleError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(extra_json).unwrap_or_else(|_| json!({}));
+        let id = id_string(parsed.get("id"))
+            .ok_or_else(|| WhaleError::InvalidArgument("榜单缺少 id".to_string()))?;
+        let val = self
+            .post_eapi(
+                "/api/v6/playlist/detail",
+                "/eapi/v6/playlist/detail",
+                json!({ "id": id, "n": 300, "s": 0, "t": 0 }),
+                cookie,
+            )
+            .await?;
+        let tracks = val
+            .get("playlist")
+            .or_else(|| val.get("result"))
+            .and_then(|p| p.get("tracks"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tracks.iter().filter_map(|s| self.normalize_song(s)).collect())
+    }
+
+    pub async fn get_recommend_sheet_tags(
+        &self,
+        cookie: Option<&str>,
+    ) -> Result<Vec<RecommendTag>, WhaleError> {
+        if let Ok(val) = self
+            .post_eapi(
+                "/api/playlist/catalogue",
+                "/eapi/playlist/catalogue",
+                json!({}),
+                cookie,
+            )
+            .await
+        {
+            if let Some(sub) = val.get("sub").and_then(|v| v.as_array()) {
+                let mut tags: Vec<RecommendTag> = vec![RecommendTag {
+                    id: "全部".to_string(),
+                    title: "全部".to_string(),
+                }];
+                for item in sub.iter().take(12) {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        if !tags.iter().any(|t| t.id == name) {
+                            tags.push(RecommendTag {
+                                id: name.to_string(),
+                                title: name.to_string(),
+                            });
+                        }
+                    }
+                }
+                if tags.len() > 1 {
+                    return Ok(tags);
+                }
+            }
+        }
+
+        Ok(["全部", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐"]
+            .into_iter()
+            .map(|t| RecommendTag {
+                id: t.to_string(),
+                title: t.to_string(),
+            })
+            .collect())
+    }
+
+    pub async fn get_recommend_sheets(
+        &self,
+        tag_id: Option<&str>,
+        page: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<MusicSheet>, WhaleError> {
+        let p = page.max(1);
+        let offset = (p - 1) * 30;
+        let cat = tag_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("全部");
+        let val = self
+            .post_eapi(
+                "/api/playlist/list",
+                "/eapi/playlist/list",
+                json!({
+                    "cat": cat,
+                    "order": "hot",
+                    "offset": offset,
+                    "limit": 30,
+                    "total": true
+                }),
+                cookie,
+            )
+            .await?;
+
+        let playlists = val
+            .get("playlists")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(playlists
+            .into_iter()
+            .filter_map(|p| {
+                let id = id_string(p.get("id"))?;
+                let title = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("推荐歌单")
+                    .to_string();
+                let cover = p
+                    .get("coverImgUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| {
+                        if u.starts_with("//") {
+                            format!("https:{u}")
+                        } else {
+                            u.replace("http://", "https://")
+                        }
+                    });
+                let artist = p
+                    .get("creator")
+                    .and_then(|c| c.get("nickname"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let description = p
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let play_count = p.get("playCount").and_then(|v| v.as_u64());
+                let extra = json!({
+                    "id": id,
+                    "title": title,
+                    "coverImg": cover,
+                    "description": description
+                })
+                .to_string();
+                Some(MusicSheet {
+                    plugin_id: PLATFORM_WY.to_string(),
+                    raw_id: id,
+                    title,
+                    artist,
+                    cover_url: cover,
+                    description,
+                    play_count,
+                    tracks: Vec::new(),
+                    extra_json: extra,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn get_music_sheet_info(
+        &self,
+        extra_json: &str,
+        _page: u32,
+        cookie: Option<&str>,
+    ) -> Result<MusicSheet, WhaleError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(extra_json).unwrap_or_else(|_| json!({}));
+        let id = id_string(parsed.get("id"))
+            .ok_or_else(|| WhaleError::InvalidArgument("歌单缺少 id".to_string()))?;
+
+        let val = self
+            .post_eapi(
+                "/api/v6/playlist/detail",
+                "/eapi/v6/playlist/detail",
+                json!({ "id": id, "n": 1000, "s": 0, "t": 0 }),
+                cookie,
+            )
+            .await?;
+
+        let pl = val
+            .get("playlist")
+            .or_else(|| val.get("result"))
+            .unwrap_or(&val);
+        let tracks = pl
+            .get("tracks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| self.normalize_song(s))
+            .collect();
+
+        let sheet_id = id_string(pl.get("id")).unwrap_or(id);
+        let title = pl
+            .get("name")
+            .and_then(|v| v.as_str())
+            .or_else(|| parsed.get("title").and_then(|v| v.as_str()))
+            .unwrap_or("歌单")
+            .to_string();
+        let cover_url = pl
+            .get("coverImgUrl")
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("http://", "https://"));
+        let description = pl
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        Ok(MusicSheet {
+            plugin_id: PLATFORM_WY.to_string(),
+            raw_id: sheet_id.clone(),
+            title: title.clone(),
+            artist: pl
+                .get("creator")
+                .and_then(|c| c.get("nickname"))
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            cover_url: cover_url.clone(),
+            description: description.clone(),
+            play_count: pl.get("playCount").and_then(|v| v.as_u64()),
+            tracks,
+            extra_json: json!({
+                "id": sheet_id,
+                "title": title,
+                "coverImg": cover_url,
+                "description": description
+            })
+            .to_string(),
+        })
+    }
+
+    pub async fn import_music_sheet(
+        &self,
+        url_like: &str,
+        cookie: Option<&str>,
+    ) -> Result<(String, Vec<Track>), WhaleError> {
+        let trimmed = url_like.trim();
+        let re = Regex::new(r"(?:id=|playlist/)(\d+)|^(\d+)$")
+            .map_err(|e| WhaleError::PluginError(e.to_string()))?;
+        let caps = re
+            .captures(trimmed)
+            .ok_or_else(|| WhaleError::InvalidArgument("无法识别网易云歌单链接或 ID".to_string()))?;
+        let id = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or_default();
+
+        let sheet = self
+            .get_music_sheet_info(&json!({ "id": id }).to_string(), 1, cookie)
+            .await?;
+        Ok((sheet.title, sheet.tracks))
+    }
+
+    pub async fn get_album_info(
+        &self,
+        extra_json: &str,
+        _page: u32,
+        cookie: Option<&str>,
+    ) -> Result<MusicSheet, WhaleError> {
+        let parsed: serde_json::Value = serde_json::from_str(extra_json).unwrap_or(json!({}));
+        let album_id = id_string(parsed.get("id").or_else(|| parsed.get("albumId")))
+            .ok_or_else(|| WhaleError::InvalidArgument("缺少网易云专辑 ID".to_string()))?;
+
+        let api_path = format!("/api/v1/album/{album_id}");
+        let eapi_path = format!("/eapi/v1/album/{album_id}");
+        let val = self.post_eapi(&api_path, &eapi_path, json!({}), cookie).await?;
+
+        let album = val.get("album").unwrap_or(&parsed);
+        let tracks = val
+            .get("songs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| self.normalize_song(s))
+            .collect();
+
+        let title = album
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("网易云专辑")
+            .to_string();
+        let artist = album
+            .get("artist")
+            .and_then(|a| a.get("name"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let cover_url = album
+            .get("picUrl")
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("http://", "https://"));
+        let description = album
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        Ok(MusicSheet {
+            plugin_id: PLATFORM_WY.to_string(),
+            raw_id: album_id,
+            title,
+            artist,
+            cover_url,
+            description,
+            play_count: None,
+            tracks,
+            extra_json: extra_json.to_string(),
+        })
+    }
+
+    pub async fn get_artist_works(
+        &self,
+        extra_json: &str,
+        _page: u32,
+        cookie: Option<&str>,
+    ) -> Result<MusicSheet, WhaleError> {
+        let parsed: serde_json::Value = serde_json::from_str(extra_json).unwrap_or(json!({}));
+        let artist_id = id_string(parsed.get("id").or_else(|| parsed.get("artistId")))
+            .ok_or_else(|| WhaleError::InvalidArgument("缺少网易云歌手 ID".to_string()))?;
+
+        let api_path = format!("/api/v1/artist/{artist_id}");
+        let eapi_path = format!("/eapi/v1/artist/{artist_id}");
+        let val = self.post_eapi(&api_path, &eapi_path, json!({}), cookie).await?;
+
+        let artist_obj = val.get("artist").unwrap_or(&parsed);
+        let tracks = val
+            .get("hotSongs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| self.normalize_song(s))
+            .collect();
+
+        let title = artist_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("网易云歌手")
+            .to_string();
+        let cover_url = artist_obj
+            .get("picUrl")
+            .or_else(|| artist_obj.get("img1v1Url"))
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("http://", "https://"));
+        let description = artist_obj
+            .get("briefDesc")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        Ok(MusicSheet {
+            plugin_id: PLATFORM_WY.to_string(),
+            raw_id: artist_id,
+            title,
+            artist: Some("歌手热门歌曲".to_string()),
+            cover_url,
+            description,
+            play_count: None,
+            tracks,
+            extra_json: extra_json.to_string(),
+        })
+    }
+
+    pub async fn get_lyric(
+        &self,
+        track: &Track,
+        cookie: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), WhaleError> {
+        let val = self
+            .post_eapi(
+                "/api/song/lyric",
+                "/eapi/song/lyric",
+                json!({
+                    "id": track.raw_id,
+                    "os": "linux",
+                    "lv": -1,
+                    "kv": -1,
+                    "tv": -1
+                }),
+                cookie,
+            )
+            .await?;
+
+        let raw_lrc = val
+            .get("lrc")
+            .and_then(|l| l.get("lyric"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let translation = val
+            .get("tlyric")
+            .and_then(|l| l.get("lyric"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        Ok((raw_lrc, translation))
+    }
+
+    pub async fn get_media_url(
+        &self,
+        track: &Track,
+        quality: AudioQuality,
+        cookie: Option<&str>,
+    ) -> Result<Option<PlayableSource>, WhaleError> {
+        let br = match quality {
+            AudioQuality::Low => 128_000,
+            AudioQuality::Standard => 192_000,
+            AudioQuality::High => 320_000,
+            AudioQuality::Super => 999_000,
+        };
+        let ids_text = format!("[{}]", track.raw_id);
+        let val = self
+            .post_eapi(
+                "/api/song/enhance/player/url",
+                "/eapi/song/enhance/player/url",
+                json!({ "ids": ids_text, "br": br }),
+                cookie,
+            )
+            .await?;
+
+        let item = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first());
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        // Reject 30s/45s VIP trial clips (`freeTrialInfo != null`) so LX custom
+        // sources take over instead of playing a truncated preview.
+        if item
+            .get("freeTrialInfo")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let raw_url = item
+            .get("uf")
+            .and_then(|u| u.get("url"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("url").and_then(|v| v.as_str()));
+        let Some(raw_url) = raw_url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return Ok(None);
+        };
+
+        let clean = clean_cdn_url(PLATFORM_WY, raw_url);
+        let actual_ext = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let actual_br = item.get("br").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mime_hint = if actual_ext.is_empty() {
+            None
+        } else {
+            Some(match actual_ext.as_str() {
+                "flac" => "audio/flac".to_string(),
+                "m4a" | "aac" => "audio/mp4".to_string(),
+                _ => "audio/mpeg".to_string(),
+            })
+        };
+        let resolved_opt = if actual_ext == "flac" || actual_br >= 500_000 {
+            crate::models::QualityOption::from_raw_id("flac")
+        } else if actual_br >= 256_000 {
+            crate::models::QualityOption::from_raw_id("320k")
+        } else if actual_br >= 160_000 {
+            crate::models::QualityOption::from_raw_id("192k")
+        } else if actual_br > 0 {
+            crate::models::QualityOption::from_raw_id("128k")
+        } else {
+            None
+        }
+        .unwrap_or_else(|| crate::models::QualityOption::from_coarse(quality));
+
+        Ok(Some(PlayableSource {
+            uri: clean,
+            is_local: false,
+            headers: HashMap::new(),
+            quality: resolved_opt.tier,
+            quality_id: Some(resolved_opt.id),
+            quality_label: Some(resolved_opt.label),
+            mime_hint,
+            resolved_plugin_id: Some(PLATFORM_WY.to_string()),
+            fallback_used: false,
+            expires_at_ms: Some(Utc::now().timestamp_millis() + 5 * 60 * 1000),
+        }))
+    }
+
+    pub async fn get_account_info(
+        &self,
+        cookie: Option<&str>,
+    ) -> Result<PlatformAccountInfo, WhaleError> {
+        let Some(ck) = cookie.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(PlatformAccountInfo {
+                platform_id: PLATFORM_WY.to_string(),
+                logged_in: false,
+                ..Default::default()
+            });
+        };
+
+        let val = self
+            .post_eapi("/api/nuser/account/get", "/eapi/nuser/account/get", json!({}), Some(ck))
+            .await?;
+        let profile = val.get("profile");
+        let Some(profile) = profile.filter(|p| p.is_object()) else {
+            return Ok(PlatformAccountInfo {
+                platform_id: PLATFORM_WY.to_string(),
+                logged_in: false,
+                ..Default::default()
+            });
+        };
+
+        let user_id = id_string(
+            profile
+                .get("userId")
+                .or_else(|| val.get("account").and_then(|a| a.get("id"))),
+        );
+        let nickname = profile
+            .get("nickname")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let avatar_url = profile
+            .get("avatarUrl")
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("http://", "https://"));
+        let vip_type = profile
+            .get("vipType")
+            .or_else(|| val.get("account").and_then(|a| a.get("vipType")))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        // 网易云历史开通过会员后过期时 `profile.vipType` 仍可能保留为 10/11，
+        // 必须额外请求会员权益接口校验 `rights == true` 且 `expireTime > now_ms` 才认定为有效会员。
+        let (is_vip, vip_label) = if vip_type > 0 {
+            let now_ms = Utc::now().timestamp_millis();
+            let vip_resp = match self
+                .post_eapi(
+                    "/api/music-vip-membership/front/vip/info",
+                    "/eapi/music-vip-membership/front/vip/info",
+                    json!({}),
+                    Some(ck),
+                )
+                .await
+            {
+                Ok(v) if v.get("data").is_some() => Ok(v),
+                _ => {
+                    self.post_eapi(
+                        "/api/music-vip-membership/client/vip/info",
+                        "/eapi/music-vip-membership/client/vip/info",
+                        json!({}),
+                        Some(ck),
+                    )
+                    .await
+                }
+            };
+            match vip_resp {
+                Ok(info) => parse_netease_vip_info(&info, vip_type, now_ms),
+                Err(_) => (false, None),
+            }
+        } else {
+            (false, None)
+        };
+
+        Ok(PlatformAccountInfo {
+            platform_id: PLATFORM_WY.to_string(),
+            logged_in: true,
+            user_id,
+            nickname,
+            avatar_url,
+            is_vip,
+            vip_label,
+        })
+    }
+
+    pub async fn list_account_playlists(
+        &self,
+        cookie: Option<&str>,
+    ) -> Result<Vec<MusicSheet>, WhaleError> {
+        let info = self.get_account_info(cookie).await?;
+        if !info.logged_in {
+            return Ok(Vec::new());
+        }
+        let Some(uid_str) = info.user_id else {
+            return Ok(Vec::new());
+        };
+        let uid: i64 = uid_str.parse().unwrap_or(0);
+        if uid <= 0 {
+            return Ok(Vec::new());
+        }
+
+        let val = self
+            .post_eapi(
+                "/api/user/playlist",
+                "/eapi/user/playlist",
+                json!({
+                    "uid": uid,
+                    "limit": 100,
+                    "offset": 0,
+                    "includeVideo": false
+                }),
+                cookie,
+            )
+            .await?;
+
+        let list = val
+            .get("playlist")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(list
+            .into_iter()
+            .filter_map(|p| {
+                let id = id_string(p.get("id"))?;
+                let title = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("网易云歌单")
+                    .to_string();
+                let artist = p
+                    .get("creator")
+                    .and_then(|c| c.get("nickname"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let cover = p
+                    .get("coverImgUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| {
+                        if u.starts_with("//") {
+                            format!("https:{u}")
+                        } else {
+                            u.replace("http://", "https://")
+                        }
+                    });
+                let desc = p
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                Some(MusicSheet {
+                    plugin_id: PLATFORM_WY.to_string(),
+                    raw_id: id.clone(),
+                    title: title.clone(),
+                    artist,
+                    cover_url: cover.clone(),
+                    description: desc.clone(),
+                    play_count: p.get("playCount").and_then(|v| v.as_u64()),
+                    tracks: Vec::new(),
+                    extra_json: json!({
+                        "id": id,
+                        "title": title,
+                        "coverImg": cover,
+                        "description": desc
+                    })
+                    .to_string(),
+                })
+            })
+            .collect())
+    }
+}
+
+fn id_string(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(|v| match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+/// 解析网易云会员权益详情（`/api/music-vip-membership/*/vip/info`）：
+/// 仅当 `rights == true` 且 `expireTime > now_ms` 时视为当前有效会员，剔除历史已过期账号误报。
+fn parse_netease_vip_info(
+    resp: &serde_json::Value,
+    vip_type: i64,
+    now_ms: i64,
+) -> (bool, Option<String>) {
+    let Some(data) = resp.get("data").filter(|v| v.is_object()) else {
+        return (false, None);
+    };
+    let is_active_tier = |key: &str| -> bool {
+        data.get(key)
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                let rights = obj
+                    .get("rights")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let expire_ms = obj
+                    .get("expireTime")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let vip_code = obj
+                    .get("vipCode")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1);
+                rights && expire_ms > now_ms && vip_code > 0
+            })
+            .unwrap_or(false)
+    };
+
+    if is_active_tier("redplus") {
+        return (true, Some("黑胶 SVIP".to_string()));
+    }
+    if is_active_tier("associator") {
+        let label = if vip_type >= 12 {
+            "黑胶 SVIP"
+        } else {
+            "黑胶 VIP"
+        };
+        return (true, Some(label.to_string()));
+    }
+    if is_active_tier("musicPackage") {
+        return (true, Some("音乐包".to_string()));
+    }
+    (false, None)
+}
+
+#[cfg(test)]
+mod vip_tests {
+    use super::parse_netease_vip_info;
+    use serde_json::json;
+
+    #[test]
+    fn netease_expired_vip_is_not_vip() {
+        let now_ms = 1_800_000_000_000_i64;
+        let expired = json!({
+            "code": 200,
+            "data": {
+                "redVipLevel": 5,
+                "associator": {
+                    "vipCode": 100,
+                    "rights": false,
+                    "expireTime": now_ms - 86_400_000
+                },
+                "musicPackage": {
+                    "vipCode": 230,
+                    "rights": true,
+                    "expireTime": now_ms - 1000
+                }
+            }
+        });
+        assert_eq!(parse_netease_vip_info(&expired, 11, now_ms), (false, None));
+    }
+
+    #[test]
+    fn netease_active_vip_returns_accurate_label() {
+        let now_ms = 1_800_000_000_000_i64;
+        let active = json!({
+            "code": 200,
+            "data": {
+                "associator": {
+                    "vipCode": 100,
+                    "rights": true,
+                    "expireTime": now_ms + 86_400_000
+                }
+            }
+        });
+        assert_eq!(
+            parse_netease_vip_info(&active, 11, now_ms),
+            (true, Some("黑胶 VIP".to_string()))
+        );
+    }
+}

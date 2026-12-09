@@ -1,165 +1,129 @@
-import {
-  ChipGroup,
-  ChipGroupItemOptions,
-  ChipSize,
-  ItemRestriction,
-  OperationType,
-  SegmentButton,
-  SegmentButtonOptions,
-  SegmentButtonTextItem,
-  SubHeader
-} from '@kit.ArkUI';
+import { OperationType, SubHeader } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
-import {
-  PluginDebugResult,
-  PluginLogEntry,
-  PluginMeta,
-  Subscription,
-  UserVariableSpec,
-  WhaleCoreBridge
-} from '../bridge/WhaleCoreBridge';
-import { ImmersiveLight } from '../theme/ImmersiveLight';
+import { PlatformAccountInfo, PluginMeta, WhaleCoreBridge } from '../bridge/WhaleCoreBridge';
+import { WhaleTheme } from '../theme/WhaleTheme';
+import { AppBreakpoint } from '../entryability/EntryAbility';
 import { WhaleStore } from '../state/WhaleStore';
 import { HarmonyFilePicker } from '../storage/HarmonyFilePicker';
+import { PlatformLogo } from '../components/PlatformLogo';
+import { G2Card, G2ClipBox } from '../components/G2Container';
+import { EmptyStateView } from '../components/EmptyStateView';
 
 /**
- * 音源中心视图（100% 鸿蒙官方原生组件，内嵌于「设置与音源」）：
- * - 顶部分段与调试方法切换使用原生 `SegmentButton`。
- * - 调试目标插件筛选使用原生 `ChipGroup`。
- * - 日志区域标题栏使用原生 `SubHeader`（`OperationType.BUTTON`）。
+ * 平台与 LX 音源管理子视图（HarmonyOS 7 沉浸光感 + G2 连续圆角精修）：
+ * - `mode === 'platforms'`：展示 4 个内置基准平台真实应用 Logo 与启用开关；
+ * - `mode === 'lx_sources'`：展示落雪（LX Music）音源导入、在线更新、恢复内置及支持平台 Logo 队列；
+ * - 全页收纳于无硬框 `G2Card`，顶部/底部适配 `HdsNavDestination` 安全区与全局沉浸 `Toggle`。
  */
 @Component
 export struct PluginsView {
+  @Prop mode: 'platforms' | 'lx_sources' = 'lx_sources';
   @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
-  @StorageProp('wm_subscriptions') subscriptions: Subscription[] = [];
-  @StorageProp('wm_logs') logs: PluginLogEntry[] = [];
-
-  @State private section: number = 0; // 0: 音源列表, 1: 订阅管理, 2: 调试台与日志
-  @State @Watch('onSectionIndexesChanged') sectionIndexes: number[] = [0];
+  @StorageProp('wm_platformAccounts') platformAccounts: PlatformAccountInfo[] = [];
+  @StorageProp('wm_lxUpdateTick') @Watch('onHeaderUpdateTick') lxUpdateTick: number = 0;
+  @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
+  @StorageProp('topSafeVp') topSafeVp: number = 36;
+  @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
 
   @State private installUrl: string = '';
   @State private pasteCode: string = '';
   @State private showCodePaste: boolean = false;
-
-  @State private subName: string = '';
-  @State private subUrl: string = '';
-
-  @State private editingPlugin: PluginMeta | null = null;
-  @State private varDraftMap: Map<string, string> = new Map<string, string>();
-  @State private varDraftTick: number = 0;
-
-  @State private debugPluginId: string = '';
-  @State private debugMethod: string = 'search';
-  @State @Watch('onMethodIndexesChanged') methodIndexes: number[] = [0];
-  @State private debugArgsJson: string = '["周杰伦", 1, "music"]';
-  @State private debugResult: PluginDebugResult | null = null;
-  @State private debugRunning: boolean = false;
-
-  @State private statusMsg: string = '';
+  @State private updatingBuiltinLx: boolean = false;
   @State private busy: boolean = false;
+  private lastHandledUpdateTick: number = 0;
 
-  private debugMethods: string[] = ['search', 'getMediaSource', 'getLyric', 'getTopLists'];
-
-  @State private sectionSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [
-      { text: '已装音源' },
-      { text: '订阅源' },
-      { text: '调试台与日志' }
-    ] as ItemRestriction<SegmentButtonTextItem>,
-    multiply: false,
-    fontColor: ImmersiveLight.TEXT_PRIMARY,
-    selectedFontColor: '#FFFFFF',
-    fontSize: 12,
-    selectedFontSize: 12,
-    fontWeight: FontWeight.Medium,
-    selectedFontWeight: FontWeight.Bold,
-    backgroundColor: ImmersiveLight.SURFACE_CARD,
-    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
-  });
-
-  @State private methodSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [
-      { text: 'search' },
-      { text: 'getMediaSource' },
-      { text: 'getLyric' },
-      { text: 'getTopLists' }
-    ] as ItemRestriction<SegmentButtonTextItem>,
-    multiply: false,
-    fontColor: ImmersiveLight.TEXT_PRIMARY,
-    selectedFontColor: '#FFFFFF',
-    fontSize: 10,
-    selectedFontSize: 10,
-    fontWeight: FontWeight.Medium,
-    selectedFontWeight: FontWeight.Bold,
-    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
-    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY
-  });
-
-  onSectionIndexesChanged(): void {
-    if (this.sectionIndexes.length > 0 && this.sectionIndexes[0] !== this.section) {
-      this.section = this.sectionIndexes[0];
-      if (this.section === 2) {
-        WhaleStore.get().refreshLogs();
-      }
-    }
+  aboutToAppear(): void {
+    this.lastHandledUpdateTick = this.lxUpdateTick;
   }
 
-  onMethodIndexesChanged(): void {
-    if (this.methodIndexes.length > 0 && this.methodIndexes[0] < this.debugMethods.length) {
-      const m = this.debugMethods[this.methodIndexes[0]];
-      if (m !== this.debugMethod) {
-        this.debugMethod = m;
-        if (m === 'search') {
-          this.debugArgsJson = '["周杰伦", 1, "music"]';
-        } else if (m === 'getMediaSource') {
-          this.debugArgsJson = '[{"id":"1"}, "high"]';
-        } else if (m === 'getLyric') {
-          this.debugArgsJson = '[{"id":"1"}]';
-        } else {
-          this.debugArgsJson = '[]';
-        }
-      }
-    }
-  }
-
-  private pluginChipItems(): ChipGroupItemOptions[] {
-    return this.plugins.map((p: PluginMeta): ChipGroupItemOptions => {
-      return { label: { text: p.name } };
-    });
-  }
-
-  private selectedDebugPluginIndex(): number {
-    const idx = this.plugins.findIndex((p: PluginMeta) => p.id === this.debugPluginId);
-    return idx >= 0 ? idx : 0;
-  }
-
-  private openUserVarsEditor(plugin: PluginMeta): void {
-    const nextMap = new Map<string, string>();
-    for (let i = 0; i < plugin.user_variables.length; i++) {
-      const spec = plugin.user_variables[i];
-      const existingVal = plugin.user_vars_values[spec.key] ?? '';
-      nextMap.set(spec.key, existingVal);
-    }
-    this.varDraftMap = nextMap;
-    this.editingPlugin = plugin;
-    this.varDraftTick++;
-  }
-
-  private async saveUserVars(): Promise<void> {
-    if (this.editingPlugin === null) {
+  onHeaderUpdateTick(): void {
+    if (this.mode !== 'lx_sources' || this.lxUpdateTick === this.lastHandledUpdateTick) {
       return;
     }
-    const varsObj: Record<string, string> = {};
-    this.varDraftMap.forEach((val: string, key: string) => {
-      varsObj[key] = val;
-    });
+    this.lastHandledUpdateTick = this.lxUpdateTick;
+    this.handleUpdateBuiltinLxSources();
+  }
+
+  private platformDisplayName(id: string): string {
+    switch (id) {
+      case 'tx':
+        return 'QQ 音乐';
+      case 'wy':
+        return '网易云音乐';
+      case 'kg':
+        return '酷狗音乐';
+      case 'kw':
+        return '酷我音乐';
+      default:
+        return id;
+    }
+  }
+
+  private accountForPlatform(id: string): PlatformAccountInfo | undefined {
+    return this.platformAccounts.find((a: PlatformAccountInfo) => a.platform_id === id);
+  }
+
+  private hasCookie(plugin: PluginMeta): boolean {
+    return (plugin.user_vars_values['cookie'] ?? '').trim().length > 0;
+  }
+
+  private isPlatformVip(id: string): boolean {
+    const acc = this.accountForPlatform(id);
+    return acc !== undefined && acc.logged_in && acc.is_vip;
+  }
+
+  private loginInfoText(plugin: PluginMeta): string {
+    if (plugin.id === 'kg') {
+      return '暂不支持账号登录';
+    }
+    const acc = this.accountForPlatform(plugin.id);
+    if (acc !== undefined && acc.logged_in) {
+      return acc.nickname && acc.nickname.trim().length > 0 ? `已登录 · ${acc.nickname}` : '已登录';
+    }
+    return this.hasCookie(plugin) ? '已配置凭证' : '未登录';
+  }
+
+  private builtinPlatforms(): PluginMeta[] {
+    return this.plugins.filter((p: PluginMeta) => p.source_kind === 'builtin_platform');
+  }
+
+  private lxSources(): PluginMeta[] {
+    return this.plugins.filter((p: PluginMeta) => p.source_kind !== 'builtin_platform');
+  }
+
+  private async handleUpdateBuiltinLxSources(): Promise<void> {
+    if (this.updatingBuiltinLx) {
+      return;
+    }
+    this.updatingBuiltinLx = true;
+    AppStorage.setOrCreate<boolean>('wm_lxUpdating', true);
     try {
-      await WhaleCoreBridge.setPluginUserVars(this.editingPlugin.id, varsObj);
+      const updated = await WhaleCoreBridge.updateBuiltinLxSources();
       await WhaleStore.get().refreshPlugins();
-      this.statusMsg = `已保存「${this.editingPlugin.name}」的自定义参数`;
-      this.editingPlugin = null;
+      if (updated > 0) {
+        WhaleStore.get().showSuccess(`已在线更新 ${updated} 个落雪音源`);
+      } else {
+        WhaleStore.get().showToast('当前音源已是最新版本');
+      }
     } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+    } finally {
+      this.updatingBuiltinLx = false;
+      AppStorage.setOrCreate<boolean>('wm_lxUpdating', false);
+    }
+  }
+
+  private async handleRestoreBuiltinLxSources(): Promise<void> {
+    try {
+      const restored = await WhaleCoreBridge.restoreBuiltinLxSources();
+      await WhaleStore.get().refreshPlugins();
+      if (restored.length > 0) {
+        WhaleStore.get().showSuccess(`已恢复 ${restored.length} 个内置落雪音源`);
+      } else {
+        WhaleStore.get().showToast('全部内置落雪音源均已就位');
+      }
+    } catch (err) {
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -173,537 +137,371 @@ export struct PluginsView {
       this.busy = true;
       const meta = await WhaleCoreBridge.installPluginFromCode(code);
       await WhaleStore.get().refreshPlugins();
-      this.statusMsg = `已安装音源：${meta.name} (${meta.version})`;
+      WhaleStore.get().showSuccess(`已导入落雪音源：${meta.name} (${meta.version})`);
     } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     } finally {
       this.busy = false;
     }
   }
 
-  private async runDebugCall(): Promise<void> {
-    const targetId = this.debugPluginId.length > 0
-      ? this.debugPluginId
-      : (this.plugins.length > 0 ? this.plugins[0].id : '');
-    if (targetId.length === 0) {
-      this.statusMsg = '请先安装或选择一个音源插件';
-      return;
-    }
-    this.debugPluginId = targetId;
-    this.debugRunning = true;
+  private async deleteLxSource(plugin: PluginMeta): Promise<void> {
     try {
-      this.debugResult = await WhaleCoreBridge.debugPlugin(targetId, this.debugMethod, this.debugArgsJson);
-      await WhaleStore.get().refreshLogs(targetId);
+      await WhaleCoreBridge.removePlugin(plugin.id);
+      await WhaleStore.get().refreshPlugins();
+      WhaleStore.get().showToast(`已删除音源「${plugin.name}」`);
     } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
-    } finally {
-      this.debugRunning = false;
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  @Builder
+  LxDeleteSwipeAction(plugin: PluginMeta) {
+    Row() {
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Column({ space: 2 }) {
+          SymbolGlyph($r('sys.symbol.trash'))
+            .fontSize(18)
+            .fontColor(['#FFFFFF'])
+          Text('删除')
+            .fontSize(11)
+            .fontColor('#FFFFFF')
+        }
+        .justifyContent(FlexAlign.Center)
+      }
+      .width(68)
+      .height('100%')
+      .backgroundColor(WhaleTheme.ACCENT_ROSE)
+      .borderRadius(WhaleTheme.RADIUS_MD)
+      .onClick(() => {
+        this.deleteLxSource(plugin);
+      })
+    }
+    .padding({ left: 8 })
+    .height('100%')
+  }
+
+  @Builder
+  LxRowContextMenu(plugin: PluginMeta) {
+    Menu() {
+      MenuItem({ content: `删除「${plugin.name}」` })
+        .contentFontColor(WhaleTheme.ACCENT_ROSE)
+        .onClick(() => {
+          this.deleteLxSource(plugin);
+        })
     }
   }
 
   build() {
-    Column({ space: 10 }) {
-      Column() {
-        SegmentButton({
-          options: this.sectionSegmentOptions,
-          selectedIndexes: $sectionIndexes,
-          enableStateAnimation: true
-        })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 4 })
-
-      if (this.statusMsg.length > 0) {
-        Text(this.statusMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-          .padding({ left: 16, right: 16 })
+    List({ space: WhaleTheme.GAP_CARD }) {
+      ListItem() {
+        Column().height(WhaleTheme.contentTopInset(this.topSafeVp))
       }
 
-      if (this.section === 0) {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 10 }) {
-              Text('导入兼容 MusicFree 音源 (.js)')
-                .fontSize(14)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-
-              Row({ space: 8 }) {
-                TextInput({ text: this.installUrl, placeholder: '输入音源脚本 URL (https://.../*.js)' })
-                  .layoutWeight(1)
-                  .height(38)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.installUrl = val;
-                  })
-                Button(this.busy ? '...' : '安装')
-                  .height(38)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .enabled(!this.busy)
-                  .onClick(async () => {
-                    const url = this.installUrl.trim();
-                    if (url.length === 0) {
-                      return;
+      if (this.mode === 'platforms') {
+        ListItem() {
+          SubHeader({
+            secondaryTitle: '基准信息平台',
+            operationType: OperationType.BUTTON,
+            operationItem: [
+              {
+                value: '恢复默认',
+                action: async () => {
+                  try {
+                    const restored: string[] = await WhaleCoreBridge.restoreBuiltinPlugins();
+                    await WhaleStore.get().refreshPlugins();
+                    if (restored.length > 0) {
+                      WhaleStore.get().showSuccess(`已恢复 ${restored.length} 个内置平台`);
+                    } else {
+                      WhaleStore.get().showToast('全部内置平台均已启用');
                     }
-                    this.busy = true;
-                    try {
-                      const meta = await WhaleCoreBridge.installPluginFromUrl(url);
-                      this.installUrl = '';
-                      await WhaleStore.get().refreshPlugins();
-                      this.statusMsg = `已安装音源：${meta.name} (${meta.version})`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    } finally {
-                      this.busy = false;
-                    }
-                  })
-              }
-
-              Row({ space: 8 }) {
-                Button('选择本地 .js 文件')
-                  .height(34)
-                  .fontSize(12)
-                  .layoutWeight(1)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .onClick(() => {
-                    this.handlePickPluginJs();
-                  })
-                Button(this.showCodePaste ? '收起代码框' : '粘贴 JS 代码')
-                  .height(34)
-                  .fontSize(12)
-                  .layoutWeight(1)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-                  .onClick(() => {
-                    this.showCodePaste = !this.showCodePaste;
-                  })
-              }
-
-              if (this.showCodePaste) {
-                TextArea({ text: this.pasteCode, placeholder: '粘贴 MusicFree CommonJS 模块代码...' })
-                  .height(110)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.pasteCode = val;
-                  })
-                Button('校验并安装代码')
-                  .height(36)
-                  .width('100%')
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(async () => {
-                    const code = this.pasteCode.trim();
-                    if (code.length === 0) {
-                      return;
-                    }
-                    try {
-                      const meta = await WhaleCoreBridge.installPluginFromCode(code);
-                      this.pasteCode = '';
-                      this.showCodePaste = false;
-                      await WhaleStore.get().refreshPlugins();
-                      this.statusMsg = `已安装音源：${meta.name} (${meta.version})`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
-            .alignItems(HorizontalAlign.Start)
-          }
-
-          if (this.editingPlugin !== null) {
-            ListItem() {
-              Column({ space: 8 }) {
-                Row() {
-                  Text(`自定义变量 · ${this.editingPlugin.name}`)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  Blank()
-                  Button('关闭')
-                    .height(26)
-                    .fontSize(11)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-                    .onClick(() => {
-                      this.editingPlugin = null;
-                    })
-                }
-                .width('100%')
-
-                ForEach(this.editingPlugin.user_variables, (spec: UserVariableSpec) => {
-                  Column({ space: 4 }) {
-                    Text(`${spec.name} (${spec.key})${this.varDraftTick >= 0 ? '' : ''}`)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    TextInput({
-                      text: this.varDraftMap.get(spec.key) ?? '',
-                      placeholder: spec.hint ?? spec.key
-                    })
-                      .type(spec.secret ? InputType.Password : InputType.Normal)
-                      .height(36)
-                      .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                      .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                      .onChange((val: string) => {
-                        this.varDraftMap.set(spec.key, val);
-                      })
+                  } catch (err) {
+                    WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
                   }
-                  .width('100%')
-                  .alignItems(HorizontalAlign.Start)
-                }, (spec: UserVariableSpec) => spec.key)
-
-                Button('保存变量')
-                  .height(34)
-                  .width('100%')
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(() => {
-                    this.saveUserVars();
-                  })
-              }
-              .padding(14)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .border({ width: 1, color: ImmersiveLight.ACCENT_PRIMARY })
-              .borderRadius(ImmersiveLight.RADIUS_CARD)
-            }
-          }
-
-          if (this.plugins.length === 0) {
-            ListItem() {
-              Text('暂未安装任何音源脚本。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(16)
-            }
-          }
-
-          ForEach(this.plugins, (plugin: PluginMeta) => {
-            ListItem() {
-              Column({ space: 8 }) {
-                Row({ space: 8 }) {
-                  Column({ space: 2 }) {
-                    Text(`${plugin.name} · v${plugin.version}`)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(`ID: ${plugin.id}${plugin.author ? ` · 作者 ${plugin.author}` : ''}`)
-                      .fontSize(11)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-
-                  Toggle({ type: ToggleType.Switch, isOn: plugin.enabled })
-                    .selectedColor(ImmersiveLight.ACCENT_PRIMARY)
-                    .onChange(async (isOn: boolean) => {
-                      await WhaleCoreBridge.setPluginEnabled(plugin.id, isOn);
-                      await WhaleStore.get().refreshPlugins();
-                    })
                 }
-
-                Row({ space: 8 }) {
-                  if (plugin.user_variables.length > 0) {
-                    Button('配置变量')
-                      .height(30)
-                      .fontSize(11)
-                      .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                      .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                      .onClick(() => {
-                        this.openUserVarsEditor(plugin);
-                      })
-                  }
-                  Button('调试')
-                    .height(30)
-                    .fontSize(11)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-                    .onClick(() => {
-                      this.debugPluginId = plugin.id;
-                      this.sectionIndexes = [2];
-                    })
-                  Blank()
-                  Button('删除')
-                    .height(30)
-                    .fontSize(11)
-                    .fontColor(ImmersiveLight.ACCENT_ROSE)
-                    .backgroundColor(ImmersiveLight.CARD_ROSE_SOFT)
-                    .onClick(async () => {
-                      await WhaleCoreBridge.removePlugin(plugin.id);
-                      await WhaleStore.get().refreshPlugins();
-                    })
-                }
-                .width('100%')
               }
-              .padding(14)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(ImmersiveLight.RADIUS_CARD)
-            }
-          }, (p: PluginMeta) => `${p.id}_${p.enabled}_${p.updated_at}`)
-
-          ListItem() {
-            Column().height(150)
-          }
+            ]
+          })
         }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else if (this.section === 1) {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 8 }) {
-              Text('添加远程订阅（MusicFree JSON 格式）')
-                .fontSize(14)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-              TextInput({ text: this.subName, placeholder: '订阅备注名称（可选）' })
-                .height(38)
-                .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                .onChange((val: string) => {
-                  this.subName = val;
-                })
-              TextInput({ text: this.subUrl, placeholder: '订阅 JSON 地址 (https://.../plugins.json)' })
-                .height(38)
-                .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                .onChange((val: string) => {
-                  this.subUrl = val;
-                })
-              Row({ space: 8 }) {
-                Button('添加订阅')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(async () => {
-                    if (this.subUrl.trim().length === 0) {
-                      return;
-                    }
-                    try {
-                      await WhaleCoreBridge.addSubscription(this.subName.trim(), this.subUrl.trim());
-                      this.subName = '';
-                      this.subUrl = '';
-                      await WhaleStore.get().refreshSubscriptions();
-                      this.statusMsg = '订阅已添加';
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
-                Button(this.busy ? '同步中...' : '一键更新全部订阅')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .enabled(!this.busy)
-                  .onClick(async () => {
-                    this.busy = true;
-                    try {
-                      const updated = await WhaleCoreBridge.syncSubscriptions();
-                      await WhaleStore.get().refreshPlugins();
-                      await WhaleStore.get().refreshSubscriptions();
-                      this.statusMsg = `已同步更新 ${updated.length} 个音源插件`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    } finally {
-                      this.busy = false;
-                    }
-                  })
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
-            .alignItems(HorizontalAlign.Start)
-          }
 
-          ForEach(this.subscriptions, (sub: Subscription) => {
-            ListItem() {
-              Row({ space: 10 }) {
+        ForEach(this.builtinPlatforms(), (plugin: PluginMeta) => {
+          ListItem() {
+            G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: { left: 16, right: 16, top: 14, bottom: 14 } }) {
+              Row({ space: WhaleTheme.GAP_CARD }) {
+                PlatformLogo({ platformId: plugin.id, logoSize: 42 })
+
                 Column({ space: 3 }) {
-                  Text(sub.name)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  Text(sub.url)
-                    .fontSize(11)
-                    .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row({ space: 6 }) {
+                    Text(this.platformDisplayName(plugin.id))
+                      .fontSize(WhaleTheme.SUBTITLE_M)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                    if (this.isPlatformVip(plugin.id)) {
+                      G2ClipBox({ radius: WhaleTheme.RADIUS_XS }) {
+                        Text('VIP')
+                          .fontSize(WhaleTheme.CAPTION_M)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor('#FFFFFF')
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .backgroundColor(WhaleTheme.ACCENT_AMBER)
+                          .borderRadius(WhaleTheme.RADIUS_XS)
+                      }
+                    }
+                  }
+                  Text(this.loginInfoText(plugin))
+                    .fontSize(WhaleTheme.BODY_S)
+                    .fontColor(
+                      this.accountForPlatform(plugin.id)?.logged_in
+                        ? WhaleTheme.ACCENT_EMERALD
+                        : WhaleTheme.TEXT_SECONDARY
+                    )
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.trash'))
-                    .fontSize(15)
-                    .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                }
-                .width(34)
-                .height(34)
-                .backgroundColor(Color.Transparent)
-                .onClick(async () => {
-                  await WhaleCoreBridge.removeSubscription(sub.id);
-                  await WhaleStore.get().refreshSubscriptions();
-                })
-              }
-              .padding(12)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(14)
-            }
-          }, (s: Subscription) => s.id)
-
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 8 }) {
-              Text('音源单步调试台')
-                .fontSize(14)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-
-              if (this.plugins.length > 0) {
-                ChipGroup({
-                  items: this.pluginChipItems(),
-                  itemStyle: {
-                    size: ChipSize.SMALL,
-                    backgroundColor: ImmersiveLight.SURFACE_ELEVATED,
-                    fontColor: ImmersiveLight.TEXT_PRIMARY,
-                    selectedBackgroundColor: ImmersiveLight.ACCENT_PRIMARY,
-                    selectedFontColor: '#FFFFFF'
-                  },
-                  selectedIndexes: [this.selectedDebugPluginIndex()],
-                  multiple: false,
-                  chipGroupSpace: { itemSpace: 6, startSpace: 0, endSpace: 0 },
-                  chipGroupPadding: { top: 2, bottom: 2 },
-                  onChange: (indexes: Array<number>) => {
-                    if (indexes.length > 0 && indexes[0] < this.plugins.length) {
-                      this.debugPluginId = this.plugins[indexes[0]].id;
-                    }
-                  }
-                })
-              }
-
-              SegmentButton({
-                options: this.methodSegmentOptions,
-                selectedIndexes: $methodIndexes,
-                enableStateAnimation: true
-              })
-
-              TextArea({ text: this.debugArgsJson, placeholder: 'JSON 参数数组' })
-                .height(64)
-                .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                .onChange((val: string) => {
-                  this.debugArgsJson = val;
-                })
-
-              Button(this.debugRunning ? '正在沙箱执行...' : '运行调试方法')
-                .height(36)
-                .width('100%')
-                .fontColor('#FFFFFF')
-                .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                .enabled(!this.debugRunning)
-                .onClick(() => {
-                  this.runDebugCall();
-                })
-
-              if (this.debugResult !== null) {
-                Column({ space: 4 }) {
-                  Text(
-                    `${this.debugResult.ok ? '执行成功' : '执行失败'} · 耗时 ${this.debugResult.duration_ms} ms`
-                  )
-                    .fontSize(12)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.debugResult.ok ? ImmersiveLight.ACCENT_EMERALD : ImmersiveLight.ACCENT_ROSE)
-                  Text(this.debugResult.raw_json ?? this.debugResult.error ?? '')
-                    .fontSize(11)
-                    .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    .copyOption(CopyOptions.LocalDevice)
-                    .maxLines(16)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .width('100%')
-                .padding(10)
-                .backgroundColor(ImmersiveLight.SURFACE_ELEVATED)
-                .borderRadius(10)
-                .alignItems(HorizontalAlign.Start)
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
-            .alignItems(HorizontalAlign.Start)
-          }
-
-          ListItem() {
-            SubHeader({
-              secondaryTitle: '内核脱敏日志环（Cookie / Token 已屏蔽）',
-              operationType: OperationType.BUTTON,
-              operationItem: [
-                {
-                  value: '刷新',
-                  action: () => {
-                    WhaleStore.get().refreshLogs();
-                  }
-                }
-              ]
-            })
-          }
-
-          ForEach(this.logs, (entry: PluginLogEntry, idx: number) => {
-            ListItem() {
-              Column({ space: 2 }) {
-                Text(`[${entry.level.toUpperCase()}] ${entry.plugin_id}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(entry.level === 'error' ? ImmersiveLight.ACCENT_ROSE : ImmersiveLight.ACCENT_PRIMARY)
-                Text(entry.message)
-                  .fontSize(11)
-                  .fontColor(ImmersiveLight.TEXT_SECONDARY)
+                Toggle({ type: ToggleType.Switch, isOn: plugin.enabled })
+                  .selectedColor(WhaleTheme.ACCENT_PRIMARY)
+                  .onChange(async (isOn: boolean) => {
+                    await WhaleCoreBridge.setPluginEnabled(plugin.id, isOn);
+                    await WhaleStore.get().refreshPlugins();
+                  })
               }
               .width('100%')
-              .padding(10)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(10)
-              .alignItems(HorizontalAlign.Start)
             }
-          }, (e: PluginLogEntry, idx: number) => `${e.timestamp_ms}_${idx}`)
+          }
+        }, (p: PluginMeta) => `${p.id}_${p.enabled}_${this.hasCookie(p)}_${this.accountForPlatform(p.id)?.logged_in ?? false}_${p.updated_at}`)
+      } else {
+        // LX 音源导入区
+        ListItem() {
+          G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 16 }) {
+            Column({ space: WhaleTheme.GAP_CARD }) {
+              Text('导入落雪自定义音源')
+                .fontSize(WhaleTheme.SUBTITLE_M)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(WhaleTheme.TEXT_PRIMARY)
 
-          ListItem() {
-            Column().height(150)
+              Row({ space: 8 }) {
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
+                    TextInput({ text: this.installUrl, placeholder: '粘贴落雪 .js 音源链接…' })
+                      .width('100%')
+                      .height(42)
+                      .borderRadius(WhaleTheme.RADIUS_MD)
+                      .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                      .placeholderColor(WhaleTheme.TEXT_MUTED)
+                      .onChange((val: string) => {
+                        this.installUrl = val;
+                      })
+                  }
+                }
+                .layoutWeight(1)
+                G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                  Button(this.busy ? '导入中…' : '导入链接')
+                    .height(42)
+                    .padding({ left: 16, right: 16 })
+                    .fontSize(WhaleTheme.BODY_M)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                    .borderRadius(WhaleTheme.RADIUS_LG)
+                    .enabled(!this.busy)
+                    .onClick(async () => {
+                      const target = this.installUrl.trim();
+                      if (target.length === 0) {
+                        return;
+                      }
+                      this.busy = true;
+                      try {
+                        const meta = await WhaleCoreBridge.installPluginFromUrl(target);
+                        this.installUrl = '';
+                        await WhaleStore.get().refreshPlugins();
+                        WhaleStore.get().showSuccess(`已导入落雪音源：${meta.name} (${meta.version})`);
+                      } catch (err) {
+                        WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        this.busy = false;
+                      }
+                    })
+                }
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                    Button('选择本地 .js 文件')
+                      .width('100%')
+                      .height(WhaleTheme.TOUCH_MIN)
+                      .fontSize(WhaleTheme.BODY_S)
+                      .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                      .backgroundColor(WhaleTheme.ACCENT_SOFT)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(() => {
+                        this.handlePickPluginJs();
+                      })
+                  }
+                }
+                .layoutWeight(1)
+                Column() {
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                    Button(this.showCodePaste ? '收起代码框' : '粘贴 JS 代码')
+                      .width('100%')
+                      .height(WhaleTheme.TOUCH_MIN)
+                      .fontSize(WhaleTheme.BODY_S)
+                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                      .backgroundColor(WhaleTheme.SURFACE_ELEVATED)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(() => {
+                        this.showCodePaste = !this.showCodePaste;
+                      })
+                  }
+                }
+                .layoutWeight(1)
+              }
+              .width('100%')
+
+              if (this.showCodePaste) {
+                G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
+                  TextArea({ text: this.pasteCode, placeholder: '粘贴落雪 (LX Music) 自定义音源脚本代码…' })
+                    .width('100%')
+                    .height(116)
+                    .borderRadius(WhaleTheme.RADIUS_MD)
+                    .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                    .fontColor(WhaleTheme.TEXT_PRIMARY)
+                    .placeholderColor(WhaleTheme.TEXT_MUTED)
+                    .onChange((val: string) => {
+                      this.pasteCode = val;
+                    })
+                }
+                G2ClipBox({ radius: WhaleTheme.RADIUS_LG, boxWidth: '100%' }) {
+                  Button('校验并导入代码')
+                    .height(44)
+                    .width('100%')
+                    .fontSize(WhaleTheme.BODY_M)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                    .borderRadius(WhaleTheme.RADIUS_LG)
+                    .onClick(async () => {
+                      const code = this.pasteCode.trim();
+                      if (code.length === 0) {
+                        return;
+                      }
+                      try {
+                        const meta = await WhaleCoreBridge.installPluginFromCode(code);
+                        this.pasteCode = '';
+                        this.showCodePaste = false;
+                        await WhaleStore.get().refreshPlugins();
+                        WhaleStore.get().showSuccess(`已导入落雪音源：${meta.name} (${meta.version})`);
+                      } catch (err) {
+                        WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                      }
+                    })
+                }
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
           }
         }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
+
+        ListItem() {
+          SubHeader({
+            secondaryTitle: `落雪音源（${this.lxSources().length}）`,
+            operationType: OperationType.BUTTON,
+            operationItem: [
+              {
+                value: '恢复默认',
+                action: () => {
+                  this.handleRestoreBuiltinLxSources();
+                }
+              }
+            ]
+          })
+        }
+
+        if (this.lxSources().length === 0) {
+          ListItem() {
+            G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 20 }) {
+              EmptyStateView({
+                icon: $r('sys.symbol.waveform'),
+                title: '暂无落雪音源',
+                subtitle: '点击「恢复默认」或从链接/本地文件导入自定义音源'
+              })
+            }
+          }
+        } else {
+          ForEach(this.lxSources(), (plugin: PluginMeta) => {
+            ListItem() {
+              // 极简清爽列表项：仅展示名称、版本与支持平台图标；左滑或轻触弹出菜单可删除
+              Column() {
+                G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: { left: 16, right: 16, top: 13, bottom: 13 } }) {
+                  Column({ space: 8 }) {
+                    Row({ space: 8 }) {
+                      Text(plugin.name)
+                        .fontSize(WhaleTheme.SUBTITLE_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      Text(`v${plugin.version}`)
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_MUTED)
+                    }
+                    .width('100%')
+
+                    if (plugin.lx_supported_platforms.length > 0) {
+                      Row({ space: 6 }) {
+                        ForEach(plugin.lx_supported_platforms, (code: string) => {
+                          PlatformLogo({ platformId: code, logoSize: 16 })
+                        }, (code: string) => code)
+                        if (plugin.author) {
+                          Text(`· ${plugin.author}`)
+                            .fontSize(WhaleTheme.BODY_S)
+                            .fontColor(WhaleTheme.TEXT_SECONDARY)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+                        }
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
+                    } else if (plugin.author) {
+                      Text(plugin.author)
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_SECONDARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                }
+              }
+              .width('100%')
+              .bindMenu(this.LxRowContextMenu(plugin), {
+                placement: Placement.BottomRight,
+                offset: { x: -12, y: 2 },
+                systemMaterial: WhaleTheme.createThickMaterial()
+              })
+            }
+            .swipeAction({ end: this.LxDeleteSwipeAction(plugin) })
+          }, (p: PluginMeta) => `${p.id}_${p.version}_${p.priority}_${p.updated_at}`)
+        }
+      }
+
+      ListItem() {
+        Column().height(WhaleTheme.contentBottomInset(this.bottomSafeVp))
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ImmersiveLight.PAGE_BG)
+    .padding({
+      left: WhaleTheme.pageMargin(this.breakpoint),
+      right: WhaleTheme.pageMargin(this.breakpoint)
+    })
+    .backgroundColor(WhaleTheme.PAGE_BG)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
   }
 }

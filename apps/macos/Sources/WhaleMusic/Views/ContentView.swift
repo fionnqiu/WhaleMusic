@@ -44,6 +44,9 @@ struct ContentView: View {
         .sheet(isPresented: $appState.showNowPlaying) {
             NowPlayingView(appState: appState)
         }
+        .sheet(item: $appState.openedSheetDetail) { sheet in
+            collectionDetailModal(sheet)
+        }
         .onChange(of: appState.searchFieldFocusTrigger) { _, _ in
             isGlobalSearchFocused = true
         }
@@ -251,6 +254,71 @@ struct ContentView: View {
         case .settings:
             SettingsView(appState: appState)
         }
+    }
+
+    private func collectionDetailModal(_ sheet: FfiMusicSheet) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                TrackArtworkView(urlString: sheet.coverUrl, size: 92, cornerRadius: WhaleRadius.innerControl)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(sheet.title)
+                        .font(.title2.bold())
+                    if let artist = sheet.artist, !artist.isEmpty {
+                        Text("\(artist) · \(appState.pluginName(for: sheet.pluginId))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(appState.pluginName(for: sheet.pluginId))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let desc = sheet.description, !desc.isEmpty {
+                        Text(desc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 10) {
+                        Button("播放全部 (\(sheet.tracks.count))") {
+                            if let first = sheet.tracks.first {
+                                appState.playTrack(first, inList: sheet.tracks)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(sheet.tracks.isEmpty)
+
+                        Button("全部下载") {
+                            appState.enqueueDownload(tracks: sheet.tracks)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(sheet.tracks.isEmpty)
+                    }
+                }
+                Spacer()
+                Button("关闭") {
+                    appState.openedSheetDetail = nil
+                }
+            }
+
+            Divider()
+
+            if sheet.tracks.isEmpty {
+                ContentUnavailableView("暂无曲目", systemImage: "music.note.list")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(Array(sheet.tracks.enumerated()), id: \.element.uid) { idx, track in
+                            TrackRowView(track: track, index: idx, appState: appState) {
+                                appState.playTrack(track, inList: sheet.tracks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 680, height: 520)
     }
 
     private func errorPill(_ message: String) -> some View {

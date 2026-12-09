@@ -21,6 +21,16 @@ impl AudioQuality {
         }
     }
 
+    /// Numeric tier rank for comparing cached vs requested quality.
+    pub fn rank(&self) -> u8 {
+        match self {
+            AudioQuality::Low => 0,
+            AudioQuality::Standard => 1,
+            AudioQuality::High => 2,
+            AudioQuality::Super => 3,
+        }
+    }
+
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "low" => AudioQuality::Low,
@@ -40,6 +50,82 @@ impl AudioQuality {
         ];
         let start_idx = all.iter().position(|q| *q == preferred).unwrap_or(2);
         all[start_idx..].to_vec()
+    }
+}
+
+/// Fine-grained playable/downloadable audio quality option discovered from enabled sources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityOption {
+    pub id: String,
+    pub label: String,
+    pub tier: AudioQuality,
+}
+
+impl QualityOption {
+    /// Normalizes heterogeneous LX/platform quality strings to a canonical fine-grained ID.
+    pub fn canonical_id(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "master" => Some("master"),
+            "atmos_plus" | "atmosplus" => Some("atmos_plus"),
+            "atmos" | "atmos_2" | "spatial" => Some("atmos"),
+            "hires" | "hi-res" | "hi_res" => Some("hires"),
+            "flac24bit" | "sq24" | "hr" => Some("flac24bit"),
+            "flac" | "super" | "lossless" | "sq" | "ape" => Some("flac"),
+            "320k" | "high" | "hq" | "320" => Some("320k"),
+            "192k" | "standard" | "192" => Some("192k"),
+            "128k" | "low" | "128" => Some("128k"),
+            _ => None,
+        }
+    }
+
+    pub fn from_raw_id(raw: &str) -> Option<QualityOption> {
+        let canon = Self::canonical_id(raw)?;
+        let (label, tier) = match canon {
+            "master" => ("臻品母带", AudioQuality::Super),
+            "atmos_plus" => ("臻品全景声", AudioQuality::Super),
+            "atmos" => ("全景声", AudioQuality::Super),
+            "hires" => ("Hi-Res", AudioQuality::Super),
+            "flac24bit" => ("Hi-Res 24bit", AudioQuality::Super),
+            "flac" => ("无损 FLAC", AudioQuality::Super),
+            "320k" => ("极高 320k", AudioQuality::High),
+            "192k" => ("高品质 192k", AudioQuality::Standard),
+            "128k" => ("标准 128k", AudioQuality::Low),
+            _ => return None,
+        };
+        Some(QualityOption {
+            id: canon.to_string(),
+            label: label.to_string(),
+            tier,
+        })
+    }
+
+    pub fn from_coarse(q: AudioQuality) -> QualityOption {
+        let id = match q {
+            AudioQuality::Super => "flac",
+            AudioQuality::High => "320k",
+            AudioQuality::Standard => "192k",
+            AudioQuality::Low => "128k",
+        };
+        Self::from_raw_id(id).unwrap_or(QualityOption {
+            id: "192k".to_string(),
+            label: "高品质 192k".to_string(),
+            tier: AudioQuality::Standard,
+        })
+    }
+
+    pub fn rank_for_id(id: &str) -> i32 {
+        match Self::canonical_id(id).unwrap_or("") {
+            "master" => 8,
+            "atmos_plus" => 7,
+            "atmos" => 6,
+            "hires" => 5,
+            "flac24bit" => 4,
+            "flac" => 3,
+            "320k" => 2,
+            "192k" => 1,
+            "128k" => 0,
+            _ => -1,
+        }
     }
 }
 
@@ -150,12 +236,66 @@ pub struct MusicSheet {
     pub extra_json: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchResult {
     pub is_end: bool,
     pub tracks: Vec<Track>,
     pub artists: Vec<ArtistItem>,
     pub albums: Vec<AlbumItem>,
+    pub sheets: Vec<MusicSheet>,
+    /// Number of sources that answered without error (aggregate search only;
+    /// `0` for single-source search so existing payloads stay unchanged).
+    #[serde(default)]
+    pub sources_searched: u32,
+    /// Number of sources that errored or timed out during aggregate search.
+    #[serde(default)]
+    pub sources_failed: u32,
+}
+
+/// Candidate platform option returned when probing which enabled built-in
+/// platforms carry a matching copy of the active track for manual switching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackSourceOption {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub score: u8,
+    pub is_original: bool,
+    pub track: Track,
+}
+
+/// Logged-in account profile and VIP status for a built-in music platform.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlatformAccountInfo {
+    pub platform_id: String,
+    pub logged_in: bool,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_vip: bool,
+    #[serde(default)]
+    pub vip_label: Option<String>,
+}
+
+/// Summary returned after syncing one platform's cloud playlists into local storage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudPlaylistSyncResult {
+    pub platform_id: String,
+    pub synced_playlists: usize,
+    pub total_tracks: usize,
+}
+
+/// Unified home feed aggregated across every enabled source.
+///
+/// `tracks` come from each source's first chart (deduped by normalized
+/// title + primary artist); `sheets` come from each source's first recommend
+/// page (deduped by normalized title).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HomeFeed {
+    pub tracks: Vec<Track>,
     pub sheets: Vec<MusicSheet>,
 }
 
@@ -204,6 +344,10 @@ pub struct PluginMeta {
     #[serde(default)]
     pub src_url: Option<String>,
     pub enabled: bool,
+    pub source_kind: String,
+    #[serde(default)]
+    pub lx_supported_platforms: Vec<String>,
+    pub priority: i32,
     pub supported_search_types: Vec<String>,
     pub capabilities: Vec<String>,
     pub user_variables: Vec<UserVariableSpec>,
@@ -228,6 +372,12 @@ pub struct PlayableSource {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     pub quality: AudioQuality,
+    /// Canonical fine-grained quality ID actually resolved (`master`, `flac24bit`, `flac`, `320k`, `128k`, ...).
+    #[serde(default)]
+    pub quality_id: Option<String>,
+    /// User-facing Simplified Chinese label for `quality_id`.
+    #[serde(default)]
+    pub quality_label: Option<String>,
     #[serde(default)]
     pub mime_hint: Option<String>,
     #[serde(default)]
@@ -235,6 +385,18 @@ pub struct PlayableSource {
     pub fallback_used: bool,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+}
+
+impl PlayableSource {
+    /// Aligns `quality`, `quality_id`, and `quality_label` from an optional exact quality ID.
+    pub fn populate_quality_meta(&mut self, exact_id: Option<&str>) {
+        let opt = exact_id
+            .and_then(QualityOption::from_raw_id)
+            .unwrap_or_else(|| QualityOption::from_coarse(self.quality));
+        self.quality = opt.tier;
+        self.quality_id = Some(opt.id);
+        self.quality_label = Some(opt.label);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +470,12 @@ pub struct DownloadTask {
     pub track_uid: String,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
     pub quality: AudioQuality,
     pub state: DownloadState,
     pub received_bytes: u64,
@@ -385,6 +553,26 @@ pub struct BackupSummary {
     pub favorites_count: usize,
 }
 
+/// Eviction strategy for automatic playback stream cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCacheLimitMode {
+    /// Evict oldest cached audio once total bytes exceed `stream_cache_max_bytes`.
+    Bytes,
+    /// Evict oldest cached audio once cached track count exceeds `stream_cache_max_tracks`.
+    Count,
+}
+
+impl Default for StreamCacheLimitMode {
+    fn default() -> Self {
+        Self::Bytes
+    }
+}
+
+fn default_stream_cache_max_tracks() -> usize {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub preferred_quality: AudioQuality,
@@ -396,13 +584,18 @@ pub struct AppSettings {
     pub filename_template: String,
     pub write_sibling_lrc: bool,
     pub stream_cache_max_bytes: u64,
+    #[serde(default)]
+    pub stream_cache_limit_mode: StreamCacheLimitMode,
+    #[serde(default = "default_stream_cache_max_tracks")]
+    pub stream_cache_max_tracks: usize,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            preferred_quality: AudioQuality::High,
-            download_quality: AudioQuality::Super,
+            // 默认音质统一设为标准音质（Low / 128k）
+            preferred_quality: AudioQuality::Low,
+            download_quality: AudioQuality::Low,
             fallback_policy: FallbackPolicy::SameSourceQualityFirst,
             prefer_local_playback: true,
             max_concurrent_downloads: 3,
@@ -410,6 +603,8 @@ impl Default for AppSettings {
             filename_template: "{artist} - {title}.{ext}".to_string(),
             write_sibling_lrc: false,
             stream_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
+            stream_cache_limit_mode: StreamCacheLimitMode::Bytes,
+            stream_cache_max_tracks: default_stream_cache_max_tracks(),
         }
     }
 }
@@ -442,6 +637,10 @@ pub enum WhaleEvent {
     },
 }
 
+fn default_plugin_priority() -> i32 {
+    100
+}
+
 /// Tombstone-aware sync records exchanged over LAN P2P or `.whalebkp` backups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPluginRecord {
@@ -452,6 +651,10 @@ pub struct SyncPluginRecord {
     pub code: String,
     pub enabled: bool,
     pub user_vars_json: String,
+    #[serde(default)]
+    pub meta_json: String,
+    #[serde(default = "default_plugin_priority")]
+    pub priority: i32,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
@@ -505,6 +708,7 @@ pub struct SyncSnapshot {
     pub schema_version: u32,
     pub generated_at_ms: i64,
     pub plugins: Vec<SyncPluginRecord>,
+    #[serde(default)]
     pub subscriptions: Vec<SyncSubscriptionRecord>,
     pub tracks: Vec<Track>,
     pub playlists: Vec<SyncPlaylistRecord>,

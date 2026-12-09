@@ -29,6 +29,9 @@ let package = Package(
             name: "WhaleMusic",
             dependencies: ["WhaleCoreBindings"],
             path: "Sources/WhaleMusic",
+            resources: [
+                .process("Resources")
+            ],
             linkerSettings: [
                 // Required by Rust reqwest/rustls/system-configuration/keyring/mDNS crates on macOS.
                 .linkedFramework("Security"),
@@ -37,7 +40,8 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("MediaPlayer"),
                 .linkedFramework("CoreImage"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("WebKit")
             ]
         ),
         // Unit & FFI roundtrip tests.

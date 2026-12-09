@@ -82,6 +82,10 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             let url = str_field(&val, "url")?;
             to_json(eng.install_plugin_from_url(&url).await.map_err(err_to_string)?)
         }
+        "importPluginsFromUrl" => {
+            let url = str_field(&val, "url")?;
+            to_json(eng.import_plugins_from_url(&url).await.map_err(err_to_string)?)
+        }
         "installPluginFromCode" => {
             let code = str_field(&val, "code")?;
             let src_url = opt_str_field(&val, "srcUrl");
@@ -110,24 +114,25 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             eng.set_plugin_user_vars(&id, vars).map_err(err_to_string)?;
             Ok("true".to_string())
         }
+        "reorderLxSources" => {
+            let ordered_ids: Vec<String> = val
+                .get("orderedIds")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            eng.reorder_lx_sources(ordered_ids).map_err(err_to_string)?;
+            Ok("true".to_string())
+        }
+        "restoreBuiltinPlugins" => {
+            // Brings back built-in platforms the user deleted (disabled ones stay disabled).
+            to_json(eng.restore_builtin_plugins().map_err(err_to_string)?)
+        }
         "removePlugin" => {
             let id = str_field(&val, "pluginId")?;
             eng.remove_plugin(&id).map_err(err_to_string)?;
             Ok("true".to_string())
-        }
-        "addSubscription" => {
-            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let url = str_field(&val, "url")?;
-            to_json(eng.add_subscription(name, &url).map_err(err_to_string)?)
-        }
-        "listSubscriptions" => to_json(eng.list_subscriptions().map_err(err_to_string)?),
-        "removeSubscription" => {
-            let id = str_field(&val, "subscriptionId")?;
-            eng.remove_subscription(&id).map_err(err_to_string)?;
-            Ok("true".to_string())
-        }
-        "syncSubscriptions" => {
-            to_json(eng.sync_subscriptions().await.map_err(err_to_string)?)
         }
         "debugPlugin" => {
             let id = str_field(&val, "pluginId")?;
@@ -160,6 +165,24 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             };
             to_json(eng.search(&id, &query, page, st).await.map_err(err_to_string)?)
         }
+        "searchAll" => {
+            // Unified search: the core merges + dedupes every enabled source.
+            let query = str_field(&val, "query")?;
+            let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let st_str = val.get("searchType").and_then(|v| v.as_str()).unwrap_or("music");
+            let preferred_source = opt_str_field(&val, "preferredSource");
+            let st = match st_str {
+                "artist" => SearchType::Artist,
+                "album" => SearchType::Album,
+                "sheet" => SearchType::Sheet,
+                _ => SearchType::Music,
+            };
+            to_json(
+                eng.search_all_with_sort(&query, page, st, preferred_source.as_deref())
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
         "getTopLists" => {
             let id = str_field(&val, "pluginId")?;
             to_json(eng.get_top_lists(&id).await.map_err(err_to_string)?)
@@ -188,12 +211,42 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
                     .map_err(err_to_string)?,
             )
         }
+        "aggregateHomeFeed" => {
+            // Cross-source home feed, deduped in the Rust core.
+            let track_limit = val.get("trackLimit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let sheet_limit = val.get("sheetLimit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+            to_json(
+                eng.aggregate_home_feed(track_limit, sheet_limit)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
         "getMusicSheetInfo" => {
             let id = str_field(&val, "pluginId")?;
             let extra = val.get("extraJson").and_then(|v| v.as_str()).unwrap_or("{}");
             let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             to_json(
                 eng.get_music_sheet_info(&id, extra, page)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
+        "getAlbumInfo" => {
+            let id = str_field(&val, "pluginId")?;
+            let extra = val.get("extraJson").and_then(|v| v.as_str()).unwrap_or("{}");
+            let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            to_json(
+                eng.get_album_info(&id, extra, page)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
+        "getArtistWorks" => {
+            let id = str_field(&val, "pluginId")?;
+            let extra = val.get("extraJson").and_then(|v| v.as_str()).unwrap_or("{}");
+            let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            to_json(
+                eng.get_artist_works(&id, extra, page)
                     .await
                     .map_err(err_to_string)?,
             )
@@ -212,12 +265,62 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
                 val.get("track").cloned().ok_or("missing track")?,
             )
             .map_err(|e| e.to_string())?;
-            let q = AudioQuality::from_str_lossy(
-                val.get("qualityPref")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("high"),
-            );
-            to_json(eng.resolve_playable(&track, q).await.map_err(err_to_string)?)
+            let quality_id = val
+                .get("qualityId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let quality_pref = val
+                .get("qualityPref")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let allow_cross = val
+                .get("allowCrossSource")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let resolved = if quality_id.is_some()
+                || quality_pref.is_none()
+                || quality_pref == Some("auto")
+            {
+                eng.resolve_playable_by_quality_id(&track, quality_id, allow_cross)
+                    .await
+            } else {
+                let q = AudioQuality::from_str_lossy(quality_pref.unwrap_or("high"));
+                if allow_cross {
+                    eng.resolve_playable(&track, q).await
+                } else {
+                    eng.resolve_playable_for_source(&track, q).await
+                }
+            };
+            to_json(resolved.map_err(err_to_string)?)
+        }
+        "getAvailableQualities" => {
+            let track: Track = serde_json::from_value(
+                val.get("track").cloned().ok_or("missing track")?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(
+                eng.get_available_qualities(&track)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
+        "reportPlaybackFailure" => {
+            let track_uid = str_field(&val, "trackUid")?;
+            let plugin_id = val
+                .get("pluginId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            eng.report_playback_failure(&track_uid, plugin_id);
+            Ok("true".to_string())
+        }
+        "findTrackSources" => {
+            let track: Track = serde_json::from_value(
+                val.get("track").cloned().ok_or("missing track")?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(eng.find_track_sources(&track).await.map_err(err_to_string)?)
         }
         "getLyric" => {
             let track: Track = serde_json::from_value(
@@ -232,6 +335,20 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             )
             .map_err(|e| e.to_string())?;
             to_json(eng.toggle_favorite(&track).map_err(err_to_string)?)
+        }
+        "addFavoritesBatch" => {
+            let tracks: Vec<Track> = serde_json::from_value(
+                val.get("tracks").cloned().ok_or("missing tracks")?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(eng.add_favorites_batch(&tracks).map_err(err_to_string)?)
+        }
+        "removeFavoritesBatch" => {
+            let uids: Vec<String> = serde_json::from_value(
+                val.get("trackUids").cloned().ok_or("missing trackUids")?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(eng.remove_favorites_batch(&uids).map_err(err_to_string)?)
         }
         "listFavorites" => to_json(eng.list_favorites().map_err(err_to_string)?),
         "recordPlayHistory" => {
@@ -263,6 +380,17 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
         "getPlaylistTracks" => {
             let pid = str_field(&val, "playlistId")?;
             to_json(eng.get_playlist_tracks(&pid).map_err(err_to_string)?)
+        }
+        "removeTracksFromPlaylist" => {
+            let pid = str_field(&val, "playlistId")?;
+            let uids: Vec<String> = serde_json::from_value(
+                val.get("trackUids").cloned().ok_or("missing trackUids")?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(
+                eng.remove_tracks_from_playlist(&pid, &uids)
+                    .map_err(err_to_string)?,
+            )
         }
         "deletePlaylist" => {
             let pid = str_field(&val, "playlistId")?;
@@ -308,6 +436,7 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
         }
         "listDownloads" => to_json(eng.list_downloads().map_err(err_to_string)?),
         "streamCacheSizeBytes" => to_json(eng.stream_cache_size_bytes()),
+        "streamCacheTrackCount" => to_json(eng.stream_cache_track_count()),
         "clearStreamCache" => {
             eng.clear_stream_cache().map_err(err_to_string)?;
             Ok("true".to_string())
@@ -343,6 +472,52 @@ pub async fn dispatch_async(op: &str, payload_json: &str) -> Result<String, Stri
             let pass = opt_str_field(&val, "passphrase");
             to_json(
                 eng.import_backup(&path, pass.as_deref())
+                    .map_err(err_to_string)?,
+            )
+        }
+        "restoreBuiltinLxSources" => {
+            to_json(eng.restore_builtin_lx_sources().map_err(err_to_string)?)
+        }
+        "updateBuiltinLxSources" => {
+            to_json(eng.update_builtin_lx_sources().await.map_err(err_to_string)?)
+        }
+        "getPlatformAccountInfo" => {
+            let pid = str_field(&val, "pluginId")?;
+            to_json(
+                eng.get_platform_account_info(&pid)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
+        "listPlatformAccountPlaylists" => {
+            let pid = str_field(&val, "pluginId")?;
+            to_json(
+                eng.list_platform_account_playlists(&pid)
+                    .await
+                    .map_err(err_to_string)?,
+            )
+        }
+        "syncCloudPlaylist" => {
+            let pid = str_field(&val, "pluginId")?;
+            let extra = val.get("extraJson").and_then(|v| v.as_str()).unwrap_or("{}");
+            let fallback_title = opt_str_field(&val, "fallbackTitle");
+            let fallback_cover = opt_str_field(&val, "fallbackCover");
+            to_json(
+                eng.sync_cloud_playlist(
+                    &pid,
+                    extra,
+                    fallback_title.as_deref(),
+                    fallback_cover.as_deref(),
+                )
+                .await
+                .map_err(err_to_string)?,
+            )
+        }
+        "syncAllPlatformPlaylists" => {
+            let pid = str_field(&val, "pluginId")?;
+            to_json(
+                eng.sync_all_platform_playlists(&pid)
+                    .await
                     .map_err(err_to_string)?,
             )
         }

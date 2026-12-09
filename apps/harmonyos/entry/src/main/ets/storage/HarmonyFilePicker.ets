@@ -1,13 +1,21 @@
-import { picker, fileIo } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DOMAIN = 0x0026;
+const AUDIO_EXTS: string[] = [
+  'mp3', 'flac', 'm4a', 'mp4', 'ogg', 'opus', 'wav', 'aac', 'alac', 'aiff', 'wma', 'ape'
+];
+
+export interface FolderStageResult {
+  localDir: string;
+  matchedCount: number;
+}
 
 /**
- * Wraps `@kit.CoreFileKit` (`AudioViewPicker`, `DocumentViewPicker`, and `fileIo`)
- * to bridge user-selected media, folders, plugin JS files, and `.whalebkp` archives
+ * Wraps `@kit.CoreFileKit` (`AudioViewPicker`, `DocumentViewPicker`, `fileUri`, and `fileIo`)
+ * to bridge user-selected media, phone folders, plugin JS files, and `.whalebkp` archives
  * into app-accessible sandbox paths for `whale_core`.
  */
 export class HarmonyFilePicker {
@@ -27,6 +35,148 @@ export class HarmonyFilePicker {
     return dir;
   }
 
+  private static hasSupportedAudioExt(filename: string): boolean {
+    const dot = filename.lastIndexOf('.');
+    if (dot < 0 || dot + 1 >= filename.length) {
+      return false;
+    }
+    const ext = filename.substring(dot + 1).toLowerCase();
+    return AUDIO_EXTS.indexOf(ext) !== -1;
+  }
+
+  private static inferAudioExtFromUri(uri: string): string {
+    try {
+      const f = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      try {
+        const buf = new ArrayBuffer(16);
+        const n = fileIo.readSync(f.fd, buf, { offset: 0, length: 16 });
+        if (n >= 4) {
+          const b = new Uint8Array(buf, 0, n);
+          if (b[0] === 0x66 && b[1] === 0x4C && b[2] === 0x61 && b[3] === 0x43) {
+            return '.flac';
+          }
+          if (b[0] === 0x4F && b[1] === 0x67 && b[2] === 0x67 && b[3] === 0x53) {
+            return '.ogg';
+          }
+          if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) {
+            return '.wav';
+          }
+          if (n >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+            return '.m4a';
+          }
+          if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
+            return '.mp3';
+          }
+        }
+      } finally {
+        fileIo.closeSync(f.fd);
+      }
+    } catch (_err) {
+      // Ignore header probe failures.
+    }
+    return '.mp3';
+  }
+
+  private static resolveAudioTargetName(uri: string, index: number): string {
+    let name = '';
+    try {
+      name = new fileUri.FileUri(uri).name;
+    } catch (_err) {
+      // Fall back to URI string parsing.
+    }
+    if (!name || name.trim().length === 0) {
+      name = HarmonyFilePicker.extractFileName(uri, `track_${Date.now()}_${index}`);
+    }
+    if (!HarmonyFilePicker.hasSupportedAudioExt(name)) {
+      name = `${name}${HarmonyFilePicker.inferAudioExtFromUri(uri)}`;
+    }
+    return name;
+  }
+
+  /**
+   * Opens system folder picker (`DocumentViewPicker` FOLDER mode), recursively discovers
+   * all audio files in the chosen phone directory, stages them into `<filesDir>/LocalMusic/`,
+   * and returns the sandbox directory for `whale_core.scanLocalDirectory`.
+   */
+  static async scanPhoneFolderAndStageAudio(
+    context: common.UIAbilityContext | undefined,
+    filesDir: string
+  ): Promise<FolderStageResult | null> {
+    if (context === undefined) {
+      throw new Error('应用上下文尚未就绪');
+    }
+    const docPicker = new picker.DocumentViewPicker(context);
+    const opts = new picker.DocumentSelectOptions();
+    opts.selectMode = picker.DocumentSelectMode.FOLDER;
+    opts.maxSelectNumber = 1;
+    const uris = await docPicker.select(opts);
+    if (uris.length === 0) {
+      return null;
+    }
+
+    const folderUri = uris[0];
+    let folderPath = folderUri;
+    try {
+      const converted = new fileUri.FileUri(folderUri).path;
+      if (converted && converted.length > 0) {
+        folderPath = converted;
+      }
+    } catch (_err) {
+      // Keep original URI if FileUri conversion is unsupported.
+    }
+
+    let entries: string[] = [];
+    try {
+      entries = fileIo.listFileSync(folderPath, { recursion: true });
+    } catch (_err) {
+      try {
+        entries = fileIo.listFileSync(folderUri, { recursion: true });
+        folderPath = folderUri;
+      } catch (_nested) {
+        entries = [];
+      }
+    }
+
+    // Also try flat listing if recursion failed on specific ROM storage providers.
+    if (entries.length === 0) {
+      try {
+        entries = fileIo.listFileSync(folderPath, { recursion: false });
+      } catch (_err) {
+        entries = [];
+      }
+    }
+
+    const localDir = HarmonyFilePicker.ensureSandboxDir(filesDir, 'LocalMusic');
+    let matchedCount = 0;
+
+    for (let i = 0; i < entries.length; i++) {
+      const rel = entries[i];
+      const relClean = rel.startsWith('/') ? rel.substring(1) : rel;
+      if (!HarmonyFilePicker.hasSupportedAudioExt(relClean)) {
+        continue;
+      }
+      const stagedName = relClean.replace(/[\/\\]+/g, '_');
+      const targetPath = `${localDir}/${stagedName}`;
+      const srcPath = folderPath.endsWith('/') ? `${folderPath}${relClean}` : `${folderPath}/${relClean}`;
+      const fallbackSrc = folderUri.endsWith('/') ? `${folderUri}${relClean}` : `${folderUri}/${relClean}`;
+
+      try {
+        HarmonyFilePicker.copyIfChanged(srcPath, targetPath);
+        matchedCount++;
+      } catch (_err) {
+        try {
+          HarmonyFilePicker.copyIfChanged(fallbackSrc, targetPath);
+          matchedCount++;
+        } catch (nestedErr) {
+          hilog.warn(DOMAIN, 'WhalePicker', 'Stage file skipped %{public}s: %{public}s', relClean, JSON.stringify(nestedErr));
+        }
+      }
+    }
+
+    const result: FolderStageResult = { localDir, matchedCount };
+    return result;
+  }
+
   /**
    * Lets the user pick audio clips via AudioViewPicker and imports copies into
    * `<filesDir>/LocalMusic/` so `whale_core.scanLocalDirectory` can index tags cleanly.
@@ -34,19 +184,51 @@ export class HarmonyFilePicker {
   static async pickAndStageAudioFiles(
     context: common.UIAbilityContext | undefined,
     filesDir: string
-  ): Promise<string> {
+  ): Promise<string | null> {
     if (context === undefined) {
-      throw new Error('UIAbilityContext not ready');
+      throw new Error('应用上下文尚未就绪');
     }
     const audioPicker = new picker.AudioViewPicker(context);
     const opts = new picker.AudioSelectOptions();
     opts.maxSelectNumber = 50;
     const uris = await audioPicker.select(opts);
+    if (uris.length === 0) {
+      return null;
+    }
     const localDir = HarmonyFilePicker.ensureSandboxDir(filesDir, 'LocalMusic');
 
     for (let i = 0; i < uris.length; i++) {
       const uri = uris[i];
-      const name = HarmonyFilePicker.extractFileName(uri, `track_${Date.now()}_${i}.mp3`);
+      const name = HarmonyFilePicker.resolveAudioTargetName(uri, i);
+      const targetPath = `${localDir}/${name}`;
+      HarmonyFilePicker.copyUriToPath(uri, targetPath);
+    }
+    return localDir;
+  }
+
+  /**
+   * Lets the user pick audio files from the system file manager (`DocumentViewPicker`)
+   * when tracks live in Download / QQMusic / CloudMusic directories outside media library.
+   */
+  static async pickDocumentAudioAndStage(
+    context: common.UIAbilityContext | undefined,
+    filesDir: string
+  ): Promise<string | null> {
+    if (context === undefined) {
+      throw new Error('应用上下文尚未就绪');
+    }
+    const docPicker = new picker.DocumentViewPicker(context);
+    const opts = new picker.DocumentSelectOptions();
+    opts.fileSuffixFilters = ['音频文件|.mp3,.flac,.m4a,.wav,.ogg,.opus,.aac,.wma'];
+    opts.maxSelectNumber = 50;
+    const uris = await docPicker.select(opts);
+    if (uris.length === 0) {
+      return null;
+    }
+    const localDir = HarmonyFilePicker.ensureSandboxDir(filesDir, 'LocalMusic');
+    for (let i = 0; i < uris.length; i++) {
+      const uri = uris[i];
+      const name = HarmonyFilePicker.resolveAudioTargetName(uri, i);
       const targetPath = `${localDir}/${name}`;
       HarmonyFilePicker.copyUriToPath(uri, targetPath);
     }
@@ -85,11 +267,11 @@ export class HarmonyFilePicker {
    */
   static async pickPluginJsCode(context: common.UIAbilityContext | undefined): Promise<string | null> {
     if (context === undefined) {
-      throw new Error('UIAbilityContext not ready');
+      throw new Error('应用上下文尚未就绪');
     }
     const docPicker = new picker.DocumentViewPicker(context);
     const opts = new picker.DocumentSelectOptions();
-    opts.fileSuffixFilters = ['MusicFree Plugin (.js)|.js'];
+    opts.fileSuffixFilters = ['落雪自定义音源 (.js)|.js'];
     opts.maxSelectNumber = 1;
     const uris = await docPicker.select(opts);
     if (uris.length === 0) {
@@ -108,7 +290,7 @@ export class HarmonyFilePicker {
     defaultFilename: string
   ): Promise<string | null> {
     if (context === undefined) {
-      throw new Error('UIAbilityContext not ready');
+      throw new Error('应用上下文尚未就绪');
     }
     const docPicker = new picker.DocumentViewPicker(context);
     const opts = new picker.DocumentSaveOptions();
@@ -124,7 +306,7 @@ export class HarmonyFilePicker {
   }
 
   /**
-   * Lets the user pick a `.whalebkp` file and stages it into `<filesDir>/import_temp.whalebkp`
+   * Lets the user pick a `.whalebkp` file and stages it into `<filesDir>/import_staging.whalebkp`
    * so `whale_core.importBackup` can read it with standard POSIX file I/O.
    */
   static async pickBackupToSandbox(
@@ -132,7 +314,7 @@ export class HarmonyFilePicker {
     filesDir: string
   ): Promise<string | null> {
     if (context === undefined) {
-      throw new Error('UIAbilityContext not ready');
+      throw new Error('应用上下文尚未就绪');
     }
     const docPicker = new picker.DocumentViewPicker(context);
     const opts = new picker.DocumentSelectOptions();
@@ -152,9 +334,46 @@ export class HarmonyFilePicker {
     const parts = clean.split('/');
     const last = parts[parts.length - 1];
     if (last && last.length > 0) {
-      return decodeURIComponent(last);
+      try {
+        return decodeURIComponent(last);
+      } catch (_err) {
+        return last;
+      }
     }
     return fallback;
+  }
+
+  private static copyIfChanged(srcUriOrPath: string, destPath: string): void {
+    const src = fileIo.openSync(srcUriOrPath, fileIo.OpenMode.READ_ONLY);
+    try {
+      const srcStat = fileIo.statSync(src.fd);
+      try {
+        if (fileIo.accessSync(destPath)) {
+          const dstStat = fileIo.statSync(destPath);
+          if (dstStat.size === srcStat.size && srcStat.size > 0) {
+            return;
+          }
+        }
+      } catch (_statErr) {
+        // Proceed with copy.
+      }
+      const dst = fileIo.openSync(
+        destPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.READ_WRITE
+      );
+      try {
+        const buf = new ArrayBuffer(65536);
+        let readLen = fileIo.readSync(src.fd, buf);
+        while (readLen > 0) {
+          fileIo.writeSync(dst.fd, buf, { length: readLen });
+          readLen = fileIo.readSync(src.fd, buf);
+        }
+      } finally {
+        fileIo.closeSync(dst.fd);
+      }
+    } finally {
+      fileIo.closeSync(src.fd);
+    }
   }
 
   private static copyUriToPath(srcUri: string, destPath: string): void {

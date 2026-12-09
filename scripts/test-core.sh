@@ -8,7 +8,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 cd "$REPO_ROOT"
 
-if [ ! -f "$REPO_ROOT/core/whale-plugin-runtime/shim/dist/musicfree-shim.js" ]; then
+if [ ! -f "$REPO_ROOT/core/whale-plugin-runtime/shim/dist/lx-shim.js" ]; then
   "$REPO_ROOT/scripts/build-shim.sh"
 fi
 

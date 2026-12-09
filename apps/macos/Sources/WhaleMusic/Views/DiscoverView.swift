@@ -1,34 +1,36 @@
 import SwiftUI
 import WhaleCoreBindings
 
-/// Displays plugin-driven Top Lists and Recommended Music Sheets with tag filtering and drill-down tracklists.
+/// Cross-source home page: every enabled source contributes its first chart's
+/// songs and first recommend-sheet page. `whale-core` merges and deduplicates
+/// them (songs by title + primary artist, sheets by title) so both shells show
+/// the same unified feed without a per-source picker.
 struct DiscoverView: View {
     @Bindable var appState: AppState
-    @State private var mode: DiscoverMode = .topLists
 
-    enum DiscoverMode: String, CaseIterable, Identifiable {
-        case topLists = "排行榜"
-        case recommendSheets = "推荐歌单"
-        var id: String { rawValue }
+    /// Changes whenever the enabled source set changes, triggering a refetch.
+    private var pluginSignature: String {
+        appState.enabledPlugins.map(\.id).joined(separator: ",")
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                headerControls
+                header
 
                 if appState.enabledPlugins.isEmpty {
                     emptyPluginsCard
-                } else if appState.isLoadingDiscover {
-                    ProgressView("正在加载发现内容…")
+                } else if appState.isLoadingHomeFeed
+                    && appState.homeFeedTracks.isEmpty
+                    && appState.homeFeedSheets.isEmpty {
+                    ProgressView("正在聚合全部音源…")
                         .frame(maxWidth: .infinity, minHeight: 260)
                 } else {
-                    switch mode {
-                    case .topLists:
-                        topListsSection
-                    case .recommendSheets:
-                        recommendSheetsSection
+                    if let error = appState.homeFeedError {
+                        errorCard(error)
                     }
+                    tracksSection
+                    sheetsSection
                 }
             }
             .padding(24)
@@ -36,48 +38,37 @@ struct DiscoverView: View {
         }
         .navigationTitle("发现")
         .task {
-            if appState.topListGroups.isEmpty && appState.recommendSheets.isEmpty && !appState.enabledPlugins.isEmpty {
-                await appState.loadDiscoverForPlugin(appState.selectedDiscoverPluginId)
-            }
+            await appState.loadHomeFeed()
         }
-        .sheet(item: $appState.openedSheetDetail) { sheet in
-            sheetDetailModal(sheet)
+        .onChange(of: pluginSignature) { _, _ in
+            Task { await appState.loadHomeFeed() }
         }
     }
 
-    private var headerControls: some View {
+    private var header: some View {
         HStack(spacing: 12) {
-            Picker("维度", selection: $mode) {
-                ForEach(DiscoverMode.allCases) { m in
-                    Text(m.rawValue).tag(m)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("全源聚合")
+                    .font(.title2.bold())
+                Text("已合并全部已启用音源，按歌名 + 主歌手自动去重")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .pickerStyle(.segmented)
-            .frame(width: 220)
 
             Spacer()
 
-            if !appState.enabledPlugins.isEmpty {
-                Picker("音源", selection: Binding(
-                    get: { appState.selectedDiscoverPluginId ?? appState.enabledPlugins.first?.id ?? "" },
-                    set: { newId in
-                        appState.selectedDiscoverPluginId = newId
-                        Task { await appState.loadDiscoverForPlugin(newId) }
-                    }
-                )) {
-                    ForEach(appState.enabledPlugins) { plugin in
-                        Text(plugin.name).tag(plugin.id)
-                    }
-                }
-                .frame(width: 190)
-
-                Button(action: {
-                    Task { await appState.loadDiscoverForPlugin(appState.selectedDiscoverPluginId) }
-                }) {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
+            if appState.isLoadingHomeFeed {
+                ProgressView()
+                    .controlSize(.small)
             }
+
+            Button {
+                Task { await appState.loadHomeFeed() }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .disabled(appState.enabledPlugins.isEmpty || appState.isLoadingHomeFeed)
         }
     }
 
@@ -85,9 +76,9 @@ struct DiscoverView: View {
         VStack(spacing: 16) {
             WhaleAppIconView(size: 64)
             ContentUnavailableView(
-                "尚未启用任何音源",
+                "尚未启用任何内置平台",
                 systemImage: "puzzlepiece.extension",
-                description: Text("WhaleMusic 为纯工具空壳，请前往「设置 › 音源中心」导入兼容 MusicFree 协议的 .js 音源或订阅链接。")
+                description: Text("请前往「设置 › 音源中心」恢复或启用内置平台，并可导入落雪 (LX Music) 自定义 .js 音源。")
             )
             Button("前往设置与音源") {
                 appState.openSettings(tab: .plugins)
@@ -99,116 +90,90 @@ struct DiscoverView: View {
         .whaleGlassCard()
     }
 
-    private var topListsSection: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if !appState.selectedTopListTracks.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(appState.selectedTopListTitle ?? "榜单详情")
-                            .font(.headline)
-                        Spacer()
-                        Button("播放全部") {
-                            if let first = appState.selectedTopListTracks.first {
-                                appState.playTrack(first, inList: appState.selectedTopListTracks)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+    private func errorCard(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(12)
+        .whaleGlassCard()
+    }
 
-                        Button("全部下载") {
-                            appState.enqueueDownload(tracks: appState.selectedTopListTracks)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+    private var tracksSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("热门歌曲")
+                    .font(.title3.bold())
 
-                        Button("返回榜单") {
-                            appState.selectedTopListTracks = []
-                            appState.selectedTopListTitle = nil
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                    }
+                Spacer()
 
-                    ForEach(Array(appState.selectedTopListTracks.enumerated()), id: \.element.uid) { idx, track in
-                        TrackRowView(track: track, index: idx, appState: appState) {
-                            appState.playTrack(track, inList: appState.selectedTopListTracks)
+                if !appState.homeFeedTracks.isEmpty {
+                    Button("播放全部") {
+                        if let first = appState.homeFeedTracks.first {
+                            appState.playTrack(first, inList: appState.homeFeedTracks)
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("全部下载") {
+                        appState.enqueueDownload(tracks: appState.homeFeedTracks)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .padding(16)
+            }
+
+            if appState.homeFeedTracks.isEmpty {
+                ContentUnavailableView(
+                    "暂无可聚合的榜单歌曲",
+                    systemImage: "chart.bar",
+                    description: Text("当前音源未提供排行榜（LX 自定义源仅支持搜索），或上游榜单暂时不可用。")
+                )
+                .padding(28)
+                .frame(maxWidth: .infinity)
                 .whaleGlassCard()
-            } else if appState.topListGroups.isEmpty {
-                ContentUnavailableView("该音源暂未提供排行榜", systemImage: "chart.bar")
-                    .padding(28)
-                    .frame(maxWidth: .infinity)
-                    .whaleGlassCard()
             } else {
-                ForEach(appState.topListGroups) { group in
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(group.title)
-                            .font(.title3.bold())
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 14)], spacing: 14) {
-                            ForEach(group.items) { item in
-                                Button(action: {
-                                    Task { await appState.loadTopListDetail(item: item) }
-                                }) {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        TrackArtworkView(urlString: item.coverUrl, size: 165, cornerRadius: WhaleRadius.innerControl)
-                                            .frame(maxWidth: .infinity)
-                                        Text(item.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .lineLimit(1)
-                                        if let desc = item.description, !desc.isEmpty {
-                                            Text(desc)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    .padding(12)
-                                    .whaleGlassCard(cornerRadius: WhaleRadius.windowCard, interactive: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
+                LazyVStack(spacing: 4) {
+                    ForEach(Array(appState.homeFeedTracks.enumerated()), id: \.element.uid) { idx, track in
+                        TrackRowView(track: track, index: idx, appState: appState) {
+                            appState.playTrack(track, inList: appState.homeFeedTracks)
                         }
                     }
                 }
+                .padding(12)
+                .whaleGlassCard()
             }
         }
     }
 
-    private var recommendSheetsSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if !appState.recommendTags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        tagChip(title: "全部", id: nil)
-                        ForEach(appState.recommendTags) { tag in
-                            tagChip(title: tag.title, id: tag.id)
-                        }
-                    }
-                }
-            }
+    private var sheetsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("推荐歌单")
+                .font(.title3.bold())
 
-            if appState.recommendSheets.isEmpty {
+            if appState.homeFeedSheets.isEmpty {
                 ContentUnavailableView("暂无推荐歌单", systemImage: "rectangle.stack.badge.play")
                     .padding(28)
                     .frame(maxWidth: .infinity)
                     .whaleGlassCard()
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 14)], spacing: 14) {
-                    ForEach(appState.recommendSheets) { sheet in
-                        Button(action: {
+                    ForEach(appState.homeFeedSheets) { sheet in
+                        Button {
                             Task { await appState.openMusicSheet(sheet) }
-                        }) {
+                        } label: {
                             VStack(alignment: .leading, spacing: 8) {
                                 TrackArtworkView(urlString: sheet.coverUrl, size: 165, cornerRadius: WhaleRadius.innerControl)
                                     .frame(maxWidth: .infinity)
                                 Text(sheet.title)
                                     .font(.subheadline.weight(.semibold))
                                     .lineLimit(1)
-                                Text(sheet.artist ?? sheet.pluginId)
+                                Text(sheet.artist ?? appState.pluginName(for: sheet.pluginId))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -221,69 +186,5 @@ struct DiscoverView: View {
                 }
             }
         }
-    }
-
-    private func tagChip(title: String, id: String?) -> some View {
-        let selected = appState.selectedTagId == id
-        return Button(title) {
-            Task { await appState.loadRecommendSheets(tagId: id) }
-        }
-        .buttonStyle(.plain)
-        .font(.caption.weight(selected ? .semibold : .regular))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(selected ? WhaleTheme.accentSoft : Color.primary.opacity(0.06), in: Capsule())
-        .foregroundStyle(selected ? WhaleTheme.accentColor : .primary)
-    }
-
-    private func sheetDetailModal(_ sheet: FfiMusicSheet) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 16) {
-                TrackArtworkView(urlString: sheet.coverUrl, size: 92, cornerRadius: WhaleRadius.innerControl)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(sheet.title)
-                        .font(.title2.bold())
-                    if let desc = sheet.description, !desc.isEmpty {
-                        Text(desc)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    HStack(spacing: 10) {
-                        Button("播放全部 (\(sheet.tracks.count))") {
-                            if let first = sheet.tracks.first {
-                                appState.playTrack(first, inList: sheet.tracks)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(sheet.tracks.isEmpty)
-
-                        Button("全部下载") {
-                            appState.enqueueDownload(tracks: sheet.tracks)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(sheet.tracks.isEmpty)
-                    }
-                }
-                Spacer()
-                Button("关闭") {
-                    appState.openedSheetDetail = nil
-                }
-            }
-
-            Divider()
-
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(Array(sheet.tracks.enumerated()), id: \.element.uid) { idx, track in
-                        TrackRowView(track: track, index: idx, appState: appState) {
-                            appState.playTrack(track, inList: sheet.tracks)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(20)
-        .frame(width: 680, height: 520)
     }
 }

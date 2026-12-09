@@ -15,6 +15,8 @@ final class AudioPlayerController {
     private var artworkFetchTask: Task<Void, Never>?
     private var cachedArtworkURL: String?
     private var cachedArtwork: MPMediaItemArtwork?
+    // Records target resume timestamp when switching quality tiers mid-track.
+    private var pendingSeekSeconds: Double?
 
     weak var appState: AppState?
 
@@ -41,8 +43,9 @@ final class AudioPlayerController {
         artworkFetchTask?.cancel()
     }
 
-    func play(source: FfiPlayableSource, track: FfiTrack) {
+    func play(source: FfiPlayableSource, track: FfiTrack, startAtSeconds: Double = 0) {
         cleanupCurrentItemObservers()
+        pendingSeekSeconds = startAtSeconds > 1.0 ? startAtSeconds : nil
 
         let asset: AVURLAsset
         if source.isLocal {
@@ -68,6 +71,10 @@ final class AudioPlayerController {
                     let duration = observedItem.duration.seconds
                     if duration.isFinite && duration > 0 {
                         self.appState?.updateDurationFromPlayer(duration)
+                    }
+                    if let seekTarget = self.pendingSeekSeconds {
+                        self.pendingSeekSeconds = nil
+                        self.seek(toSeconds: seekTarget)
                     }
                     self.updateNowPlayingInfo(track: track)
                 case .failed:
@@ -118,6 +125,7 @@ final class AudioPlayerController {
     }
 
     func stop() {
+        pendingSeekSeconds = nil
         cleanupCurrentItemObservers()
         player.replaceCurrentItem(with: nil)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil

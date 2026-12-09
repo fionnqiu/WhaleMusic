@@ -21,12 +21,14 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+aes = "0.8"
 aes-gcm = "0.10"
 argon2 = "0.5"
 axum = "0.7"
 base64 = "0.22"
 bytes = "1.7"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1.1"
 futures = "0.3"
 hex = "0.4"
 hkdf = "0.12"

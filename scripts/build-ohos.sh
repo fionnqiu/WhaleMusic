@@ -28,7 +28,7 @@ if [ ! -x "$OHOS_CLANG" ]; then
   exit 1
 fi
 
-if [ ! -f "$REPO_ROOT/core/whale-plugin-runtime/shim/dist/musicfree-shim.js" ]; then
+if [ ! -f "$REPO_ROOT/core/whale-plugin-runtime/shim/dist/lx-shim.js" ]; then
   "$REPO_ROOT/scripts/build-shim.sh"
 fi
 

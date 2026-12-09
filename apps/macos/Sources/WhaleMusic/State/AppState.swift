@@ -46,6 +46,9 @@ final class AppState {
     var queue: [FfiTrack] = []
     var currentIndex: Int?
     var currentSource: FfiPlayableSource?
+    // Dynamic fine-grained qualities declared by enabled sources for the current track's platform.
+    var availableQualities: [FfiQualityOption] = []
+    private var availableQualitiesTask: Task<Void, Never>?
     var isPlaying = false
     var isLoadingTrack = false
     var currentTimeSec: Double = 0
@@ -57,7 +60,11 @@ final class AppState {
     var showTranslation = true
     var activeLyricIndex: Int?
 
-    // MARK: - Manual Switch Alternatives
+    // MARK: - Playback Source Mode (Auto vs Manual)
+    var isAutoSourceSwitch = true
+    var manualSourcePlatformId: String?
+    var originalTrackBeforeManualSwitch: FfiTrack?
+    var matchedTrackSources: [FfiTrackSourceOption] = []
     var alternativeTracks: [FfiTrack] = []
     var isSearchingAlternatives = false
 
@@ -72,16 +79,31 @@ final class AppState {
     var openedSheetDetail: FfiMusicSheet?
     var isLoadingDiscover = false
 
+    // MARK: - Cross-Source Home Feed
+    var homeFeedTracks: [FfiTrack] = []
+    var homeFeedSheets: [FfiMusicSheet] = []
+    var isLoadingHomeFeed = false
+    var homeFeedError: String?
+
     // MARK: - Search State
     var searchQuery = ""
     var searchType: FfiSearchType = .music
-    /// `nil` triggers aggregate search across all enabled plugins.
-    var selectedSearchPluginId: String?
+    var searchSortSource: String? = nil
     var searchTracks: [FfiTrack] = []
     var searchArtists: [FfiArtistItem] = []
     var searchAlbums: [FfiAlbumItem] = []
     var searchSheets: [FfiMusicSheet] = []
     var isSearching = false
+    /// Last page loaded for the merged (deduplicated) result set.
+    var searchPage = 1
+    /// True while at least one source still has further pages.
+    var searchCanLoadMore = false
+    /// Human-readable merge summary, e.g. "已搜索 12 个音源 · 去重后 38 条".
+    var searchSummary = ""
+
+    var enabledBuiltinPlatforms: [FfiPluginMeta] {
+        enabledPlugins.filter { $0.sourceKind == "builtin_platform" }
+    }
 
     // MARK: - Library State
     var favorites: [FfiTrack] = []
@@ -100,7 +122,6 @@ final class AppState {
 
     // MARK: - Plugins & Console State
     var plugins: [FfiPluginMeta] = []
-    var subscriptions: [FfiSubscription] = []
     var pluginLogs: [FfiPluginLogEntry] = []
     var debugResult: FfiPluginDebugResult?
     var isDebuggingPlugin = false
@@ -173,6 +194,14 @@ final class AppState {
         plugins.filter(\.enabled)
     }
 
+    var builtinPlatforms: [FfiPluginMeta] {
+        plugins.filter { $0.sourceKind == "builtin_platform" }
+    }
+
+    var lxSources: [FfiPluginMeta] {
+        plugins.filter { $0.sourceKind != "builtin_platform" }
+    }
+
     var isCurrentTrackFavorite: Bool {
         guard let uid = currentTrack?.uid else { return false }
         return favoriteIds.contains(uid)
@@ -216,8 +245,8 @@ final class AppState {
         }
 
         self.settings = (try? engine.getSettings()) ?? FfiAppSettings(
-            preferredQuality: .high,
-            downloadQuality: .high,
+            preferredQuality: .low,
+            downloadQuality: .low,
             fallbackPolicy: .sameSourceQualityFirst,
             preferLocalPlayback: true,
             maxConcurrentDownloads: 3,
@@ -262,7 +291,6 @@ final class AppState {
 
     func refreshAllLocalData() {
         refreshPlugins()
-        refreshSubscriptions()
         refreshLibraryData()
         refreshDownloads()
         refreshSettingsAndCache()
@@ -321,8 +349,18 @@ final class AppState {
         }
     }
 
+    /// Resets per-track manual source lock whenever switching to another track.
+    private func resetSourceModeForNewTrack() {
+        isAutoSourceSwitch = true
+        manualSourcePlatformId = nil
+        originalTrackBeforeManualSwitch = nil
+        matchedTrackSources = []
+        alternativeTracks = []
+    }
+
     // MARK: - Playback & Queue
     func playTrack(_ track: FfiTrack, inList list: [FfiTrack]? = nil) {
+        resetSourceModeForNewTrack()
         if let list, !list.isEmpty {
             queue = list
             currentIndex = list.firstIndex(where: { $0.uid == track.uid }) ?? 0
@@ -334,15 +372,16 @@ final class AppState {
         }
 
         Task {
-            await loadAndPlayCurrentTrack(qualityOverride: nil)
+            await loadAndPlayCurrentTrack()
         }
     }
 
     func playAtQueueIndex(_ index: Int) {
         guard queue.indices.contains(index) else { return }
+        resetSourceModeForNewTrack()
         currentIndex = index
         Task {
-            await loadAndPlayCurrentTrack(qualityOverride: nil)
+            await loadAndPlayCurrentTrack()
         }
     }
 
@@ -373,7 +412,7 @@ final class AppState {
         }
         if wasCurrent {
             currentIndex = min(index, queue.count - 1)
-            Task { await loadAndPlayCurrentTrack(qualityOverride: nil) }
+            Task { await loadAndPlayCurrentTrack() }
         } else if let currentIndex, index < currentIndex {
             self.currentIndex = currentIndex - 1
         }
@@ -406,7 +445,7 @@ final class AppState {
 
     func resumePlayback() {
         if currentSource == nil, currentTrack != nil {
-            Task { await loadAndPlayCurrentTrack(qualityOverride: nil) }
+            Task { await loadAndPlayCurrentTrack() }
             return
         }
         audioPlayer.resume()
@@ -437,8 +476,9 @@ final class AppState {
                 currentIndex = candidate
             }
         }
+        resetSourceModeForNewTrack()
         Task {
-            await loadAndPlayCurrentTrack(qualityOverride: nil)
+            await loadAndPlayCurrentTrack()
         }
     }
 
@@ -451,8 +491,9 @@ final class AppState {
         let count = queue.count
         let prevIdx = ((currentIndex ?? 0) - 1 + count) % count
         currentIndex = prevIdx
+        resetSourceModeForNewTrack()
         Task {
-            await loadAndPlayCurrentTrack(qualityOverride: nil)
+            await loadAndPlayCurrentTrack()
         }
     }
 
@@ -467,25 +508,51 @@ final class AppState {
         showToast("循环模式：\(loopMode.title)")
     }
 
-    func switchPlaybackQuality(_ quality: FfiAudioQuality) {
-        settings.preferredQuality = quality
-        saveSettings()
-        guard currentTrack != nil else { return }
-        Task {
-            await loadAndPlayCurrentTrack(qualityOverride: quality)
+    /// 查询当前歌曲所属平台在已启用音源下支持的细粒度音质列表，用于动态渲染播控音质菜单。
+    func refreshAvailableQualities(for track: FfiTrack?) {
+        availableQualitiesTask?.cancel()
+        guard let track, track.pluginId != "local" else {
+            availableQualities = []
+            return
+        }
+        availableQualitiesTask = Task {
+            let fetched = (try? await engine.getAvailableQualities(track: track)) ?? []
+            guard !Task.isCancelled, currentTrack?.uid == track.uid else { return }
+            availableQualities = fetched
         }
     }
 
-    func loadAndPlayCurrentTrack(qualityOverride: FfiAudioQuality?) async {
+    /// 临时切换当前正在播放歌曲的音质档位（不写入全局默认设置），并保持原播放进度续播。
+    func switchPlaybackQuality(_ option: FfiQualityOption) {
+        guard currentTrack != nil else { return }
+        let resumeSec = currentTimeSec
+        Task {
+            await loadAndPlayCurrentTrack(
+                qualityIdOverride: option.id,
+                requestedQualityLabel: option.label,
+                resumeAtSeconds: resumeSec
+            )
+        }
+    }
+
+    func loadAndPlayCurrentTrack(
+        qualityIdOverride: String? = nil,
+        requestedQualityLabel: String? = nil,
+        resumeAtSeconds: Double = 0
+    ) async {
         guard let track = currentTrack else { return }
+        let isQualitySwitch = qualityIdOverride != nil
         isLoadingTrack = true
         playbackError = nil
-        currentTimeSec = 0
+        if resumeAtSeconds <= 1.0 {
+            currentTimeSec = 0
+        }
         durationSec = track.durationSec ?? 0
-        lyrics = nil
-        activeLyricIndex = nil
-
-        let targetQuality = qualityOverride ?? settings.preferredQuality
+        if !isQualitySwitch {
+            lyrics = nil
+            activeLyricIndex = nil
+            refreshAvailableQualities(for: track)
+        }
 
         do {
             let source: FfiPlayableSource
@@ -495,13 +562,22 @@ final class AppState {
                     isLocal: true,
                     headers: [:],
                     quality: .super,
+                    qualityId: "flac",
+                    qualityLabel: "本地文件",
                     mimeHint: nil,
                     resolvedPluginId: "local",
                     fallbackUsed: false,
                     expiresAtMs: nil
                 )
             } else {
-                source = try await engine.resolvePlayable(track: track, qualityPref: targetQuality)
+                // 常规播流按设置的 4 档「播放音质」解析并在缺失时自动降档；
+                // 单曲手动切换音质时传具体细粒度 qualityIdOverride（可高于全局默认），自动匹配对应音源。
+                let targetQualityId = qualityIdOverride ?? settings.preferredQuality.rawKey
+                source = try await engine.resolvePlayableAuto(
+                    track: track,
+                    qualityId: targetQualityId,
+                    allowCrossSource: isAutoSourceSwitch
+                )
             }
 
             // Guard against rapid track switching while the previous async resolve was in flight.
@@ -509,12 +585,22 @@ final class AppState {
 
             currentSource = source
             isPlaying = true
-            audioPlayer.play(source: source, track: track)
+            audioPlayer.play(source: source, track: track, startAtSeconds: resumeAtSeconds)
             try? engine.recordPlayHistory(track: track)
             refreshPlayHistory()
             refreshLyricsOverlays()
 
-            await fetchLyrics(for: track)
+            if let requestedId = qualityIdOverride {
+                if source.resolvedQualityId != requestedId {
+                    showToast("当前音源暂不支持「\(requestedQualityLabel ?? requestedId)」，已自动降级为「\(source.resolvedQualityLabel)」")
+                } else {
+                    showToast("已切换至「\(source.resolvedQualityLabel)」")
+                }
+            }
+
+            if !isQualitySwitch || lyrics == nil {
+                await fetchLyrics(for: track)
+            }
         } catch {
             if currentTrack?.uid == track.uid {
                 isPlaying = false
@@ -577,33 +663,99 @@ final class AppState {
         menuBarLyrics.updateDisplay()
     }
 
-    /// Searches all enabled plugins for alternate sources matching the currently playing track
-    /// so the user can manually override or recover from `FallbackExhausted`.
+    /// Probes every enabled built-in platform and keeps only platforms that
+    /// carry a matching copy of `track` (score >= 65) for manual source switching.
     func searchAlternativeSources(for track: FfiTrack) async {
         isSearchingAlternatives = true
+        matchedTrackSources = []
         alternativeTracks = []
-        let query = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespaces)
-        var collected: [FfiTrack] = []
-        for plugin in enabledPlugins where plugin.supportedSearchTypes.contains("music") || plugin.supportedSearchTypes.isEmpty {
-            if let res = try? await engine.search(pluginId: plugin.id, query: query, page: 1, searchType: .music) {
-                collected.append(contentsOf: res.tracks.prefix(5))
-            }
+        let probeTrack = originalTrackBeforeManualSwitch ?? track
+        do {
+            let options = try await engine.findTrackSources(track: probeTrack)
+            matchedTrackSources = options
+            alternativeTracks = options.map(\.track)
+        } catch {
+            errorBanner = "探测可用音源失败：\(describeError(error))"
         }
-        alternativeTracks = collected
         isSearchingAlternatives = false
     }
 
-    func switchToAlternativeTrack(_ alternative: FfiTrack) {
+    func selectAutoSourceSwitch() {
         showManualSwitchSheet = false
+        isAutoSourceSwitch = true
+        manualSourcePlatformId = nil
+        if let original = originalTrackBeforeManualSwitch,
+           let idx = currentIndex,
+           queue.indices.contains(idx) {
+            queue[idx] = original
+        }
+        originalTrackBeforeManualSwitch = nil
+        showToast("已开启自动换源")
+        Task { await loadAndPlayCurrentTrack() }
+    }
+
+    func selectManualSource(_ option: FfiTrackSourceOption) {
+        showManualSwitchSheet = false
+        if originalTrackBeforeManualSwitch == nil, let cur = currentTrack {
+            originalTrackBeforeManualSwitch = cur
+        }
+        isAutoSourceSwitch = false
+        manualSourcePlatformId = option.pluginId
+        if let idx = currentIndex, queue.indices.contains(idx) {
+            queue[idx] = option.track
+            showToast("已手动切换至：\(option.pluginName)")
+            Task { await loadAndPlayCurrentTrack() }
+        } else {
+            Task { await loadAndPlayCurrentTrack() }
+        }
+    }
+
+    func switchToAlternativeTrack(_ alternative: FfiTrack) {
+        if let matched = matchedTrackSources.first(where: { $0.track.uid == alternative.uid }) {
+            selectManualSource(matched)
+            return
+        }
+        showManualSwitchSheet = false
+        if originalTrackBeforeManualSwitch == nil, let cur = currentTrack {
+            originalTrackBeforeManualSwitch = cur
+        }
+        isAutoSourceSwitch = false
+        manualSourcePlatformId = alternative.pluginId
         if let idx = currentIndex, queue.indices.contains(idx) {
             queue[idx] = alternative
-            Task { await loadAndPlayCurrentTrack(qualityOverride: nil) }
+            Task { await loadAndPlayCurrentTrack() }
         } else {
             playTrack(alternative)
         }
     }
 
     // MARK: - Discover
+    /// Human-readable source name for badges; falls back to the plugin id.
+    func pluginName(for id: String) -> String {
+        enabledPlugins.first(where: { $0.id == id })?.name ?? id
+    }
+
+    /// Aggregates every enabled source into one deduplicated home feed.
+    /// Merging/deduplication lives in `whale-core` so both shells share it.
+    func loadHomeFeed() async {
+        guard !enabledPlugins.isEmpty else {
+            homeFeedTracks = []
+            homeFeedSheets = []
+            homeFeedError = nil
+            return
+        }
+        isLoadingHomeFeed = true
+        homeFeedError = nil
+        do {
+            let feed = try await engine.aggregateHomeFeed(trackLimit: 40, sheetLimit: 30)
+            homeFeedTracks = feed.tracks
+            homeFeedSheets = feed.sheets
+        } catch {
+            homeFeedError = describeError(error)
+        }
+        isLoadingHomeFeed = false
+    }
+
     func loadDiscoverForPlugin(_ pluginId: String? = nil) async {
         let targetId = pluginId ?? selectedDiscoverPluginId ?? enabledPlugins.first?.id
         guard let targetId else {
@@ -666,46 +818,103 @@ final class AppState {
         }
     }
 
+    func openAlbum(_ album: FfiAlbumItem) async {
+        isLoadingDiscover = true
+        defer { isLoadingDiscover = false }
+        do {
+            openedSheetDetail = try await engine.getAlbumInfo(
+                pluginId: album.pluginId,
+                extraJson: album.extraJson,
+                page: 1
+            )
+        } catch {
+            errorBanner = "加载专辑详情失败：\(describeError(error))"
+        }
+    }
+
+    func openArtist(_ artist: FfiArtistItem) async {
+        isLoadingDiscover = true
+        defer { isLoadingDiscover = false }
+        do {
+            openedSheetDetail = try await engine.getArtistWorks(
+                pluginId: artist.pluginId,
+                extraJson: artist.extraJson,
+                page: 1
+            )
+        } catch {
+            errorBanner = "加载歌手详情失败：\(describeError(error))"
+        }
+    }
+
     // MARK: - Search
-    func performSearch() async {
+    /// Unified search across every enabled source. Merging and deduplication
+    /// happen in `whale-core` (`search_all_with_sort`), using the same rules as
+    /// the home feed, so both shells show identical results.
+    func performSearch(loadMore: Bool = false) async {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        isSearching = true
-        defer { isSearching = false }
-
-        searchTracks = []
-        searchArtists = []
-        searchAlbums = []
-        searchSheets = []
-
-        let targets: [FfiPluginMeta]
-        if let specificId = selectedSearchPluginId {
-            targets = enabledPlugins.filter { $0.id == specificId }
-        } else {
-            targets = enabledPlugins.filter {
-                $0.supportedSearchTypes.isEmpty || $0.supportedSearchTypes.contains(searchType.rawKey)
-            }
-        }
-
-        guard !targets.isEmpty else {
-            errorBanner = "没有已启用且支持「\(searchType.displayName)」搜索的音源插件，请先在「设置 › 音源中心」导入并启用插件。"
+        guard !enabledPlugins.isEmpty else {
+            errorBanner = "没有已启用的音源插件，请先在「设置 › 音源中心」导入并启用插件。"
             return
         }
+        guard !(isSearching && loadMore) else { return }
 
+        // Snapshot the query/type/sort so a slower response cannot overwrite the
+        // results of a newer search when the user edits the query or sort mid-flight.
         let queryType = searchType
-        await withTaskGroup(of: FfiSearchResult?.self) { group in
-            for plugin in targets {
-                group.addTask { [engine] in
-                    try? await engine.search(pluginId: plugin.id, query: trimmed, page: 1, searchType: queryType)
+        let sortPref = searchSortSource
+        let targetPage = loadMore ? searchPage + 1 : 1
+
+        isSearching = true
+        if !loadMore {
+            searchTracks = []
+            searchArtists = []
+            searchAlbums = []
+            searchSheets = []
+            searchSummary = ""
+        }
+        defer { isSearching = false }
+
+        do {
+            let result = try await engine.searchAllSorted(
+                query: trimmed,
+                page: UInt32(targetPage),
+                searchType: queryType,
+                preferredSource: sortPref
+            )
+            guard queryType == searchType,
+                  sortPref == searchSortSource,
+                  trimmed == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                // The user moved on; drop this stale response.
+                return
+            }
+            if loadMore {
+                // Dedup by uid before appending in case sources overlap pages.
+                let known = Set(searchTracks.map(\.uid))
+                searchTracks += result.tracks.filter { !known.contains($0.uid) }
+                searchArtists += result.artists
+                searchAlbums += result.albums
+                searchSheets += result.sheets
+            } else {
+                searchTracks = result.tracks
+                searchArtists = result.artists
+                searchAlbums = result.albums
+                searchSheets = result.sheets
+            }
+            searchPage = targetPage
+            searchCanLoadMore = !result.isEnd
+            let total = searchTracks.count + searchArtists.count + searchAlbums.count + searchSheets.count
+            if result.sourcesSearched > 0 {
+                var summary = "已搜索 \(result.sourcesSearched) 个音源 · 去重后 \(total) 条"
+                if result.sourcesFailed > 0 {
+                    summary += " · \(result.sourcesFailed) 个音源超时或失败"
                 }
+                searchSummary = summary
+            } else {
+                searchSummary = "去重后 \(total) 条"
             }
-            for await result in group {
-                guard let result else { continue }
-                searchTracks.append(contentsOf: result.tracks)
-                searchArtists.append(contentsOf: result.artists)
-                searchAlbums.append(contentsOf: result.albums)
-                searchSheets.append(contentsOf: result.sheets)
-            }
+        } catch {
+            errorBanner = "搜索失败：\(describeError(error))"
         }
     }
 
@@ -732,7 +941,7 @@ final class AppState {
     }
 
     func refreshPlayHistory() {
-        playHistory = (try? engine.listPlayHistory(limit: 100)) ?? []
+        playHistory = (try? engine.listPlayHistory(limit: 500)) ?? []
     }
 
     func toggleFavorite(_ track: FfiTrack) {
@@ -876,16 +1085,13 @@ final class AppState {
         }
     }
 
-    // MARK: - Plugins & Subscriptions
+    // MARK: - Platforms & LX Custom Sources
     func refreshPlugins() {
         plugins = (try? engine.listPlugins()) ?? []
         if selectedDiscoverPluginId == nil || !enabledPlugins.contains(where: { $0.id == selectedDiscoverPluginId }) {
             selectedDiscoverPluginId = enabledPlugins.first?.id
         }
-    }
-
-    func refreshSubscriptions() {
-        subscriptions = (try? engine.listSubscriptions()) ?? []
+        refreshAvailableQualities(for: currentTrack)
     }
 
     func refreshLogs(pluginId: String? = nil) {
@@ -896,9 +1102,9 @@ final class AppState {
         do {
             let meta = try await engine.installPluginFromUrl(url: url)
             refreshPlugins()
-            showToast("已安装音源「\(meta.name)」v\(meta.version)")
+            showToast("已安装落雪音源「\(meta.name)」v\(meta.version)")
         } catch {
-            errorBanner = "安装音源失败：\(describeError(error))"
+            errorBanner = "安装落雪音源失败：\(describeError(error))"
         }
     }
 
@@ -906,9 +1112,9 @@ final class AppState {
         do {
             let meta = try await engine.installPluginFromCode(code: code, srcUrl: srcUrl)
             refreshPlugins()
-            showToast("已导入音源「\(meta.name)」v\(meta.version)")
+            showToast("已导入落雪音源「\(meta.name)」v\(meta.version)")
         } catch {
-            errorBanner = "导入音源代码失败：\(describeError(error))"
+            errorBanner = "导入落雪音源代码失败：\(describeError(error))"
         }
     }
 
@@ -917,7 +1123,16 @@ final class AppState {
             try engine.setPluginEnabled(pluginId: pluginId, enabled: enabled)
             refreshPlugins()
         } catch {
-            errorBanner = "切换插件状态失败：\(describeError(error))"
+            errorBanner = "切换音源状态失败：\(describeError(error))"
+        }
+    }
+
+    func reorderLxSources(orderedIds: [String]) {
+        do {
+            try engine.reorderLxSources(orderedIds: orderedIds)
+            refreshPlugins()
+        } catch {
+            errorBanner = "调整音源优先级失败：\(describeError(error))"
         }
     }
 
@@ -926,7 +1141,18 @@ final class AppState {
             try engine.removePlugin(pluginId: pluginId)
             refreshPlugins()
         } catch {
-            errorBanner = "卸载插件失败：\(describeError(error))"
+            errorBanner = "删除音源失败：\(describeError(error))"
+        }
+    }
+
+    /// Restores built-in platforms the user deleted. Disabled ones stay disabled.
+    func restoreBuiltinPlugins() {
+        do {
+            let restored = try engine.restoreBuiltinPlugins()
+            refreshPlugins()
+            showToast(restored.isEmpty ? "没有被删除的内置平台" : "已恢复 \(restored.count) 个内置平台")
+        } catch {
+            errorBanner = "恢复内置平台失败：\(describeError(error))"
         }
     }
 
@@ -934,39 +1160,9 @@ final class AppState {
         do {
             try engine.setPluginUserVars(pluginId: pluginId, vars: vars)
             refreshPlugins()
-            showToast("已保存插件变量配置")
+            showToast("已保存平台 Cookie 配置")
         } catch {
-            errorBanner = "保存插件变量失败：\(describeError(error))"
-        }
-    }
-
-    func addSubscription(name: String, url: String) {
-        do {
-            _ = try engine.addSubscription(name: name, url: url)
-            refreshSubscriptions()
-            showToast("已添加订阅「\(name)」")
-        } catch {
-            errorBanner = "添加订阅失败：\(describeError(error))"
-        }
-    }
-
-    func removeSubscription(_ id: String) {
-        do {
-            try engine.removeSubscription(subscriptionId: id)
-            refreshSubscriptions()
-        } catch {
-            errorBanner = "删除订阅失败：\(describeError(error))"
-        }
-    }
-
-    func syncSubscriptions() async {
-        do {
-            let updated = try await engine.syncSubscriptions()
-            refreshPlugins()
-            refreshSubscriptions()
-            showToast("订阅同步完成，共更新/确认 \(updated.count) 个音源")
-        } catch {
-            errorBanner = "同步订阅失败：\(describeError(error))"
+            errorBanner = "保存配置失败：\(describeError(error))"
         }
     }
 

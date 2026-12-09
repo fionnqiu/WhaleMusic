@@ -3118,6 +3118,7 @@ dependencies = [
 name = "whale-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "argon2",
  "axum",
@@ -3176,6 +3177,7 @@ name = "whale-plugin-runtime"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "reqwest",
  "rquickjs",
  "serde",

@@ -1,7 +1,9 @@
 import SwiftUI
 import WhaleCoreBindings
 
-/// Multi-source or single-plugin search view integrated globally across all macOS pages.
+/// Unified search view integrated globally across all macOS pages.
+/// Every enabled source is searched; results are merged and deduplicated in
+/// the Rust core, so there is no source picker.
 struct SearchView: View {
     @Bindable var appState: AppState
     var isGlobalOverlay: Bool = false
@@ -18,11 +20,33 @@ struct SearchView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if appState.isSearching {
-                        ProgressView("正在并发检索音源…")
+                    if appState.isSearching && appState.searchTracks.isEmpty
+                        && appState.searchArtists.isEmpty && appState.searchAlbums.isEmpty
+                        && appState.searchSheets.isEmpty {
+                        ProgressView("正在聚合搜索全部音源…")
                             .frame(maxWidth: .infinity, minHeight: 260)
                     } else {
                         resultsContent
+
+                        if appState.searchCanLoadMore {
+                            HStack {
+                                Spacer()
+                                if appState.isSearching {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("正在加载更多…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Button("加载更多") {
+                                        Task { await appState.performSearch(loadMore: true) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                Spacer()
+                            }
+                            .padding(.top, 6)
+                        }
                     }
                 }
                 .padding(24)
@@ -39,28 +63,6 @@ struct SearchView: View {
             if !isGlobalOverlay {
                 isSearchFocused = true
             }
-        }
-        .sheet(item: $appState.openedSheetDetail) { sheet in
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text(sheet.title).font(.title3.bold())
-                    Spacer()
-                    Button("播放全部") {
-                        if let first = sheet.tracks.first {
-                            appState.playTrack(first, inList: sheet.tracks)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button("关闭") { appState.openedSheetDetail = nil }
-                }
-                List(Array(sheet.tracks.enumerated()), id: \.element.uid) { idx, track in
-                    TrackRowView(track: track, index: idx, appState: appState) {
-                        appState.playTrack(track, inList: sheet.tracks)
-                    }
-                }
-            }
-            .padding(20)
-            .frame(width: 640, height: 480)
         }
     }
 
@@ -112,15 +114,28 @@ struct SearchView: View {
                     }
                 }
 
-                Spacer()
-
-                Picker("音源范围", selection: $appState.selectedSearchPluginId) {
-                    Text("全部已启用音源 (聚合)").tag(String?.none)
-                    ForEach(appState.enabledPlugins) { plugin in
-                        Text(plugin.name).tag(Optional(plugin.id))
+                Picker("排序", selection: $appState.searchSortSource) {
+                    Text("默认排序").tag(String?.none)
+                    ForEach(appState.enabledBuiltinPlatforms) { platform in
+                        Text("\(platform.name)优先").tag(String?.some(platform.id))
                     }
                 }
-                .frame(width: 220)
+                .pickerStyle(.menu)
+                .frame(width: 155)
+                .onChange(of: appState.searchSortSource) { _, _ in
+                    if !appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await appState.performSearch() }
+                    }
+                }
+
+                Spacer()
+
+                // Search aggregates every enabled source with optional priority ordering.
+                if !appState.searchSummary.isEmpty {
+                    Text(appState.searchSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 if isGlobalOverlay {
                     Button("搜索") {
@@ -164,18 +179,23 @@ struct SearchView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 14)], spacing: 14) {
                     ForEach(appState.searchArtists) { artist in
-                        VStack(spacing: 8) {
-                            TrackArtworkView(urlString: artist.avatarUrl, size: 110, cornerRadius: 55)
-                            Text(artist.name)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text("\(artist.pluginId)\(artist.worksNum.map { " · \($0) 作品" } ?? "")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        Button(action: {
+                            Task { await appState.openArtist(artist) }
+                        }) {
+                            VStack(spacing: 8) {
+                                TrackArtworkView(urlString: artist.avatarUrl, size: 110, cornerRadius: 55)
+                                Text(artist.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text("\(appState.pluginName(for: artist.pluginId))\(artist.worksNum.map { " · \($0) 作品" } ?? "")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity)
+                            .whaleGlassCard(interactive: true)
                         }
-                        .padding(14)
-                        .frame(maxWidth: .infinity)
-                        .whaleGlassCard()
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -186,18 +206,23 @@ struct SearchView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 14)], spacing: 14) {
                     ForEach(appState.searchAlbums) { album in
-                        VStack(alignment: .leading, spacing: 8) {
-                            TrackArtworkView(urlString: album.artworkUrl, size: 160, cornerRadius: WhaleRadius.innerControl)
-                            Text(album.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text("\(album.artist ?? "未知歌手") · \(album.date ?? album.pluginId)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        Button(action: {
+                            Task { await appState.openAlbum(album) }
+                        }) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                TrackArtworkView(urlString: album.artworkUrl, size: 160, cornerRadius: WhaleRadius.innerControl)
+                                Text(album.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text("\(album.artist ?? "未知歌手") · \(album.date ?? appState.pluginName(for: album.pluginId))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(12)
+                            .whaleGlassCard(interactive: true)
                         }
-                        .padding(12)
-                        .whaleGlassCard()
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -238,7 +263,7 @@ struct SearchView: View {
             description: Text(
                 appState.enabledPlugins.isEmpty
                     ? "请先在「设置 › 音源中心」安装并启用至少一个音源插件"
-                    : "支持单曲、歌手、专辑、歌单多音源聚合搜索"
+                    : "输入关键词后自动合并全部已启用音源的结果并去重"
             )
         )
         .padding(32)

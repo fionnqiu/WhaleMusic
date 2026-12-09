@@ -1,18 +1,22 @@
-import { common } from '@kit.AbilityKit';
+import { curves } from '@kit.ArkUI';
 import {
-  LocalTrack,
+  AudioQuality,
   Playlist,
   PluginMeta,
   Track,
   WhaleCoreBridge
 } from '../bridge/WhaleCoreBridge';
-import { ImmersiveLight } from '../theme/ImmersiveLight';
-import { WhaleStore } from '../state/WhaleStore';
-import { HarmonyFilePicker } from '../storage/HarmonyFilePicker';
+import { WhaleTheme } from '../theme/WhaleTheme';
+import { AppBreakpoint } from '../entryability/EntryAbility';
+import { PlaylistSortMode, WhaleStore } from '../state/WhaleStore';
 import { TrackRow } from '../components/TrackRow';
+import { ReactiveTrackRow, TrackListDataSource, TrackListEntry } from '../components/TrackListDataSource';
 import { SheetNavParam } from '../components/SheetDetailView';
+import { G2Artwork, G2Card, G2ClipBox } from '../components/G2Container';
+import { EmptyStateView } from '../components/EmptyStateView';
+import { MultiSelectBottomDock, MultiSelectTopPill } from '../components/MultiSelectBars';
 
-export type LibraryCategoryType = 'favorites' | 'playlists' | 'history' | 'local';
+export type LibraryCategoryType = 'favorites' | 'playlists' | 'history';
 
 export interface LibraryCategoryParam {
   category: LibraryCategoryType;
@@ -20,25 +24,440 @@ export interface LibraryCategoryParam {
 }
 
 /**
- * 「我的」二级详情容器页：承载「我喜欢的音乐」「自建与导入歌单」「最近播放」「本地音乐」四类曲库完整操作。
+ * 「我的」二级详情容器页（HarmonyOS 7 沉浸光感 + G2 连续圆角精修）：
+ * - 承载应用内「收藏」「自定义歌单」「最近播放」完整操作；
+ * - 顶部/底部留出 `HdsNavDestination` 安全内边距，曲目与歌单均收纳于雪域灰层级 `G2Card`。
  */
 @Component
 export struct LibraryCategoryView {
-  @Prop param: LibraryCategoryParam = { category: 'favorites', title: '我喜欢的音乐' };
+  @Prop param: LibraryCategoryParam = { category: 'favorites', title: '收藏' };
 
-  @StorageProp('wm_favorites') favorites: Track[] = [];
+  @StorageProp('wm_favorites') @Watch('onFavoritesChanged') favorites: Track[] = [];
   @StorageProp('wm_playlists') playlists: Playlist[] = [];
-  @StorageProp('wm_history') history: Track[] = [];
-  @StorageProp('wm_localTracks') localTracks: LocalTrack[] = [];
-  @StorageProp('wm_scanStatus') scanStatus: string = '';
-  @StorageProp('wm_currentTrack') currentTrack: Track | null = null;
+  @StorageProp('wm_history') @Watch('onHistoryChanged') history: Track[] = [];
+  @StorageProp('wm_currentTrack') @Watch('onCurrentTrackChanged') currentTrack: Track | null = null;
   @StorageProp('wm_plugins') plugins: PluginMeta[] = [];
   @StorageProp('wm_activePluginId') activePluginId: string = '';
+  @StorageProp('wm_exitSelectionTick') @Watch('onExitSelectionTick') exitSelectionTick: number = 0;
+  @StorageProp('wm_sheetFilterQuery') @Watch('onExternalFilterChanged') externalFilterQuery: string = '';
+  @StorageProp('isDarkMode') isDarkMode: boolean = false;
+  @StorageProp('breakpoint') breakpoint: AppBreakpoint = 'sm';
+  @StorageProp('topSafeVp') topSafeVp: number = 36;
+  @StorageProp('bottomSafeVp') bottomSafeVp: number = 24;
   @Consume('navPathStack') navPathStack: NavPathStack;
 
   @State private newPlaylistName: string = '';
   @State private importSheetUrl: string = '';
-  @State private statusMsg: string = '';
+  @State private selectionMode: boolean = false;
+  @State private selectedUids: string[] = [];
+  // 多选操作栏延迟浮起进度（0 = 收起在底部缩略态；1 = 放大上浮就位）
+  @State private multiSelectOverlayMounted: boolean = false;
+  @State private multiSelectBarP: number = 0;
+  @State private sortMode: PlaylistSortMode = 'default';
+  @State private filterQuery: string = '';
+  @State private visibleFavorites: Track[] = [];
+  private favDataSource: TrackListDataSource = new TrackListDataSource();
+  private favEntryByUid: Map<string, TrackListEntry> = new Map();
+  private histDataSource: TrackListDataSource = new TrackListDataSource();
+  private histEntryByUid: Map<string, TrackListEntry> = new Map();
+  private selectionRevealTimerId: number = -1;
+  private selectionUnmountTimerId: number = -1;
+
+  aboutToAppear(): void {
+    AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', false);
+    if (this.param.category === 'favorites') {
+      this.sortMode = WhaleStore.get().getPlaylistSortMode('favorites');
+      this.filterQuery = this.externalFilterQuery;
+      this.rebuildVisibleFavorites();
+    } else if (this.param.category === 'history') {
+      this.rebuildHistoryEntries();
+    }
+  }
+
+  onExternalFilterChanged(): void {
+    if (this.param.category !== 'favorites') {
+      return;
+    }
+    if (this.filterQuery !== this.externalFilterQuery) {
+      this.filterQuery = this.externalFilterQuery;
+      this.rebuildVisibleFavorites();
+    }
+  }
+
+  private computeVisibleFavorites(): Track[] {
+    const q = this.filterQuery.trim().toLowerCase();
+    const list = q.length > 0
+      ? this.favorites.filter((t: Track) =>
+          t.title.toLowerCase().includes(q)
+          || t.artist.toLowerCase().includes(q)
+          || (t.album ?? '').toLowerCase().includes(q)
+        )
+      : this.favorites.slice();
+    if (this.sortMode === 'title') {
+      list.sort((a: Track, b: Track) => a.title.localeCompare(b.title, 'zh-CN'));
+    } else if (this.sortMode === 'artist') {
+      list.sort((a: Track, b: Track) => a.artist.localeCompare(b.artist, 'zh-CN'));
+    } else if (this.sortMode === 'reverse') {
+      list.reverse();
+    }
+    return list;
+  }
+
+  private rebuildVisibleFavorites(): void {
+    const list = this.computeVisibleFavorites();
+    this.visibleFavorites = list;
+    const nextMap = new Map<string, TrackListEntry>();
+    const activeUid = this.currentTrack?.uid ?? '';
+    const picked = new Set<string>(this.selectedUids);
+    const entries: TrackListEntry[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const entry = new TrackListEntry(
+        t,
+        activeUid === t.uid,
+        this.selectionMode,
+        picked.has(t.uid),
+        i < list.length - 1
+      );
+      entries.push(entry);
+      nextMap.set(t.uid, entry);
+    }
+    this.favEntryByUid = nextMap;
+    this.favDataSource.replaceAll(entries);
+  }
+
+  private syncFavEntryStates(): void {
+    const activeUid = this.currentTrack?.uid ?? '';
+    const picked = new Set<string>(this.selectedUids);
+    this.favEntryByUid.forEach((entry: TrackListEntry, uid: string) => {
+      entry.isActive = activeUid === uid;
+      entry.selectionMode = this.selectionMode;
+      entry.isSelected = picked.has(uid);
+    });
+  }
+
+  onFavoritesChanged(): void {
+    if (this.param.category === 'favorites') {
+      this.rebuildVisibleFavorites();
+    }
+  }
+
+  onCurrentTrackChanged(): void {
+    if (this.param.category === 'favorites') {
+      this.syncFavEntryStates();
+    } else if (this.param.category === 'history') {
+      this.syncHistEntryStates();
+    }
+  }
+
+  onHistoryChanged(): void {
+    if (this.param.category === 'history') {
+      this.rebuildHistoryEntries();
+    }
+  }
+
+  private rebuildHistoryEntries(): void {
+    const list = this.history;
+    const nextMap = new Map<string, TrackListEntry>();
+    const activeUid = this.currentTrack?.uid ?? '';
+    const entries: TrackListEntry[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const entry = new TrackListEntry(t, activeUid === t.uid, false, false, i < list.length - 1);
+      entries.push(entry);
+      nextMap.set(t.uid, entry);
+    }
+    this.histEntryByUid = nextMap;
+    this.histDataSource.replaceAll(entries);
+  }
+
+  private syncHistEntryStates(): void {
+    const activeUid = this.currentTrack?.uid ?? '';
+    this.histEntryByUid.forEach((entry: TrackListEntry, uid: string) => {
+      entry.isActive = activeUid === uid;
+    });
+  }
+
+  private favoritesCoverUrl(): string {
+    for (let i = 0; i < this.favorites.length; i++) {
+      const art = (this.favorites[i].artwork_url ?? '').trim();
+      if (art.length > 0) {
+        return art;
+      }
+    }
+    return '';
+  }
+
+  aboutToDisappear(): void {
+    if (this.selectionRevealTimerId >= 0) {
+      clearTimeout(this.selectionRevealTimerId);
+      this.selectionRevealTimerId = -1;
+    }
+    if (this.selectionUnmountTimerId >= 0) {
+      clearTimeout(this.selectionUnmountTimerId);
+      this.selectionUnmountTimerId = -1;
+    }
+    AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', false);
+  }
+
+  onExitSelectionTick(): void {
+    if (this.selectionMode) {
+      this.exitSelectionMode();
+    }
+  }
+
+  private scheduleMultiSelectBarReveal(): void {
+    if (this.selectionUnmountTimerId >= 0) {
+      clearTimeout(this.selectionUnmountTimerId);
+      this.selectionUnmountTimerId = -1;
+    }
+    if (this.selectionRevealTimerId >= 0) {
+      clearTimeout(this.selectionRevealTimerId);
+      this.selectionRevealTimerId = -1;
+    }
+    this.selectionRevealTimerId = setTimeout(() => {
+      this.selectionRevealTimerId = -1;
+      if (!this.selectionMode) {
+        return;
+      }
+      if (!this.multiSelectOverlayMounted) {
+        this.multiSelectBarP = 0;
+        this.multiSelectOverlayMounted = true;
+      } else {
+        this.getUIContext().animateTo({ curve: curves.springMotion(0.46, 0.96) }, () => {
+          this.multiSelectBarP = 1;
+        });
+      }
+    }, 115);
+  }
+
+  private enterSelectionMode(track: Track): void {
+    if (!this.selectionMode) {
+      this.selectionMode = true;
+      this.selectedUids = [track.uid];
+      this.syncFavEntryStates();
+      AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', true);
+      this.scheduleMultiSelectBarReveal();
+    } else {
+      this.toggleTrackSelected(track.uid);
+    }
+  }
+
+  private startSelectionMode(): void {
+    if (this.favorites.length === 0) {
+      return;
+    }
+    this.selectionMode = true;
+    this.selectedUids = [];
+    this.syncFavEntryStates();
+    AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', true);
+    this.scheduleMultiSelectBarReveal();
+  }
+
+  private toggleTrackSelected(uid: string): void {
+    const idx = this.selectedUids.indexOf(uid);
+    if (idx === -1) {
+      this.selectedUids = this.selectedUids.concat([uid]);
+    } else {
+      this.selectedUids = this.selectedUids.filter((u: string) => u !== uid);
+    }
+    this.syncFavEntryStates();
+  }
+
+  private toggleSelectAll(): void {
+    const list = this.visibleFavorites;
+    if (list.length === 0) {
+      return;
+    }
+    if (this.selectedUids.length >= list.length) {
+      this.selectedUids = [];
+    } else {
+      this.selectedUids = list.map((t: Track) => t.uid);
+    }
+    this.syncFavEntryStates();
+  }
+
+  private exitSelectionMode(): void {
+    if (this.selectionRevealTimerId >= 0) {
+      clearTimeout(this.selectionRevealTimerId);
+      this.selectionRevealTimerId = -1;
+    }
+    this.selectionMode = false;
+    this.selectedUids = [];
+    this.syncFavEntryStates();
+    AppStorage.setOrCreate<boolean>('wm_sheetSelectionMode', false);
+    this.getUIContext().animateTo({ curve: curves.springMotion(0.34, 1.0) }, () => {
+      this.multiSelectBarP = 0;
+    });
+    if (this.selectionUnmountTimerId >= 0) {
+      clearTimeout(this.selectionUnmountTimerId);
+    }
+    this.selectionUnmountTimerId = setTimeout(() => {
+      this.selectionUnmountTimerId = -1;
+      if (!this.selectionMode) {
+        this.multiSelectOverlayMounted = false;
+      }
+    }, 340);
+  }
+
+  private selectedFavoriteTracks(): Track[] {
+    const picked = new Set<string>(this.selectedUids);
+    return this.favorites.filter((t: Track) => picked.has(t.uid));
+  }
+
+  private async batchAddFavoritesToPlaylist(pl: Playlist): Promise<void> {
+    const list = this.selectedFavoriteTracks();
+    if (list.length === 0) {
+      WhaleStore.get().showToast('请先选择歌曲');
+      return;
+    }
+    try {
+      await WhaleCoreBridge.addTracksToPlaylist(pl.id, list);
+      await WhaleStore.get().refreshPlaylists();
+      this.exitSelectionMode();
+      WhaleStore.get().showSuccess(`已将 ${list.length} 首歌曲添加到「${pl.name}」`);
+    } catch (err) {
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async batchDownloadFavorites(quality: AudioQuality, label: string): Promise<void> {
+    const list = this.selectedFavoriteTracks();
+    if (list.length === 0) {
+      WhaleStore.get().showToast('请先选择歌曲');
+      return;
+    }
+    try {
+      await WhaleCoreBridge.enqueueDownload(list, quality);
+      WhaleStore.get().refreshDownloads();
+      this.exitSelectionMode();
+      WhaleStore.get().showSuccess(`已将 ${list.length} 首歌曲（${label}）加入下载队列`);
+    } catch (err) {
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private trackListSidePadding(): number {
+    return Math.max(6, WhaleTheme.pageMargin(this.breakpoint) - 10);
+  }
+
+  private batchAddFavoritesToQueue(): void {
+    const list = this.selectedFavoriteTracks();
+    if (list.length === 0) {
+      WhaleStore.get().showToast('请先选择歌曲');
+      return;
+    }
+    this.exitSelectionMode();
+    const added = WhaleStore.get().addTracksToQueue(list);
+    WhaleStore.get().showSuccess(
+      added > 0 ? `已将 ${added} 首歌曲添加到播放列表` : '所选歌曲均已在播放列表中'
+    );
+  }
+
+  private batchUnfavoriteSelected(): void {
+    const list = this.selectedFavoriteTracks();
+    if (list.length === 0) {
+      WhaleStore.get().showToast('请先选择歌曲');
+      return;
+    }
+    const uids = list.map((t: Track) => t.uid);
+    this.exitSelectionMode();
+    const removed = WhaleStore.get().removeFavoritesInBackground(uids);
+    WhaleStore.get().showSuccess(`已从「收藏」移除 ${removed} 首歌曲`);
+  }
+
+  /** 仅展示用户自定义歌单（排除历史遗留的云端同步副本）。 */
+  private customPlaylists(): Playlist[] {
+    return this.playlists.filter((p: Playlist) => !(p.source_url ?? '').startsWith('cloud:'));
+  }
+
+  private applyFavoritesSortMode(mode: PlaylistSortMode): void {
+    this.sortMode = mode;
+    WhaleStore.get().setPlaylistSortMode('favorites', mode);
+    this.rebuildVisibleFavorites();
+  }
+
+  @Builder
+  FavoritesSortMenu() {
+    Menu() {
+      MenuItem({ content: '默认顺序' })
+        .selected(this.sortMode === 'default')
+        .onClick(() => {
+          this.applyFavoritesSortMode('default');
+        })
+      MenuItem({ content: '按歌名排序' })
+        .selected(this.sortMode === 'title')
+        .onClick(() => {
+          this.applyFavoritesSortMode('title');
+        })
+      MenuItem({ content: '按歌手排序' })
+        .selected(this.sortMode === 'artist')
+        .onClick(() => {
+          this.applyFavoritesSortMode('artist');
+        })
+      MenuItem({ content: '倒序排列' })
+        .selected(this.sortMode === 'reverse')
+        .onClick(() => {
+          this.applyFavoritesSortMode('reverse');
+        })
+    }
+  }
+
+  @Builder
+  FavoritesSavePlaylistMenu() {
+    Menu() {
+      if (this.customPlaylists().length === 0) {
+        MenuItem({ content: '暂无自建歌单，请先在「我的」中新建' })
+          .enabled(false)
+      } else {
+        ForEach(this.customPlaylists(), (pl: Playlist) => {
+          MenuItem({ content: pl.name })
+            .onClick(async () => {
+              if (this.favorites.length === 0) {
+                return;
+              }
+              try {
+                await WhaleCoreBridge.addTracksToPlaylist(pl.id, this.favorites);
+                await WhaleStore.get().refreshPlaylists();
+                WhaleStore.get().showSuccess(`已将 ${this.favorites.length} 首歌曲存入「${pl.name}」`);
+              } catch (err) {
+                WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+              }
+            })
+        }, (pl: Playlist) => pl.id)
+      }
+    }
+  }
+
+  @Builder
+  FavoritesDownloadAllMenu() {
+    Menu() {
+      MenuItem({ content: '无损' })
+        .onClick(async () => {
+          await WhaleCoreBridge.enqueueDownload(this.favorites, 'super');
+          WhaleStore.get().refreshDownloads();
+          WhaleStore.get().showSuccess(`已将 ${this.favorites.length} 首歌曲（无损）加入下载队列`);
+        })
+      MenuItem({ content: '极高' })
+        .onClick(async () => {
+          await WhaleCoreBridge.enqueueDownload(this.favorites, 'high');
+          WhaleStore.get().refreshDownloads();
+          WhaleStore.get().showSuccess(`已将 ${this.favorites.length} 首歌曲（极高）加入下载队列`);
+        })
+      MenuItem({ content: '高品质' })
+        .onClick(async () => {
+          await WhaleCoreBridge.enqueueDownload(this.favorites, 'standard');
+          WhaleStore.get().refreshDownloads();
+          WhaleStore.get().showSuccess(`已将 ${this.favorites.length} 首歌曲（高品质）加入下载队列`);
+        })
+      MenuItem({ content: '标准' })
+        .onClick(async () => {
+          await WhaleCoreBridge.enqueueDownload(this.favorites, 'low');
+          WhaleStore.get().refreshDownloads();
+          WhaleStore.get().showSuccess(`已将 ${this.favorites.length} 首歌曲（标准）加入下载队列`);
+        })
+    }
+  }
 
   private async openPlaylist(pl: Playlist): Promise<void> {
     try {
@@ -60,369 +479,557 @@ export struct LibraryCategoryView {
       };
       this.navPathStack.pushPath({ name: 'SheetDetail', param: navParam });
     } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  private async handleImportAudio(): Promise<void> {
-    const ctx = AppStorage.get<common.UIAbilityContext>('abilityContext');
-    const filesDir = AppStorage.get<string>('filesDir') ?? '';
-    try {
-      const stagedDir = await HarmonyFilePicker.pickAndStageAudioFiles(ctx, filesDir);
-      const scanned = await WhaleCoreBridge.scanLocalDirectory(stagedDir);
-      await WhaleStore.get().refreshLocalTracks();
-      this.statusMsg = `已导入并扫描 ${scanned.length} 首本地歌曲`;
-    } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  private async handleRescanSandbox(): Promise<void> {
-    const filesDir = AppStorage.get<string>('filesDir') ?? '';
-    const localDir = HarmonyFilePicker.ensureSandboxDir(filesDir, 'LocalMusic');
-    try {
-      const scanned = await WhaleCoreBridge.scanLocalDirectory(localDir);
-      await WhaleStore.get().refreshLocalTracks();
-      this.statusMsg = `已重新扫描本地目录：共 ${scanned.length} 首`;
-    } catch (err) {
-      this.statusMsg = err instanceof Error ? err.message : String(err);
+      WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
     }
   }
 
   build() {
-    Column({ space: 8 }) {
-      if (this.statusMsg.length > 0) {
-        Text(this.statusMsg)
-          .fontSize(12)
-          .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-          .padding({ left: 16, right: 16, top: 6 })
-      }
-
-      if (this.param.category === 'favorites') {
-        List({ space: 4 }) {
-          if (this.favorites.length > 0) {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column() {
+        if (this.param.category === 'favorites') {
+          List({ space: WhaleTheme.GAP_CARD }) {
             ListItem() {
-              Row() {
-                Text(`共收藏 ${this.favorites.length} 首`)
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                Blank()
-                Button('播放全部')
-                  .height(32)
-                  .fontSize(12)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(() => {
-                    WhaleStore.get().playTrack(this.favorites[0], this.favorites);
+              Column().height(WhaleTheme.contentTopInset(this.topSafeVp))
+            }
+
+            // 1. 无外框歌单风格头部：左 104vp 封面 + 右标题，下方双全宽胶囊按钮
+            ListItem() {
+              Column({ space: 18 }) {
+                Row({ space: 16 }) {
+                  G2Artwork({
+                    imageUrl: this.favoritesCoverUrl(),
+                    fixedSize: this.breakpoint === 'sm' ? 104 : 124,
+                    radius: 14,
+                    placeholderIcon: $r('sys.symbol.heart_fill'),
+                    iconSize: 40,
+                    withShadow: true,
+                    placeholderBg: WhaleTheme.CARD_ROSE_SOFT,
+                    placeholderTint: WhaleTheme.ACCENT_ROSE
                   })
+
+                  Column({ space: 6 }) {
+                    Text('收藏')
+                      .fontSize(WhaleTheme.TITLE_S)
+                      .fontWeight(FontWeight.Bold)
+                      .lineHeight(26)
+                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                      .maxLines(2)
+
+                    Text('本地收藏歌单')
+                      .fontSize(WhaleTheme.BODY_S)
+                      .fontColor(WhaleTheme.TEXT_SECONDARY)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+
+                if (this.favorites.length > 0) {
+                  Row({ space: 12 }) {
+                    Column() {
+                      G2ClipBox({ radius: 22, boxWidth: '100%' }) {
+                        Button({ type: ButtonType.Normal, stateEffect: true }) {
+                          Row({ space: 6 }) {
+                            SymbolGlyph($r('sys.symbol.plus_square'))
+                              .fontSize(17)
+                              .fontColor([WhaleTheme.TEXT_PRIMARY])
+                            Text('存入歌单')
+                              .fontSize(WhaleTheme.BODY_M)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(WhaleTheme.TEXT_PRIMARY)
+                          }
+                        }
+                        .width('100%')
+                        .height(44)
+                        .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
+                        .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
+                        .borderRadius(22)
+                        .bindMenu(this.FavoritesSavePlaylistMenu(), {
+                          systemMaterial: WhaleTheme.createThickMaterial()
+                        })
+                      }
+                    }
+                    .layoutWeight(1)
+
+                    Column() {
+                      G2ClipBox({ radius: 22, boxWidth: '100%' }) {
+                        Button({ type: ButtonType.Normal, stateEffect: true }) {
+                          Row({ space: 6 }) {
+                            SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+                              .fontSize(17)
+                              .fontColor([WhaleTheme.TEXT_PRIMARY])
+                            Text('下载')
+                              .fontSize(WhaleTheme.BODY_M)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(WhaleTheme.TEXT_PRIMARY)
+                          }
+                        }
+                        .width('100%')
+                        .height(44)
+                        .backgroundColor(this.isDarkMode ? WhaleTheme.SURFACE_ELEVATED : WhaleTheme.SURFACE_CARD)
+                        .border({ width: 0.5, color: WhaleTheme.CARD_BORDER })
+                        .borderRadius(22)
+                        .bindMenu(this.FavoritesDownloadAllMenu(), {
+                          systemMaterial: WhaleTheme.createThickMaterial()
+                        })
+                      }
+                    }
+                    .layoutWeight(1)
+                  }
+                  .width('100%')
+                }
               }
               .width('100%')
-              .padding({ left: 6, right: 6, top: 6, bottom: 8 })
+              .padding({
+                left: WhaleTheme.pageMargin(this.breakpoint),
+                right: WhaleTheme.pageMargin(this.breakpoint),
+                top: 6,
+                bottom: 4
+              })
+            }
+
+            if (this.favorites.length > 0) {
+              // 2. 曲目操控栏：播放全部 N + 排序 + 多选
+              ListItem() {
+                Row() {
+                  Row({ space: 8 }) {
+                    SymbolGlyph($r('sys.symbol.play_circle_fill'))
+                      .fontSize(26)
+                      .fontColor([WhaleTheme.ACCENT_PRIMARY])
+                    Text(`播放全部 ${this.visibleFavorites.length}`)
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(WhaleTheme.TEXT_PRIMARY)
+                  }
+                  .padding({ top: 6, bottom: 6, right: 8 })
+                  .accessibilityText('播放全部')
+                  .onClick(() => {
+                    const list = this.visibleFavorites;
+                    if (list.length > 0) {
+                      WhaleStore.get().playTrack(list[0], list);
+                    }
+                  })
+
+                  Blank()
+
+                  Row({ space: 2 }) {
+                    Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                      SymbolGlyph($r('sys.symbol.sort'))
+                        .fontSize(20)
+                        .fontColor([this.sortMode !== 'default' ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY])
+                    }
+                    .width(38)
+                    .height(38)
+                    .accessibilityText('曲目排序')
+                    .bindMenu(this.FavoritesSortMenu(), {
+                      systemMaterial: WhaleTheme.createThickMaterial()
+                    })
+
+                    Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                      SymbolGlyph($r('sys.symbol.list_checkmark'))
+                        .fontSize(20)
+                        .fontColor([this.selectionMode ? WhaleTheme.ACCENT_PRIMARY : WhaleTheme.TEXT_SECONDARY])
+                    }
+                    .width(38)
+                    .height(38)
+                    .accessibilityText('批量多选')
+                    .onClick(() => {
+                      if (this.selectionMode) {
+                        this.exitSelectionMode();
+                      } else {
+                        this.startSelectionMode();
+                      }
+                    })
+                  }
+                }
+                .width('100%')
+                .padding({
+                  left: WhaleTheme.pageMargin(this.breakpoint),
+                  right: WhaleTheme.pageMargin(this.breakpoint),
+                  top: 2,
+                  bottom: 2
+                })
+              }
+
+              if (this.visibleFavorites.length === 0) {
+                ListItem() {
+                  Column() {
+                    G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 20 }) {
+                      EmptyStateView({
+                        icon: $r('sys.symbol.heart_fill'),
+                        title: '未找到匹配歌曲',
+                        subtitle: '尝试更换关键词，或点击取消显示全部收藏'
+                      })
+                    }
+                  }
+                  .width('100%')
+                  .padding({
+                    left: WhaleTheme.pageMargin(this.breakpoint),
+                    right: WhaleTheme.pageMargin(this.breakpoint)
+                  })
+                }
+              } else {
+                ListItemGroup({ space: 0 }) {
+                  LazyForEach(this.favDataSource, (entry: TrackListEntry) => {
+                    ListItem() {
+                      ReactiveTrackRow({
+                        entry: entry,
+                        onToggleSelect: () => {
+                          this.toggleTrackSelected(entry.track.uid);
+                        },
+                        onLongPress: () => {
+                          this.enterSelectionMode(entry.track);
+                        },
+                        onPlay: () => {
+                          WhaleStore.get().playTrack(entry.track, this.visibleFavorites);
+                        }
+                      })
+                    }
+                    .padding({
+                      left: this.trackListSidePadding(),
+                      right: this.trackListSidePadding()
+                    })
+                  }, (entry: TrackListEntry) => entry.track.uid)
+                }
+              }
+            } else {
+              ListItem() {
+                Column() {
+                  G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 20 }) {
+                    EmptyStateView({
+                      icon: $r('sys.symbol.heart_fill'),
+                      title: '暂无收藏歌曲',
+                      subtitle: '在歌曲列表或播放页点击红心即可收藏'
+                    })
+                  }
+                }
+                .width('100%')
+                .padding({
+                  left: WhaleTheme.pageMargin(this.breakpoint),
+                  right: WhaleTheme.pageMargin(this.breakpoint)
+                })
+              }
+            }
+
+            ListItem() {
+              Column().height(
+                this.selectionMode
+                  ? Math.max(WhaleTheme.GAP_MD, this.bottomSafeVp) + 96
+                  : WhaleTheme.contentBottomInset(this.bottomSafeVp)
+              )
+            }
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .cachedCount(6)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring)
+      } else if (this.param.category === 'playlists') {
+        List({ space: WhaleTheme.GAP_CARD }) {
+          ListItem() {
+            Column().height(WhaleTheme.contentTopInset(this.topSafeVp))
+          }
+
+          ListItem() {
+            G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 14 }) {
+              Column({ space: WhaleTheme.GAP_CARD }) {
+                Row({ space: 8 }) {
+                  Column() {
+                    G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
+                      TextInput({ text: this.newPlaylistName, placeholder: '输入新歌单名称' })
+                        .width('100%')
+                        .height(42)
+                        .borderRadius(WhaleTheme.RADIUS_MD)
+                        .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .placeholderColor(WhaleTheme.TEXT_MUTED)
+                        .onChange((val: string) => {
+                          this.newPlaylistName = val;
+                        })
+                    }
+                  }
+                  .layoutWeight(1)
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                    Button('新建')
+                      .height(42)
+                      .padding({ left: 18, right: 18 })
+                      .fontSize(WhaleTheme.BODY_M)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(WhaleTheme.ACCENT_PRIMARY)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(async () => {
+                        const name = this.newPlaylistName.trim();
+                        if (name.length === 0) {
+                          return;
+                        }
+                        try {
+                          await WhaleCoreBridge.createPlaylist(name);
+                          this.newPlaylistName = '';
+                          await WhaleStore.get().refreshPlaylists();
+                          WhaleStore.get().showSuccess(`已创建歌单「${name}」`);
+                        } catch (err) {
+                          WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                        }
+                      })
+                  }
+                }
+                .width('100%')
+
+                Row({ space: 8 }) {
+                  Column() {
+                    G2ClipBox({ radius: WhaleTheme.RADIUS_MD, boxWidth: '100%' }) {
+                      TextInput({ text: this.importSheetUrl, placeholder: '粘贴外部歌单链接或歌单 ID' })
+                        .width('100%')
+                        .height(42)
+                        .borderRadius(WhaleTheme.RADIUS_MD)
+                        .backgroundColor(WhaleTheme.SURFACE_INPUT)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .placeholderColor(WhaleTheme.TEXT_MUTED)
+                        .onChange((val: string) => {
+                          this.importSheetUrl = val;
+                        })
+                    }
+                  }
+                  .layoutWeight(1)
+                  G2ClipBox({ radius: WhaleTheme.RADIUS_LG }) {
+                    Button('导入')
+                      .height(42)
+                      .padding({ left: 18, right: 18 })
+                      .fontSize(WhaleTheme.BODY_M)
+                      .fontColor(WhaleTheme.ACCENT_PRIMARY)
+                      .backgroundColor(WhaleTheme.ACCENT_SOFT)
+                      .borderRadius(WhaleTheme.RADIUS_LG)
+                      .onClick(async () => {
+                        const targetPlugin = this.activePluginId.length > 0
+                          ? this.activePluginId
+                          : (this.plugins.find((p) => p.enabled)?.id ?? '');
+                        if (targetPlugin.length === 0 || this.importSheetUrl.trim().length === 0) {
+                          WhaleStore.get().showError('请先启用平台并填写歌单链接');
+                          return;
+                        }
+                        try {
+                          const pl = await WhaleCoreBridge.importMusicSheet(
+                            targetPlugin,
+                            this.importSheetUrl.trim()
+                          );
+                          this.importSheetUrl = '';
+                          await WhaleStore.get().refreshPlaylists();
+                          WhaleStore.get().showSuccess(`已导入歌单「${pl.title}」`);
+                        } catch (err) {
+                          WhaleStore.get().showError(err instanceof Error ? err.message : String(err));
+                        }
+                      })
+                  }
+                }
+                .width('100%')
+              }
+              .width('100%')
+            }
+          }
+
+          if (this.customPlaylists().length === 0) {
+            ListItem() {
+              G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 20 }) {
+                EmptyStateView({
+                  icon: $r('sys.symbol.music_note_list'),
+                  title: '暂无自定义歌单',
+                  subtitle: '可在上方新建歌单，或粘贴外部歌单链接一键导入'
+                })
+              }
             }
           } else {
-            ListItem() {
-              Text('还没有收藏歌曲，点击歌曲右侧心形图标即可加入「我喜欢」。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(20)
-            }
-          }
+            ForEach(this.customPlaylists(), (pl: Playlist) => {
+              ListItem() {
+                G2Card({
+                  radius: WhaleTheme.RADIUS_MD,
+                  cardPadding: 12,
+                  clickable: true,
+                  onCardClick: () => {
+                    this.openPlaylist(pl);
+                  }
+                }) {
+                  Row({ space: WhaleTheme.LIST_TRAILING_GAP }) {
+                    G2Artwork({
+                      imageUrl: pl.cover_url ?? '',
+                      fixedSize: 52,
+                      radius: WhaleTheme.RADIUS_SM,
+                      placeholderIcon: $r('sys.symbol.music_note_list'),
+                      iconSize: 22
+                    })
 
-          ForEach(this.favorites, (track: Track) => {
-            ListItem() {
-              TrackRow({
-                track: track,
-                isActive: this.currentTrack?.uid === track.uid,
-                onPlay: () => {
-                  WhaleStore.get().playTrack(track, this.favorites);
-                },
-                onNotify: (msg: string) => {
-                  this.statusMsg = msg;
-                }
-              })
-            }
-          }, (track: Track) => track.uid)
-
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 12, right: 12 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else if (this.param.category === 'playlists') {
-        List({ space: 10 }) {
-          ListItem() {
-            Column({ space: 10 }) {
-              Row({ space: 8 }) {
-                TextInput({ text: this.newPlaylistName, placeholder: '输入新歌单名称' })
-                  .layoutWeight(1)
-                  .height(38)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.newPlaylistName = val;
-                  })
-                Button('新建')
-                  .height(38)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(async () => {
-                    const name = this.newPlaylistName.trim();
-                    if (name.length === 0) {
-                      return;
+                    Column({ space: WhaleTheme.GAP_TEXT_V }) {
+                      Text(pl.name)
+                        .fontSize(WhaleTheme.BODY_M)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(WhaleTheme.TEXT_PRIMARY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(`共 ${pl.track_count} 首歌曲`)
+                        .fontSize(WhaleTheme.BODY_S)
+                        .fontColor(WhaleTheme.TEXT_SECONDARY)
                     }
-                    try {
-                      await WhaleCoreBridge.createPlaylist(name);
-                      this.newPlaylistName = '';
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                      SymbolGlyph($r('sys.symbol.trash'))
+                        .fontSize(17)
+                        .fontColor([WhaleTheme.TEXT_SECONDARY])
+                    }
+                    .width(WhaleTheme.TOUCH_MIN)
+                    .height(WhaleTheme.TOUCH_MIN)
+                    .accessibilityText('删除歌单')
+                    .onClick(async () => {
+                      await WhaleCoreBridge.deletePlaylist(pl.id);
                       await WhaleStore.get().refreshPlaylists();
-                      this.statusMsg = `已创建歌单「${name}」`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
+                      WhaleStore.get().showToast(`已删除歌单「${pl.name}」`);
+                    })
+                  }
+                  .width('100%')
+                }
               }
-
-              Row({ space: 8 }) {
-                TextInput({ text: this.importSheetUrl, placeholder: '粘贴外部歌单链接或歌单 ID' })
-                  .layoutWeight(1)
-                  .height(38)
-                  .backgroundColor(ImmersiveLight.SURFACE_INPUT)
-                  .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                  .placeholderColor(ImmersiveLight.TEXT_MUTED)
-                  .onChange((val: string) => {
-                    this.importSheetUrl = val;
-                  })
-                Button('导入')
-                  .height(38)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .onClick(async () => {
-                    const targetPlugin = this.activePluginId.length > 0
-                      ? this.activePluginId
-                      : (this.plugins.find((p) => p.enabled)?.id ?? '');
-                    if (targetPlugin.length === 0 || this.importSheetUrl.trim().length === 0) {
-                      this.statusMsg = '请先在设置中启用至少一个音源并填写歌单链接';
-                      return;
-                    }
-                    try {
-                      const pl = await WhaleCoreBridge.importMusicSheet(
-                        targetPlugin,
-                        this.importSheetUrl.trim()
-                      );
-                      this.importSheetUrl = '';
-                      await WhaleStore.get().refreshPlaylists();
-                      this.statusMsg = `已导入歌单「${pl.title}」`;
-                    } catch (err) {
-                      this.statusMsg = err instanceof Error ? err.message : String(err);
-                    }
-                  })
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
+            }, (pl: Playlist) => `${pl.id}_${pl.track_count}_${pl.cover_url ?? ''}`)
           }
 
-          ForEach(this.playlists, (pl: Playlist) => {
-            ListItem() {
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
-                Row({ space: 12 }) {
-                  if (pl.cover_url && pl.cover_url.length > 0) {
-                    Image(pl.cover_url)
-                      .width(50)
-                      .height(50)
-                      .borderRadius(10)
-                      .objectFit(ImageFit.Cover)
-                      .clip(true)
-                  } else {
-                    Column() {
-                      SymbolGlyph($r('sys.symbol.music_note_list'))
-                        .fontSize(22)
-                        .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                    }
-                    .width(50)
-                    .height(50)
-                    .justifyContent(FlexAlign.Center)
-                    .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                    .borderRadius(10)
-                  }
-                  Column({ space: 3 }) {
-                    Text(pl.name)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                    Text(`共 ${pl.track_count} 首歌曲`)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-
-                  Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-                    SymbolGlyph($r('sys.symbol.trash'))
-                      .fontSize(15)
-                      .fontColor([ImmersiveLight.TEXT_SECONDARY])
-                  }
-                  .width(34)
-                  .height(34)
-                  .onClick(async () => {
-                    await WhaleCoreBridge.deletePlaylist(pl.id);
-                    await WhaleStore.get().refreshPlaylists();
-                  })
-                }
-                .width('100%')
-              }
-              .width('100%')
-              .padding(12)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(14)
-              .onClick(() => {
-                this.openPlaylist(pl);
-              })
-            }
-          }, (pl: Playlist) => pl.id)
-
           ListItem() {
-            Column().height(150)
+            Column().height(WhaleTheme.contentBottomInset(this.bottomSafeVp))
           }
         }
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
-        .edgeEffect(EdgeEffect.Spring)
-      } else if (this.param.category === 'history') {
-        List({ space: 4 }) {
-          if (this.history.length === 0) {
-            ListItem() {
-              Text('暂无播放记录。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(20)
-            }
-          }
-          ForEach(this.history, (track: Track, idx: number) => {
-            ListItem() {
-              TrackRow({
-                track: track,
-                isActive: this.currentTrack?.uid === track.uid,
-                onPlay: () => {
-                  WhaleStore.get().playTrack(track, this.history);
-                }
-              })
-            }
-          }, (track: Track, idx: number) => `${track.uid}_${idx}`)
-
-          ListItem() {
-            Column().height(150)
-          }
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 12, right: 12 })
+        .padding({
+          left: WhaleTheme.pageMargin(this.breakpoint),
+          right: WhaleTheme.pageMargin(this.breakpoint)
+        })
+        .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
       } else {
-        List({ space: 10 }) {
+        List({ space: WhaleTheme.GAP_CARD }) {
           ListItem() {
-            Column({ space: 8 }) {
-              Row({ space: 10 }) {
-                Button('选择音频导入')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .onClick(() => {
-                    this.handleImportAudio();
-                  })
-                Button('重新扫描目录')
-                  .height(36)
-                  .layoutWeight(1)
-                  .fontColor(ImmersiveLight.ACCENT_PRIMARY)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .onClick(() => {
-                    this.handleRescanSandbox();
-                  })
-              }
-              if (this.scanStatus.length > 0) {
-                Text(this.scanStatus)
-                  .fontSize(12)
-                  .fontColor(ImmersiveLight.TEXT_SECONDARY)
-              }
-            }
-            .padding(14)
-            .backgroundColor(ImmersiveLight.SURFACE_CARD)
-            .borderRadius(ImmersiveLight.RADIUS_CARD)
+            Column().height(WhaleTheme.contentTopInset(this.topSafeVp))
           }
 
-          if (this.localTracks.length === 0) {
+          if (this.history.length === 0) {
             ListItem() {
-              Text('暂无已索引的本地音频文件，点击上方按钮从系统文件导入。')
-                .fontSize(13)
-                .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                .padding(16)
-            }
-          }
-
-          ForEach(this.localTracks, (local: LocalTrack) => {
-            ListItem() {
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
-                Row({ space: 12 }) {
-                  Column() {
-                    SymbolGlyph($r('sys.symbol.music_fill'))
-                      .fontSize(20)
-                      .fontColor([ImmersiveLight.ACCENT_PRIMARY])
-                  }
-                  .width(44)
-                  .height(44)
-                  .justifyContent(FlexAlign.Center)
-                  .backgroundColor(ImmersiveLight.ACCENT_SOFT)
-                  .borderRadius(8)
-
-                  Column({ space: 3 }) {
-                    Text(local.title)
-                      .fontSize(14)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(ImmersiveLight.TEXT_PRIMARY)
-                      .maxLines(1)
-                    Text(`${local.artist} · ${local.format.toUpperCase()} · ${ImmersiveLight.formatBytes(local.file_size)}`)
-                      .fontSize(12)
-                      .fontColor(ImmersiveLight.TEXT_SECONDARY)
-                      .maxLines(1)
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-
-                  Text(ImmersiveLight.formatDurationSec(local.duration_sec))
-                    .fontSize(12)
-                    .fontColor(ImmersiveLight.TEXT_MUTED)
+              Column() {
+                G2Card({ radius: WhaleTheme.RADIUS_MD, cardPadding: 20 }) {
+                  EmptyStateView({
+                    icon: $r('sys.symbol.clock'),
+                    title: '暂无播放记录',
+                    subtitle: '播放任意歌曲后将自动出现在这里'
+                  })
                 }
-                .width('100%')
               }
               .width('100%')
-              .padding(12)
-              .backgroundColor(ImmersiveLight.SURFACE_CARD)
-              .borderRadius(14)
-              .onClick(() => {
-                WhaleStore.get().playLocalTrack(local, this.localTracks);
+              .padding({
+                left: WhaleTheme.pageMargin(this.breakpoint),
+                right: WhaleTheme.pageMargin(this.breakpoint)
               })
             }
-          }, (local: LocalTrack) => local.id)
+          } else {
+            // 最近播放支持最多 500 条去重记录，采用 ListItemGroup + LazyForEach 虚拟化流畅渲染
+            ListItemGroup({ space: 0 }) {
+              LazyForEach(this.histDataSource, (entry: TrackListEntry) => {
+                ListItem() {
+                  ReactiveTrackRow({
+                    entry: entry,
+                    onPlay: () => {
+                      WhaleStore.get().playTrack(entry.track, this.history);
+                    }
+                  })
+                }
+                .padding({
+                  left: this.trackListSidePadding(),
+                  right: this.trackListSidePadding()
+                })
+              }, (entry: TrackListEntry) => entry.track.uid)
+            }
+          }
 
           ListItem() {
-            Column().height(150)
+            Column().height(WhaleTheme.contentBottomInset(this.bottomSafeVp))
           }
         }
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: 16, right: 16 })
+        .cachedCount(6)
+        .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
+      }
+      }
+      .width('100%')
+      .height('100%')
+
+      if (this.param.category === 'favorites' && this.multiSelectOverlayMounted) {
+        Column() {
+          MultiSelectTopPill({
+            selectedCount: this.selectedUids.length,
+            totalCount: this.visibleFavorites.length,
+            topSafeVp: this.topSafeVp,
+            breakpoint: this.breakpoint,
+            onExit: () => {
+              this.exitSelectionMode();
+            },
+            onToggleSelectAll: () => {
+              this.toggleSelectAll();
+            }
+          })
+            .opacity(Math.max(0, Math.min(1, this.multiSelectBarP * 1.15)))
+            .translate({ y: (1 - this.multiSelectBarP) * -22 })
+            .scale({
+              x: 0.92 + 0.08 * this.multiSelectBarP,
+              y: 0.92 + 0.08 * this.multiSelectBarP
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Start)
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
+
+        Column() {
+          MultiSelectBottomDock({
+            selectedCount: this.selectedUids.length,
+            isFavoritesPage: true,
+            isCustomPlaylist: false,
+            bottomSafeVp: this.bottomSafeVp,
+            breakpoint: this.breakpoint,
+            customPlaylists: this.customPlaylists(),
+            onBatchAddToQueue: () => {
+              this.batchAddFavoritesToQueue();
+            },
+            onBatchUnfavorite: () => {
+              this.batchUnfavoriteSelected();
+            },
+            onBatchAddToPlaylist: (pl: Playlist) => {
+              this.batchAddFavoritesToPlaylist(pl);
+            },
+            onBatchDownload: (quality: AudioQuality, label: string) => {
+              this.batchDownloadFavorites(quality, label);
+            }
+          })
+            .opacity(Math.max(0, Math.min(1, this.multiSelectBarP * 1.15)))
+            .translate({ y: (1 - this.multiSelectBarP) * 58 })
+            .scale({
+              x: 0.76 + 0.24 * this.multiSelectBarP,
+              y: 0.76 + 0.24 * this.multiSelectBarP
+            })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(this.selectionMode ? HitTestMode.Transparent : HitTestMode.None)
+        .onAppear(() => {
+          if (this.selectionMode && this.multiSelectBarP < 1) {
+            this.getUIContext().animateTo({ curve: curves.springMotion(0.46, 0.96) }, () => {
+              this.multiSelectBarP = 1;
+            });
+          }
+        })
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ImmersiveLight.PAGE_BG)
+    .backgroundColor(WhaleTheme.PAGE_BG)
   }
 }

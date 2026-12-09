@@ -1,24 +1,17 @@
 /**
- * MusicFree JS Compatibility Shim for QuickJS-NG (`rquickjs`).
+ * Pure LX Music Custom-Source Runtime Shim for QuickJS-NG (`rquickjs`).
  *
  * Why this bundle exists:
- * MusicFree community plugins expect Node/Browser-like globals (`Buffer`, `URL`,
- * `TextEncoder`, `atob`/`btoa`, `console`, `env`) and CommonJS `require(...)`
- * for `axios`, `cheerio`, `crypto-js`, `dayjs`, `he`, `qs`, and `big-integer`.
- * QuickJS provides raw ES2020+, so we pre-bundle pure-JS polyfills and delegate
- * network I/O (`axios`) to the Rust `reqwest` bridge (`__whale_http_request`).
+ * WhaleMusic's core runs strictly on the LX Music two-layer architecture
+ * (built-in Rust platform metadata providers + user-imported LX custom-source
+ * scripts). QuickJS provides raw ES2020+, so we pre-bundle pure-JS Buffer /
+ * TextEncoder / URL / CryptoJS / BigInt-RSA polyfills and delegate network I/O
+ * and zlib compression to the Rust host bridges.
  */
 import { Buffer as BufferPolyfill } from "buffer";
-import * as cheerio from "cheerio";
 import CryptoJS from "crypto-js";
-import dayjs from "dayjs";
-import he from "he";
-import qs from "qs";
-import bigInt from "big-integer";
 
 // --- Base64 & UTF-8 TextEncoder/TextDecoder globals ---
-const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
-
 if (typeof globalThis.Buffer === "undefined") {
   globalThis.Buffer = BufferPolyfill;
 }
@@ -160,317 +153,475 @@ function formatLogArg(arg) {
   try { return JSON.stringify(arg); } catch { return String(arg); }
 }
 
-const whaleConsole = {
-  log: (...args) => globalThis.__whale_log?.("info", args.map(formatLogArg).join(" ")),
-  info: (...args) => globalThis.__whale_log?.("info", args.map(formatLogArg).join(" ")),
-  warn: (...args) => globalThis.__whale_log?.("warn", args.map(formatLogArg).join(" ")),
-  error: (...args) => globalThis.__whale_log?.("error", args.map(formatLogArg).join(" ")),
-  debug: (...args) => globalThis.__whale_log?.("debug", args.map(formatLogArg).join(" ")),
-};
-globalThis.console = whaleConsole;
-
-// --- MusicFree `env` global ---
-globalThis.__whale_user_vars = globalThis.__whale_user_vars || {};
-const whaleEnv = {
-  getUserVariables() {
-    return { ...(globalThis.__whale_user_vars || {}) };
-  },
-};
-globalThis.env = whaleEnv;
-
-// --- Axios-compatible HTTP client backed by Rust `__whale_http_request` ---
-function createInterceptorManager() {
-  const handlers = [];
-  return {
-    handlers,
-    use(fulfilled, rejected) {
-      handlers.push({ fulfilled, rejected });
-      return handlers.length - 1;
-    },
-    eject(id) {
-      if (handlers[id]) handlers[id] = null;
-    },
-  };
+if (typeof globalThis.console === "undefined") {
+  globalThis.console = {};
 }
-
-function normalizeHeaders(headers = {}) {
-  const out = {};
-  if (!headers || typeof headers !== "object") return out;
-  for (const [k, v] of Object.entries(headers)) {
-    if (v !== undefined && v !== null) {
-      out[k] = String(v);
+for (const level of ["log", "info", "warn", "error", "debug"]) {
+  globalThis.console[level] = (...args) => {
+    const msg = args.map(formatLogArg).join(" ");
+    if (typeof globalThis.__whale_log === "function") {
+      globalThis.__whale_log(level, msg);
     }
-  }
-  return out;
+  };
 }
 
-function combineUrl(baseURL, url) {
-  if (!url) return baseURL || "";
-  if (/^https?:\/\//i.test(url)) return url;
-  if (!baseURL) return url;
-  return `${baseURL.replace(/\/+$/, "")}/${url.replace(/^\/+/, "")}`;
-}
+// --- Promise-based timers backed by the Rust host ---
+// QuickJS has no event loop timers, while LX sources use setTimeout for request
+// timeouts. `__whale_sleep` awaits Tokio's timer so calls stay cancellable.
+const whaleTimerSeq = { value: 0 };
+const whaleTimeouts = new Map();
 
-function appendParams(url, params, paramsSerializer) {
-  if (!params) return url;
-  let serialized = "";
-  if (typeof paramsSerializer === "function") {
-    serialized = paramsSerializer(params);
-  } else if (params instanceof globalThis.URLSearchParams) {
-    serialized = params.toString();
-  } else {
-    serialized = qs.stringify(params, { arrayFormat: "repeat" });
-  }
-  if (!serialized) return url;
-  return url.includes("?") ? `${url}&${serialized}` : `${url}?${serialized}`;
-}
-
-function createAxiosInstance(defaultConfig = {}) {
-  const instance = function axios(configOrUrl, maybeConfig) {
-    const cfg = typeof configOrUrl === "string"
-      ? { ...(maybeConfig || {}), url: configOrUrl }
-      : { ...(configOrUrl || {}) };
-    return instance.request(cfg);
-  };
-
-  instance.defaults = {
-    timeout: 15000,
-    headers: { common: {}, get: {}, post: {} },
-    ...defaultConfig,
-  };
-  instance.interceptors = {
-    request: createInterceptorManager(),
-    response: createInterceptorManager(),
-  };
-
-  instance.request = async function request(rawConfig = {}) {
-    const method = String(rawConfig.method || instance.defaults.method || "GET").toUpperCase();
-    const mergedHeaders = {
-      ...normalizeHeaders(instance.defaults.headers?.common),
-      ...normalizeHeaders(instance.defaults.headers?.[method.toLowerCase()]),
-      ...normalizeHeaders(instance.defaults.headers),
-      ...normalizeHeaders(rawConfig.headers),
-    };
-    // Remove nested axios default buckets if accidentally copied
-    delete mergedHeaders.common;
-    delete mergedHeaders.get;
-    delete mergedHeaders.post;
-    delete mergedHeaders.put;
-    delete mergedHeaders.delete;
-    delete mergedHeaders.head;
-
-    let config = {
-      ...instance.defaults,
-      ...rawConfig,
-      method,
-      headers: mergedHeaders,
-    };
-
-    for (const h of instance.interceptors.request.handlers) {
-      if (h && typeof h.fulfilled === "function") {
-        config = await h.fulfilled(config);
-      }
-    }
-
-    let finalUrl = combineUrl(config.baseURL, config.url);
-    finalUrl = appendParams(finalUrl, config.params, config.paramsSerializer);
-
-    let bodyText = null;
-    let bodyBase64 = null;
-
-    if (config.data !== undefined && config.data !== null) {
-      if (typeof config.data === "string") {
-        bodyText = config.data;
-      } else if (config.data instanceof globalThis.URLSearchParams) {
-        bodyText = config.data.toString();
-        if (!Object.keys(config.headers).some((k) => k.toLowerCase() === "content-type")) {
-          config.headers["Content-Type"] = "application/x-www-form-urlencoded";
-        }
-      } else if (BufferPolyfill.isBuffer(config.data)) {
-        bodyBase64 = config.data.toString("base64");
-      } else if (config.data instanceof ArrayBuffer || ArrayBuffer.isView(config.data)) {
-        const u8 = config.data instanceof ArrayBuffer
-          ? new Uint8Array(config.data)
-          : new Uint8Array(config.data.buffer, config.data.byteOffset, config.data.byteLength);
-        bodyBase64 = BufferPolyfill.from(u8).toString("base64");
-      } else if (typeof config.data === "object") {
-        const ctKey = Object.keys(config.headers).find((k) => k.toLowerCase() === "content-type");
-        if (ctKey && config.headers[ctKey].includes("application/x-www-form-urlencoded")) {
-          bodyText = qs.stringify(config.data);
-        } else {
-          bodyText = JSON.stringify(config.data);
-          if (!ctKey) config.headers["Content-Type"] = "application/json";
-        }
-      }
-    }
-
-    const responseType = (config.responseType || "json").toLowerCase();
-    const reqPayload = JSON.stringify({
-      method: config.method,
-      url: finalUrl,
-      headers: config.headers,
-      body: bodyText,
-      body_base64: bodyBase64,
-      timeout_ms: typeof config.timeout === "number" ? config.timeout : 15000,
-      response_type: responseType,
-    });
-
-    const rawResStr = await globalThis.__whale_http_request(reqPayload);
-    const rawRes = JSON.parse(rawResStr);
-
-    let data;
-    if (responseType === "arraybuffer") {
-      const buf = BufferPolyfill.from(rawRes.body_base64 || "", "base64");
-      data = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    } else if (responseType === "text") {
-      data = rawRes.body_text ?? "";
-    } else {
-      const txt = rawRes.body_text ?? "";
+if (typeof globalThis.setTimeout === "undefined") {
+  globalThis.setTimeout = function (handler, timeout, ...args) {
+    const id = ++whaleTimerSeq.value;
+    if (typeof handler !== "function") return id;
+    const delay = Math.max(0, Number(timeout) || 0);
+    const record = { cancelled: false };
+    whaleTimeouts.set(id, record);
+    globalThis.__whale_sleep(delay).then(() => {
+      whaleTimeouts.delete(id);
+      if (record.cancelled) return;
       try {
-        data = txt.length > 0 ? JSON.parse(txt) : null;
-      } catch {
-        data = txt;
+        handler(...args);
+      } catch (err) {
+        globalThis.__whale_log?.("error", `setTimeout callback failed: ${String(err)}`);
       }
+    });
+    return id;
+  };
+  globalThis.clearTimeout = function (id) {
+    const record = whaleTimeouts.get(id);
+    if (!record) return;
+    record.cancelled = true;
+    whaleTimeouts.delete(id);
+  };
+}
+
+// --- LX Music custom-source protocol host ---
+const LX_EVENT_NAMES = {
+  request: "request",
+  inited: "inited",
+  updateAlert: "updateAlert",
+};
+
+const LX_SIGNATURE_RE = /(?:globalThis|window|self)\s*\.\s*lx\b|\bEVENT_NAMES\b/;
+
+function parseLxScriptHeader(code) {
+  const text = String(code || "");
+  const pick = (tag) => {
+    const match = new RegExp(`@${tag}\\s+([^\\r\\n*]+)`).exec(text);
+    return match ? match[1].trim() : null;
+  };
+  return {
+    name: pick("name"),
+    description: pick("description"),
+    version: pick("version"),
+    author: pick("author"),
+    homepage: pick("homepage"),
+    rawScript: text,
+  };
+}
+
+function toBuffer(value, encoding) {
+  if (BufferPolyfill.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return BufferPolyfill.from(value);
+  if (value instanceof ArrayBuffer) return BufferPolyfill.from(new Uint8Array(value));
+  return BufferPolyfill.from(value == null ? "" : String(value), encoding || "utf8");
+}
+
+function toCryptoWordArray(value) {
+  if (value && value.words && typeof value.sigBytes === "number") return value;
+  if (BufferPolyfill.isBuffer(value)) return CryptoJS.enc.Hex.parse(value.toString("hex"));
+  if (value instanceof Uint8Array) return CryptoJS.enc.Hex.parse(BufferPolyfill.from(value).toString("hex"));
+  return CryptoJS.enc.Utf8.parse(String(value == null ? "" : value));
+}
+
+// --- ASN.1 DER RSA Public Key Parser + BigInt ModPow (RSA_NO_PADDING) ---
+function readDerNode(bytes, offset) {
+  if (offset >= bytes.length) throw new Error("Unexpected end of DER data");
+  const tag = bytes[offset];
+  let cursor = offset + 1;
+  if (cursor >= bytes.length) throw new Error("Unexpected end of DER length");
+  const firstLen = bytes[cursor++];
+  let length = 0;
+  if ((firstLen & 0x80) === 0) {
+    length = firstLen;
+  } else {
+    const numBytes = firstLen & 0x7f;
+    if (numBytes === 0 || cursor + numBytes > bytes.length) {
+      throw new Error("Unsupported indefinite or truncated DER length");
     }
+    for (let i = 0; i < numBytes; i++) {
+      length = (length << 8) | bytes[cursor++];
+    }
+  }
+  const end = cursor + length;
+  if (end > bytes.length) throw new Error("DER node exceeds input length");
+  return { tag, start: cursor, end, next: end };
+}
 
-    let response = {
-      data,
-      status: rawRes.status,
-      statusText: rawRes.status_text || "",
-      headers: rawRes.headers || {},
-      config,
-      request: { responseURL: rawRes.final_url || finalUrl },
-    };
+function parseDerChildren(bytes, start, end) {
+  const children = [];
+  let cursor = start;
+  while (cursor < end) {
+    const node = readDerNode(bytes, cursor);
+    children.push(node);
+    cursor = node.next;
+  }
+  return children;
+}
 
-    const validateStatus = typeof config.validateStatus === "function"
-      ? config.validateStatus
-      : (status) => status >= 200 && status < 300;
+function parseRsaPublicKeyPem(pemOrB64) {
+  const cleaned = String(pemOrB64 || "")
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  if (!cleaned) throw new Error("RSA public key is empty");
+  const der = BufferPolyfill.from(cleaned, "base64");
+  const root = readDerNode(der, 0);
+  if (root.tag !== 0x30) throw new Error("Invalid RSA DER root: expected SEQUENCE");
 
-    if (!validateStatus(response.status)) {
-      const err = new Error(`Request failed with status code ${response.status}`);
-      err.isAxiosError = true;
-      err.config = config;
-      err.response = response;
-      for (const h of instance.interceptors.response.handlers) {
-        if (h && typeof h.rejected === "function") {
-          return await h.rejected(err);
+  let keySeqChildren = parseDerChildren(der, root.start, root.end);
+  // SPKI (`BEGIN PUBLIC KEY`): SEQUENCE { SEQUENCE(AlgorithmIdentifier), BIT STRING(RSAPublicKey) }
+  if (
+    keySeqChildren.length === 2
+    && keySeqChildren[0].tag === 0x30
+    && keySeqChildren[1].tag === 0x03
+  ) {
+    const bitNode = keySeqChildren[1];
+    // Skip the leading unused-bits count byte inside BIT STRING.
+    const innerDer = der.subarray(bitNode.start + 1, bitNode.end);
+    const innerRoot = readDerNode(innerDer, 0);
+    if (innerRoot.tag !== 0x30) throw new Error("Invalid SPKI inner RSAPublicKey");
+    keySeqChildren = parseDerChildren(innerDer, innerRoot.start, innerRoot.end);
+    return extractModulusExponent(innerDer, keySeqChildren);
+  }
+
+  return extractModulusExponent(der, keySeqChildren);
+}
+
+function extractModulusExponent(bytes, children) {
+  if (children.length < 2 || children[0].tag !== 0x02 || children[1].tag !== 0x02) {
+    throw new Error("Invalid RSAPublicKey: expected modulus and exponent INTEGERs");
+  }
+  let nBytes = bytes.subarray(children[0].start, children[0].end);
+  while (nBytes.length > 1 && nBytes[0] === 0x00) {
+    nBytes = nBytes.subarray(1);
+  }
+  const eBytes = bytes.subarray(children[1].start, children[1].end);
+  const nHex = BufferPolyfill.from(nBytes).toString("hex") || "0";
+  const eHex = BufferPolyfill.from(eBytes).toString("hex") || "0";
+  return {
+    n: BigInt(`0x${nHex}`),
+    e: BigInt(`0x${eHex}`),
+    keySizeBytes: nBytes.length,
+  };
+}
+
+function modPow(base, exp, mod) {
+  if (mod === 1n) return 0n;
+  let result = 1n;
+  let b = base % mod;
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) {
+      result = (result * b) % mod;
+    }
+    e >>= 1n;
+    b = (b * b) % mod;
+  }
+  return result;
+}
+
+function createLxUtils() {
+  const buffer = {
+    from(value, encoding) {
+      return toBuffer(value, encoding);
+    },
+    bufToString(value, format) {
+      return toBuffer(value).toString(format || "utf8");
+    },
+  };
+
+  const crypto = {
+    md5(input) {
+      return CryptoJS.MD5(toCryptoWordArray(input)).toString();
+    },
+    aesEncrypt(data, mode, key, iv) {
+      const normalizedMode = String(mode || "aes-128-ecb").toLowerCase();
+      const isEcb = normalizedMode.includes("ecb");
+      const noPadding = normalizedMode.includes("nopadding");
+      const encrypted = CryptoJS.AES.encrypt(
+        toCryptoWordArray(data),
+        toCryptoWordArray(key),
+        {
+          iv: iv != null && !isEcb ? toCryptoWordArray(iv) : undefined,
+          mode: isEcb ? CryptoJS.mode.ECB : CryptoJS.mode.CBC,
+          padding: noPadding ? CryptoJS.pad.NoPadding : CryptoJS.pad.Pkcs7,
         }
+      );
+      return BufferPolyfill.from(encrypted.ciphertext.toString(CryptoJS.enc.Base64), "base64");
+    },
+    randomBytes(size) {
+      const len = Math.max(0, Number(size) || 0);
+      const buf = BufferPolyfill.allocUnsafe(len);
+      for (let i = 0; i < len; i += 1) {
+        buf[i] = Math.floor(Math.random() * 256);
       }
-      throw err;
-    }
-
-    for (const h of instance.interceptors.response.handlers) {
-      if (h && typeof h.fulfilled === "function") {
-        response = await h.fulfilled(response);
+      return buf;
+    },
+    // Matches Node `crypto.publicEncrypt({ key, padding: RSA_NO_PADDING }, buffer)`.
+    rsaEncrypt(data, pubKey) {
+      const buf = toBuffer(data);
+      const { n, e, keySizeBytes } = parseRsaPublicKeyPem(pubKey);
+      if (buf.length > keySizeBytes) {
+        throw new Error(`RSA input (${buf.length} bytes) exceeds key size (${keySizeBytes} bytes)`);
       }
-    }
-
-    return response;
+      const mHex = buf.toString("hex") || "0";
+      const m = BigInt(`0x${mHex}`);
+      const c = modPow(m, e, n);
+      const outHex = c.toString(16).padStart(keySizeBytes * 2, "0");
+      return BufferPolyfill.from(outHex, "hex");
+    },
   };
 
-  for (const m of ["get", "delete", "head", "options"]) {
-    instance[m] = (url, config = {}) => instance.request({ ...config, method: m.toUpperCase(), url });
-  }
-  for (const m of ["post", "put", "patch"]) {
-    instance[m] = (url, data, config = {}) => instance.request({ ...config, method: m.toUpperCase(), url, data });
-  }
-  instance.create = (cfg = {}) => createAxiosInstance(cfg);
-  instance.isAxiosError = (err) => Boolean(err && err.isAxiosError);
-  instance.default = instance;
+  const zlib = {
+    async inflate(data) {
+      const b64 = toBuffer(data).toString("base64");
+      const resB64 = await globalThis.__whale_zlib_inflate(b64);
+      return BufferPolyfill.from(resB64, "base64");
+    },
+    async deflate(data) {
+      const b64 = toBuffer(data).toString("base64");
+      const resB64 = await globalThis.__whale_zlib_deflate(b64);
+      return BufferPolyfill.from(resB64, "base64");
+    },
+  };
 
-  return instance;
+  return { buffer, crypto, zlib };
 }
 
-const axios = createAxiosInstance();
+function createLxRequest() {
+  return function lxRequest(url, options, callback) {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === "function") {
+      cb = opts;
+      opts = {};
+    }
+    opts = opts || {};
 
-// --- CommonJS require registry ---
-const MODULE_REGISTRY = {
-  axios,
-  cheerio,
-  "crypto-js": CryptoJS,
-  dayjs,
-  he,
-  qs,
-  "big-integer": bigInt,
-  buffer: { Buffer: BufferPolyfill },
-};
+    let cancelled = false;
+    const method = String(opts.method || "GET").toUpperCase();
+    const headers = {};
+    if (opts.headers && typeof opts.headers === "object") {
+      for (const key of Object.keys(opts.headers)) {
+        const value = opts.headers[key];
+        if (value !== undefined && value !== null) headers[key] = String(value);
+      }
+    }
 
-function whaleRequire(name) {
-  if (Object.prototype.hasOwnProperty.call(MODULE_REGISTRY, name)) {
-    return MODULE_REGISTRY[name];
-  }
-  const normalized = String(name).replace(/^node:/, "");
-  if (Object.prototype.hasOwnProperty.call(MODULE_REGISTRY, normalized)) {
-    return MODULE_REGISTRY[normalized];
-  }
-  throw new Error(`Unsupported CommonJS module in WhaleMusic sandbox: ${name}`);
+    let body = opts.body;
+    let bodyBase64 = null;
+    if (BufferPolyfill.isBuffer(body) || body instanceof Uint8Array) {
+      bodyBase64 = BufferPolyfill.from(body).toString("base64");
+      body = null;
+    } else if (opts.form && typeof opts.form === "object") {
+      body = new globalThis.URLSearchParams(opts.form).toString();
+      if (!headers["Content-Type"] && !headers["content-type"]) {
+        headers["Content-Type"] = "application/x-www-form-urlencoded";
+      }
+    }
+
+    const isBinary = Boolean(opts.binary || opts.responseType === "arraybuffer");
+    const payload = {
+      method,
+      url: String(url),
+      headers,
+      response_type: isBinary ? "arraybuffer" : "text",
+    };
+    if (opts.timeout) payload.timeout_ms = Number(opts.timeout) || undefined;
+    if (bodyBase64 !== null) {
+      payload.body_base64 = bodyBase64;
+    } else if (body !== undefined && body !== null) {
+      payload.body = typeof body === "string" ? body : JSON.stringify(body);
+    }
+
+    globalThis.__whale_http_request(JSON.stringify(payload))
+      .then((raw) => {
+        if (cancelled) return;
+        const resp = JSON.parse(raw);
+        let parsedBody;
+        if (isBinary && resp.body_base64 != null) {
+          parsedBody = BufferPolyfill.from(resp.body_base64, "base64");
+        } else {
+          const text = resp.body_text == null ? "" : resp.body_text;
+          const contentType = String((resp.headers && resp.headers["content-type"]) || "").toLowerCase();
+          parsedBody = text;
+          if (contentType.includes("json") || /^\s*[\[{]/.test(text)) {
+            try {
+              parsedBody = JSON.parse(text);
+            } catch {
+              parsedBody = text;
+            }
+          }
+        }
+        const result = {
+          statusCode: resp.status,
+          status: resp.status,
+          headers: resp.headers || {},
+          body: parsedBody,
+        };
+        if (typeof cb === "function") {
+          try {
+            cb(null, result, parsedBody);
+          } catch (err) {
+            globalThis.__whale_log?.("warn", `lx.request callback failed: ${String(err)}`);
+          }
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (typeof cb === "function") {
+          try {
+            cb(err, null, null);
+          } catch {
+            // A broken callback must not crash the host bridge.
+          }
+        }
+      });
+
+    return function cancelRequest() {
+      cancelled = true;
+    };
+  };
 }
 
-// --- Plugin loader & invocation harness ---
-globalThis.__whale_plugin = null;
+function createLxHost(rawCode) {
+  let resolveInited;
+  let rejectInited;
+  const initedPromise = new Promise((resolve, reject) => {
+    resolveInited = resolve;
+    rejectInited = reject;
+  });
+  const handlers = {};
+  let sources = null;
+  const header = parseLxScriptHeader(rawCode);
 
-globalThis.__whale_load_plugin = function (code, userVarsJson) {
+  const lx = {
+    version: "2.11.0",
+    env: "desktop",
+    currentScriptInfo: header,
+    EVENT_NAMES: LX_EVENT_NAMES,
+    on(eventName, handler) {
+      if (typeof handler !== "function") return;
+      const key = String(eventName);
+      (handlers[key] || (handlers[key] = [])).push(handler);
+    },
+    send(eventName, data) {
+      const evt = String(eventName);
+      if (evt === LX_EVENT_NAMES.updateAlert) {
+        const msg = (data && (data.log || data.updateUrl)) || JSON.stringify(data || {});
+        globalThis.__whale_log?.("info", `LX 音源更新提示: ${msg}`);
+        return;
+      }
+      if (evt !== LX_EVENT_NAMES.inited) return;
+      if (data && data.sources && typeof data.sources === "object") {
+        sources = data.sources;
+        resolveInited(data);
+      } else {
+        rejectInited(new Error("LX 音源初始化失败：inited 事件缺少 sources 声明"));
+      }
+    },
+    request: createLxRequest(),
+    utils: createLxUtils(),
+  };
+
+  return { lx, header, handlers, initedPromise, getSources: () => sources };
+}
+
+// --- Pure LX loader & invocation harness ---
+globalThis.__whale_lx_host = null;
+
+globalThis.__whale_load_lx = async function (code) {
+  const text = String(code || "");
+  if (!LX_SIGNATURE_RE.test(text)) {
+    throw new Error("仅支持落雪 (LX Music) 自定义音源脚本，不再支持 MusicFree 插件");
+  }
+
+  const host = createLxHost(text);
+  globalThis.lx = host.lx;
+  let initTimer = null;
   try {
-    globalThis.__whale_user_vars = userVarsJson ? JSON.parse(userVarsJson) : {};
-  } catch {
-    globalThis.__whale_user_vars = {};
+    // LX scripts execute with zero formal parameters so destructuring `env`
+    // or `version` from `globalThis.lx` never collides with function parameters.
+    new Function(text)();
+
+    const initTimeout = new Promise((_, reject) => {
+      initTimer = globalThis.setTimeout(
+        () => reject(new Error("LX 音源初始化超时：12 秒内未收到 inited 事件")),
+        12000
+      );
+    });
+    await Promise.race([host.initedPromise, initTimeout]);
+    globalThis.__whale_lx_host = host;
+    return true;
+  } finally {
+    if (initTimer !== null) globalThis.clearTimeout(initTimer);
+    delete globalThis.lx;
   }
-
-  const module = { exports: {} };
-  const exports = module.exports;
-  const fn = new Function("module", "exports", "require", "env", "console", "Buffer", code);
-  fn(module, exports, whaleRequire, whaleEnv, whaleConsole, BufferPolyfill);
-
-  const exported = module.exports && module.exports.__esModule && module.exports.default
-    ? module.exports.default
-    : module.exports;
-
-  if (!exported || typeof exported !== "object") {
-    throw new Error("MusicFree plugin must export an object");
-  }
-  globalThis.__whale_plugin = exported;
-  return true;
 };
 
-globalThis.__whale_get_meta = function () {
-  const p = globalThis.__whale_plugin;
-  if (!p) throw new Error("Plugin is not loaded");
-  const meta = {
-    platform: p.platform ? String(p.platform) : "",
-    version: p.version ? String(p.version) : "0.0.0",
-    author: p.author ? String(p.author) : null,
-    srcUrl: p.srcUrl ? String(p.srcUrl) : null,
-    primaryKey: Array.isArray(p.primaryKey) ? p.primaryKey.map(String) : [],
-    supportedSearchType: Array.isArray(p.supportedSearchType) ? p.supportedSearchType.map(String) : ["music"],
-    userVariables: Array.isArray(p.userVariables) ? p.userVariables : [],
-    hints: p.hints && typeof p.hints === "object" ? p.hints : null,
-    whaleExt: p.whaleExt && typeof p.whaleExt === "object" ? p.whaleExt : null,
-    capabilities: [
-      "search",
-      "getMediaSource",
-      "getLyric",
-      "getAlbumInfo",
-      "getMusicSheetInfo",
-      "getArtistWorks",
-      "importMusicSheet",
-      "importMusicItem",
-      "getTopLists",
-      "getTopListDetail",
-      "getRecommendSheetTags",
-      "getRecommendSheetsByTag",
-    ].filter((name) => typeof p[name] === "function"),
-  };
-  return JSON.stringify(meta);
+globalThis.__whale_get_lx_meta = function () {
+  const host = globalThis.__whale_lx_host;
+  if (!host) throw new Error("LX 音源尚未加载");
+  const rawSources = host.getSources() || {};
+  const cleanSources = {};
+  for (const key of Object.keys(rawSources)) {
+    const entry = rawSources[key];
+    if (!entry || typeof entry !== "object") continue;
+    cleanSources[key] = {
+      name: entry.name ? String(entry.name) : key,
+      type: entry.type ? String(entry.type) : "music",
+      actions: Array.isArray(entry.actions) ? entry.actions.map(String) : [],
+      qualitys: Array.isArray(entry.qualitys) ? entry.qualitys.map(String) : [],
+    };
+  }
+  const firstEntry = Object.values(cleanSources)[0];
+  const fallbackName = firstEntry ? firstEntry.name : "LX 音源";
+  return JSON.stringify({
+    name: (host.header.name && host.header.name.trim()) || fallbackName,
+    version: (host.header.version && host.header.version.replace(/^v/i, "")) || "0.0.0",
+    author: host.header.author || null,
+    description: host.header.description || null,
+    homepage: host.header.homepage || null,
+    sources: cleanSources,
+  });
 };
 
-globalThis.__whale_invoke = async function (method, argsJson) {
-  const p = globalThis.__whale_plugin;
-  if (!p) throw new Error("Plugin is not loaded");
-  const fn = p[method];
-  if (typeof fn !== "function") {
-    throw new Error(`Plugin does not implement method: ${method}`);
+globalThis.__whale_invoke_lx = async function (sourceKey, action, infoJson) {
+  const host = globalThis.__whale_lx_host;
+  if (!host) throw new Error("LX 音源尚未加载");
+  const list = host.handlers[LX_EVENT_NAMES.request] || [];
+  if (!list.length) {
+    throw new Error("LX 音源未注册 request 事件处理器");
   }
-  const args = argsJson ? JSON.parse(argsJson) : [];
-  const res = await fn.apply(p, args);
-  return JSON.stringify(res === undefined ? null : res);
+  const info = infoJson ? JSON.parse(infoJson) : {};
+  let lastError = null;
+  for (const handler of list) {
+    try {
+      const result = await handler({
+        source: String(sourceKey),
+        action: String(action),
+        info,
+      });
+      if (result !== undefined) {
+        return JSON.stringify(result === undefined ? null : result);
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (lastError) throw lastError;
+  return JSON.stringify(null);
 };

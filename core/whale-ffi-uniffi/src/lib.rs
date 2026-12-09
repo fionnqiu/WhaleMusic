@@ -4,8 +4,8 @@ use whale_core::{
     AlbumItem, AppSettings, ArtistItem, AudioQuality, BackupSummary, DownloadState, DownloadTask,
     EngineConfig, FallbackPolicy, LanSyncHostInfo, LanSyncResult, LocalTrack, LyricData, LyricLine,
     MusicSheet, PlayableSource, Playlist, PluginDebugResult, PluginLogEntry, PluginMeta,
-    RecommendTag, SearchResult, SearchType, Subscription, TopListGroup, TopListItem, Track,
-    UserVariableSpec, WhaleEngine, WhaleError, WhaleEvent,
+    QualityOption, RecommendTag, SearchResult, SearchType, TopListGroup, TopListItem, Track,
+    TrackSourceOption, UserVariableSpec, WhaleEngine, WhaleError, WhaleEvent,
 };
 
 uniffi::setup_scaffolding!();
@@ -277,6 +277,16 @@ pub struct FfiSearchResult {
     pub artists: Vec<FfiArtistItem>,
     pub albums: Vec<FfiAlbumItem>,
     pub sheets: Vec<FfiMusicSheet>,
+    /// Sources that answered successfully (aggregate search only; 0 for single-source).
+    pub sources_searched: u32,
+    /// Sources that errored or timed out during aggregate search.
+    pub sources_failed: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHomeFeed {
+    pub tracks: Vec<FfiTrack>,
+    pub sheets: Vec<FfiMusicSheet>,
 }
 
 impl From<SearchResult> for FfiSearchResult {
@@ -287,6 +297,29 @@ impl From<SearchResult> for FfiSearchResult {
             artists: r.artists.into_iter().map(Into::into).collect(),
             albums: r.albums.into_iter().map(Into::into).collect(),
             sheets: r.sheets.into_iter().map(Into::into).collect(),
+            sources_searched: r.sources_searched,
+            sources_failed: r.sources_failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTrackSourceOption {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub score: u8,
+    pub is_original: bool,
+    pub track: FfiTrack,
+}
+
+impl From<TrackSourceOption> for FfiTrackSourceOption {
+    fn from(o: TrackSourceOption) -> Self {
+        Self {
+            plugin_id: o.plugin_id,
+            plugin_name: o.plugin_name,
+            score: o.score,
+            is_original: o.is_original,
+            track: o.track.into(),
         }
     }
 }
@@ -371,6 +404,9 @@ pub struct FfiPluginMeta {
     pub author: Option<String>,
     pub src_url: Option<String>,
     pub enabled: bool,
+    pub source_kind: String,
+    pub lx_supported_platforms: Vec<String>,
+    pub priority: i32,
     pub supported_search_types: Vec<String>,
     pub capabilities: Vec<String>,
     pub user_variables: Vec<FfiUserVariableSpec>,
@@ -387,6 +423,9 @@ impl From<PluginMeta> for FfiPluginMeta {
             author: p.author,
             src_url: p.src_url,
             enabled: p.enabled,
+            source_kind: p.source_kind,
+            lx_supported_platforms: p.lx_supported_platforms,
+            priority: p.priority,
             supported_search_types: p.supported_search_types,
             capabilities: p.capabilities,
             user_variables: p.user_variables.into_iter().map(Into::into).collect(),
@@ -397,22 +436,18 @@ impl From<PluginMeta> for FfiPluginMeta {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiSubscription {
+pub struct FfiQualityOption {
     pub id: String,
-    pub name: String,
-    pub url: String,
-    pub last_synced_at: Option<i64>,
-    pub updated_at: i64,
+    pub label: String,
+    pub tier: FfiAudioQuality,
 }
 
-impl From<Subscription> for FfiSubscription {
-    fn from(s: Subscription) -> Self {
+impl From<QualityOption> for FfiQualityOption {
+    fn from(q: QualityOption) -> Self {
         Self {
-            id: s.id,
-            name: s.name,
-            url: s.url,
-            last_synced_at: s.last_synced_at,
-            updated_at: s.updated_at,
+            id: q.id,
+            label: q.label,
+            tier: q.tier.into(),
         }
     }
 }
@@ -423,6 +458,8 @@ pub struct FfiPlayableSource {
     pub is_local: bool,
     pub headers: HashMap<String, String>,
     pub quality: FfiAudioQuality,
+    pub quality_id: Option<String>,
+    pub quality_label: Option<String>,
     pub mime_hint: Option<String>,
     pub resolved_plugin_id: Option<String>,
     pub fallback_used: bool,
@@ -436,6 +473,8 @@ impl From<PlayableSource> for FfiPlayableSource {
             is_local: p.is_local,
             headers: p.headers,
             quality: p.quality.into(),
+            quality_id: p.quality_id,
+            quality_label: p.quality_label,
             mime_hint: p.mime_hint,
             resolved_plugin_id: p.resolved_plugin_id,
             fallback_used: p.fallback_used,
@@ -509,6 +548,9 @@ pub struct FfiDownloadTask {
     pub track_uid: String,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub artwork_url: Option<String>,
     pub quality: FfiAudioQuality,
     pub state: FfiDownloadState,
     pub received_bytes: u64,
@@ -527,6 +569,9 @@ impl From<DownloadTask> for FfiDownloadTask {
             track_uid: t.track_uid,
             title: t.title,
             artist: t.artist,
+            album: t.album,
+            duration_sec: t.duration_sec,
+            artwork_url: t.artwork_url,
             quality: t.quality.into(),
             state: t.state.into(),
             received_bytes: t.received_bytes,
@@ -707,6 +752,7 @@ impl From<AppSettings> for FfiAppSettings {
 
 impl From<FfiAppSettings> for AppSettings {
     fn from(s: FfiAppSettings) -> Self {
+        let defaults = AppSettings::default();
         Self {
             preferred_quality: s.preferred_quality.into(),
             download_quality: s.download_quality.into(),
@@ -717,6 +763,8 @@ impl From<FfiAppSettings> for AppSettings {
             filename_template: s.filename_template,
             write_sibling_lrc: s.write_sibling_lrc,
             stream_cache_max_bytes: s.stream_cache_max_bytes,
+            stream_cache_limit_mode: defaults.stream_cache_limit_mode,
+            stream_cache_max_tracks: defaults.stream_cache_max_tracks,
         }
     }
 }
@@ -880,6 +928,21 @@ impl FfiWhaleEngine {
             .map_err(Into::into)
     }
 
+    pub async fn import_plugins_from_url(
+        &self,
+        url: String,
+    ) -> Result<Vec<FfiPluginMeta>, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.import_plugins_from_url(&url).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
     pub async fn install_plugin_from_code(
         &self,
         code: String,
@@ -917,37 +980,19 @@ impl FfiWhaleEngine {
         Ok(self.inner.set_plugin_user_vars(&plugin_id, vars)?)
     }
 
+    pub fn reorder_lx_sources(&self, ordered_ids: Vec<String>) -> Result<(), FfiWhaleError> {
+        Ok(self.inner.reorder_lx_sources(ordered_ids)?)
+    }
+
+    /// Restores built-in platforms the user deleted; disabled ones stay disabled.
+    /// Returns the ids that were restored.
+    pub fn restore_builtin_plugins(&self) -> Result<Vec<String>, FfiWhaleError> {
+        let eng = self.inner.clone();
+        eng.restore_builtin_plugins().map_err(Into::into)
+    }
+
     pub fn remove_plugin(&self, plugin_id: String) -> Result<(), FfiWhaleError> {
         Ok(self.inner.remove_plugin(&plugin_id)?)
-    }
-
-    pub fn add_subscription(&self, name: String, url: String) -> Result<FfiSubscription, FfiWhaleError> {
-        Ok(self.inner.add_subscription(&name, &url)?.into())
-    }
-
-    pub fn list_subscriptions(&self) -> Result<Vec<FfiSubscription>, FfiWhaleError> {
-        Ok(self
-            .inner
-            .list_subscriptions()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
-    }
-
-    pub fn remove_subscription(&self, subscription_id: String) -> Result<(), FfiWhaleError> {
-        Ok(self.inner.remove_subscription(&subscription_id)?)
-    }
-
-    pub async fn sync_subscriptions(&self) -> Result<Vec<FfiPluginMeta>, FfiWhaleError> {
-        let eng = self.inner.clone();
-        self.runtime
-            .spawn(async move { eng.sync_subscriptions().await })
-            .await
-            .map_err(|e| FfiWhaleError::NetworkError {
-                detail: e.to_string(),
-            })?
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(Into::into)
     }
 
     pub async fn debug_plugin(
@@ -978,6 +1023,45 @@ impl FfiWhaleEngine {
         let st: SearchType = search_type.into();
         self.runtime
             .spawn(async move { eng.search(&plugin_id, &query, page, st).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Unified search across every enabled source: results are merged
+    /// round-robin and deduplicated in the Rust core (same rules as the home feed).
+    pub async fn search_all(
+        &self,
+        query: String,
+        page: u32,
+        search_type: FfiSearchType,
+    ) -> Result<FfiSearchResult, FfiWhaleError> {
+        self.search_all_sorted(query, page, search_type, None).await
+    }
+
+    /// Unified search with optional preferred-platform priority ordering so the
+    /// chosen platform's matches come first and win cross-source deduplication.
+    pub async fn search_all_sorted(
+        &self,
+        query: String,
+        page: u32,
+        search_type: FfiSearchType,
+        preferred_source: Option<String>,
+    ) -> Result<FfiSearchResult, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                eng.search_all_with_sort(
+                    &query,
+                    page,
+                    SearchType::from(search_type),
+                    preferred_source.as_deref(),
+                )
+                .await
+            })
             .await
             .map_err(|e| FfiWhaleError::PluginError {
                 detail: e.to_string(),
@@ -1053,6 +1137,30 @@ impl FfiWhaleEngine {
             .map_err(Into::into)
     }
 
+    /// Cross-source home feed: merged charts + recommended sheets, deduplicated
+    /// in the Rust core so every shell shares the same ordering/merge rules.
+    pub async fn aggregate_home_feed(
+        &self,
+        track_limit: u32,
+        sheet_limit: u32,
+    ) -> Result<FfiHomeFeed, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                eng.aggregate_home_feed(track_limit as usize, sheet_limit as usize)
+                    .await
+            })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(|feed| FfiHomeFeed {
+                tracks: feed.tracks.into_iter().map(Into::into).collect(),
+                sheets: feed.sheets.into_iter().map(Into::into).collect(),
+            })
+            .map_err(Into::into)
+    }
+
     pub async fn get_music_sheet_info(
         &self,
         plugin_id: String,
@@ -1062,6 +1170,40 @@ impl FfiWhaleEngine {
         let eng = self.inner.clone();
         self.runtime
             .spawn(async move { eng.get_music_sheet_info(&plugin_id, &extra_json, page).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn get_album_info(
+        &self,
+        plugin_id: String,
+        extra_json: String,
+        page: u32,
+    ) -> Result<FfiMusicSheet, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.get_album_info(&plugin_id, &extra_json, page).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn get_artist_works(
+        &self,
+        plugin_id: String,
+        extra_json: String,
+        page: u32,
+    ) -> Result<FfiMusicSheet, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.get_artist_works(&plugin_id, &extra_json, page).await })
             .await
             .map_err(|e| FfiWhaleError::PluginError {
                 detail: e.to_string(),
@@ -1101,6 +1243,77 @@ impl FfiWhaleEngine {
                 detail: e.to_string(),
             })?
             .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn resolve_playable_strict(
+        &self,
+        track: FfiTrack,
+        quality_pref: FfiAudioQuality,
+    ) -> Result<FfiPlayableSource, FfiWhaleError> {
+        let eng = self.inner.clone();
+        let t: Track = track.into();
+        let q: AudioQuality = quality_pref.into();
+        self.runtime
+            .spawn(async move { eng.resolve_playable_for_source(&t, q).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn get_available_qualities(
+        &self,
+        track: FfiTrack,
+    ) -> Result<Vec<FfiQualityOption>, FfiWhaleError> {
+        let eng = self.inner.clone();
+        let t: Track = track.into();
+        self.runtime
+            .spawn(async move { eng.get_available_qualities(&t).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    pub async fn resolve_playable_auto(
+        &self,
+        track: FfiTrack,
+        quality_id: Option<String>,
+        allow_cross_source: bool,
+    ) -> Result<FfiPlayableSource, FfiWhaleError> {
+        let eng = self.inner.clone();
+        let t: Track = track.into();
+        self.runtime
+            .spawn(async move {
+                eng.resolve_playable_by_quality_id(&t, quality_id.as_deref(), allow_cross_source)
+                    .await
+            })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn find_track_sources(
+        &self,
+        track: FfiTrack,
+    ) -> Result<Vec<FfiTrackSourceOption>, FfiWhaleError> {
+        let eng = self.inner.clone();
+        let t: Track = track.into();
+        self.runtime
+            .spawn(async move { eng.find_track_sources(&t).await })
+            .await
+            .map_err(|e| FfiWhaleError::PluginError {
+                detail: e.to_string(),
+            })?
+            .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(Into::into)
     }
 
