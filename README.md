@@ -1,10 +1,16 @@
 # WhaleMusic
 
-零云端依赖、本地优先（Local-First）的 HarmonyOS 7 音乐播放器。采用 **「Rust 共享核心内核 + ArkTS 原生端壳」** 架构：Rust 内核内嵌 QuickJS 沙箱以运行落雪（LX Music）自定义音源。
+WhaleMusic 是一款本地优先的音乐播放器，提供 HarmonyOS 7 和 macOS 原生客户端。Rust 内核内嵌 QuickJS 沙箱，可运行落雪（LX Music）自定义音源。
 
-> 当前首个版本仅包含 **HarmonyOS 7** 端。
+## macOS 版
 
-## 这是什么
+[下载 WhaleMusic_v0.1.0_macOS.dmg](https://github.com/fionnqiu/WhaleMusic/releases/download/macos-v0.1.0/WhaleMusic_v0.1.0_macOS.dmg) · [源码与构建说明](https://github.com/fionnqiu/WhaleMusic/tree/macos-v0.1.0) · [版本说明与校验值](https://github.com/fionnqiu/WhaleMusic/releases/tag/macos-v0.1.0)
+
+适用于搭载 Apple 芯片、运行 macOS 14 或更高版本的 Mac。打开磁盘映像，将 WhaleMusic 拖入「应用程序」。此版本使用本地临时签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
+
+macOS 源码及配套 Rust 核心位于 [codex/macos-release 分支](https://github.com/fionnqiu/WhaleMusic/tree/codex/macos-release/apps/macos)。下文介绍主分支的 HarmonyOS 客户端。
+
+## HarmonyOS 版
 
 WhaleMusic 是一款运行在 **HarmonyOS 7（API 26）** 上的聚合音乐播放器：
 
