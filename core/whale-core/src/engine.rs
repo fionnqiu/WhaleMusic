@@ -5,12 +5,12 @@ use crate::lyrics::merge_bilingual_lyrics;
 use crate::models::{
     AlbumItem, AppSettings, ArtistItem, AudioQuality, BackupSummary, CloudPlaylistSyncResult,
     DownloadTask, HomeFeed, LanSyncHostInfo, LanSyncResult, LocalTrack, LyricData, MusicSheet,
-    PlatformAccountInfo, PlayableSource, Playlist, PluginDebugResult, PluginLogEntry, PluginMeta,
-    QualityOption, RecommendTag, SearchResult, SearchType, TopListGroup, Track, TrackSourceOption,
-    WhaleEvent,
+    PlatformAccountInfo, PlatformLoginConfig, PlatformSourceScores, PlayableSource, Playlist,
+    PluginDebugResult, PluginLogEntry, PluginMeta, QualityOption, RecommendTag, SearchResult,
+    SearchType, TopListGroup, Track, TrackSourceOption, VerifyPlatformCookieResult, WhaleEvent,
 };
 use crate::platforms::{canonical_platform_id, is_builtin_platform, PlatformRegistry};
-use crate::resolver::{build_lx_music_item, PlayableResolver};
+use crate::resolver::{build_lx_music_item, max_allowed_tier_for_request, PlayableResolver};
 use crate::scanner;
 use crate::search_cache::SearchCache;
 use crate::storage::{Database, StoredPlugin};
@@ -37,12 +37,14 @@ pub struct EngineConfig {
     pub default_download_dir: PathBuf,
     pub stream_cache_dir: PathBuf,
     pub runtime_config: RuntimeConfig,
-    /// Whether the built-in platforms (`wy`, `tx`, `kg`, `kw`) are registered on start-up.
+    /// Whether the built-in platforms (`wy`, `tx`, `kg`) are registered on start-up.
     pub register_builtins: bool,
     /// Whether the 17 bundled `pdone/lx-music-source` scripts are registered on start-up.
     pub register_builtin_lx_sources: bool,
     /// Optional 32-byte hex key used to encrypt sensitive plugin `user_vars_json` (e.g. cookies) at rest.
     pub secret_key_hex: Option<String>,
+    /// Whether to run lightweight HTTP Range preflight checks on resolved remote URLs before returning to player.
+    pub preflight_remote_urls: bool,
 }
 
 impl EngineConfig {
@@ -56,6 +58,7 @@ impl EngineConfig {
             register_builtins: true,
             register_builtin_lx_sources: true,
             secret_key_hex: None,
+            preflight_remote_urls: true,
         }
     }
 }
@@ -103,16 +106,18 @@ impl WhaleEngine {
         )
         .map_err(|e| WhaleError::PluginError(e.to_string()))?;
 
+        let preflight_remote = config.preflight_remote_urls && custom_platforms.is_none();
         let platforms =
             custom_platforms.unwrap_or_else(|| PlatformRegistry::new(runtime.http_client().clone()));
         let settings = db.get_settings().unwrap_or_default();
         let search_cache = SearchCache::new();
-        let resolver = PlayableResolver::with_search_cache(
+        let resolver = PlayableResolver::with_options(
             db.clone(),
             runtime.clone(),
             platforms.clone(),
             logs.clone(),
             search_cache.clone(),
+            preflight_remote,
         );
         let downloader = DownloadManager::new(
             db.clone(),
@@ -226,7 +231,7 @@ impl WhaleEngine {
         code: &str,
         src_url: Option<String>,
     ) -> Result<PluginMeta, WhaleError> {
-        let lx_meta = self
+        let mut lx_meta = self
             .runtime
             .inspect_lx_source(code)
             .await
@@ -254,11 +259,12 @@ impl WhaleEngine {
             None => self.db.next_lx_priority()?,
         };
 
+        // 平台徽标和可解析能力使用同一份过滤结果。
+        lx_meta.sources.retain(|id, cap| is_builtin_platform(id) && cap.source_type != "local");
         let mut supported_platforms: Vec<String> = lx_meta
             .sources
-            .iter()
-            .filter(|(k, v)| k.as_str() != "local" && v.source_type != "local")
-            .map(|(k, _)| k.clone())
+            .keys()
+            .cloned()
             .collect();
         supported_platforms.sort();
 
@@ -303,16 +309,30 @@ impl WhaleEngine {
             deleted_at: None,
         };
         self.db.upsert_plugin(&stored)?;
+        self.invalidate_source_routes();
         Ok(Database::to_plugin_meta(stored))
     }
 
     pub fn list_plugins(&self) -> Result<Vec<PluginMeta>, WhaleError> {
-        self.db.list_plugins_meta()
+        let mut plugins = self.db.list_plugins_meta()?;
+        // 历史脚本元数据也可能包含已经下线的平台。
+        for plugin in &mut plugins {
+            plugin.lx_supported_platforms.retain(|id| is_builtin_platform(id));
+        }
+        Ok(plugins)
+    }
+
+    // 配置变化后旧直链及尚在等待的缓存任务均失效，保留已经落盘的离线文件。
+    fn invalidate_source_routes(&self) {
+        self.stream_cache.cancel_in_flight_downloads();
+        self.resolver.clear_direct_urls();
     }
 
     pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), WhaleError> {
         let id = canonical_platform_id(plugin_id);
-        self.db.set_plugin_enabled(id, enabled)
+        self.db.set_plugin_enabled(id, enabled)?;
+        self.invalidate_source_routes();
+        Ok(())
     }
 
     pub fn set_plugin_user_vars(
@@ -326,15 +346,19 @@ impl WhaleEngine {
     }
 
     pub fn reorder_lx_sources(&self, ordered_ids: Vec<String>) -> Result<(), WhaleError> {
-        self.db.reorder_lx_sources(&ordered_ids)
+        self.db.reorder_lx_sources(&ordered_ids)?;
+        self.invalidate_source_routes();
+        Ok(())
     }
 
     pub fn remove_plugin(&self, plugin_id: &str) -> Result<(), WhaleError> {
         let id = canonical_platform_id(plugin_id);
-        self.db.soft_delete_plugin(id)
+        self.db.soft_delete_plugin(id)?;
+        self.invalidate_source_routes();
+        Ok(())
     }
 
-    /// Restores built-in platforms (`wy` / `tx` / `kg` / `kw`) the user has deleted.
+    /// Restores built-in platforms (`wy` / `tx` / `kg`) the user has deleted.
     pub fn restore_builtin_plugins(&self) -> Result<Vec<String>, WhaleError> {
         crate::builtin::restore_builtins(&self.db)
             .map(|ids| ids.into_iter().map(String::from).collect())
@@ -349,49 +373,45 @@ impl WhaleEngine {
     async fn fetch_builtin_lx_update(
         &self,
         slug: String,
-        mut existing: StoredPlugin,
-    ) -> Option<StoredPlugin> {
-        let mut fetched_code: Option<(String, String)> = None;
+        existing: StoredPlugin,
+    ) -> Option<(String, StoredPlugin)> {
+        // 镜像返回的网页或不可执行脚本也算失败，继续尝试下一镜像。
         for url in crate::builtin_lx::builtin_lx_update_urls(&slug) {
-            if let Ok(body) = self.fetch_url_text(&url).await {
-                if !looks_like_json_manifest(&body)
-                    && (body.contains("globalThis") || body.contains("lx"))
-                {
-                    fetched_code = Some((body, url));
-                    break;
-                }
+            let Ok(code) = self.fetch_url_text(&url).await else {
+                continue;
+            };
+            if looks_like_json_manifest(&code) || !code.contains("lx") {
+                continue;
             }
-        }
-        let (code, src_url) = fetched_code?;
-        let lx_meta = self.runtime.inspect_lx_source(&code).await.ok()?;
-        let version = if lx_meta.version.trim().is_empty() {
-            existing.version.clone()
-        } else {
-            lx_meta.version.trim().to_string()
-        };
-        if let Ok(mut meta_val) = serde_json::from_str::<serde_json::Value>(&existing.meta_json) {
-            if let Some(obj) = meta_val.as_object_mut() {
-                obj.insert("version".to_string(), serde_json::json!(version));
-                obj.insert("srcUrl".to_string(), serde_json::json!(src_url));
-                if !lx_meta.sources.is_empty() {
-                    let mut platforms: Vec<String> = lx_meta
-                        .sources
-                        .keys()
-                        .filter(|k| k.as_str() != "local")
-                        .cloned()
-                        .collect();
-                    platforms.sort();
-                    obj.insert("lxSupportedPlatforms".to_string(), serde_json::json!(platforms));
-                    obj.insert("lxSources".to_string(), serde_json::json!(lx_meta.sources));
-                }
+            let Ok(mut lx_meta) = self.runtime.inspect_lx_source(&code).await else {
+                continue;
+            };
+            lx_meta
+                .sources
+                .retain(|id, cap| is_builtin_platform(id) && cap.source_type != "local");
+            if lx_meta.sources.is_empty() {
+                continue;
             }
-            existing.meta_json = meta_val.to_string();
+            let mut updated = existing;
+            if !lx_meta.version.trim().is_empty() {
+                updated.version = lx_meta.version.trim().to_string();
+            }
+            let mut metadata: serde_json::Value = serde_json::from_str(&updated.meta_json).ok()?;
+            let obj = metadata.as_object_mut()?;
+            let mut platforms: Vec<_> = lx_meta.sources.keys().collect();
+            platforms.sort();
+            obj.insert("version".into(), serde_json::json!(updated.version));
+            obj.insert("srcUrl".into(), serde_json::json!(url));
+            obj.insert("lxSupportedPlatforms".into(), serde_json::json!(platforms));
+            obj.insert("lxSources".into(), serde_json::json!(lx_meta.sources));
+            obj.insert("lxQualitiesInspected".into(), serde_json::json!(true));
+            updated.meta_json = metadata.to_string();
+            updated.src_url = Some(url);
+            updated.updated_at = Utc::now().timestamp_millis();
+            let previous_code = std::mem::replace(&mut updated.code, code);
+            return Some((previous_code, updated));
         }
-        existing.code = code;
-        existing.version = version;
-        existing.src_url = Some(src_url);
-        existing.updated_at = Utc::now().timestamp_millis();
-        Some(existing)
+        None
     }
 
     /// Fetches the latest script definitions for bundled `pdone/lx-music-source` entries online,
@@ -409,21 +429,146 @@ impl WhaleEngine {
             return Ok(0);
         }
 
-        let results: Vec<Option<StoredPlugin>> = futures::stream::iter(active_defs)
+        let results: Vec<_> = futures::stream::iter(active_defs)
             .map(|(slug, existing)| self.fetch_builtin_lx_update(slug, existing))
             .buffer_unordered(4)
             .collect()
             .await;
+        self.apply_lx_updates(results)
+    }
 
+    /// 有可用响应但脚本未变化时返回零，所有镜像都失败时向端侧返回错误。
+    fn apply_lx_updates(&self, results: Vec<Option<(String, StoredPlugin)>>) -> Result<usize, WhaleError> {
         let mut updated = 0usize;
-        for record in results.into_iter().flatten() {
-            self.db.upsert_plugin(&record)?;
-            updated += 1;
+        if results.iter().all(Option::is_none) {
+            return Err(WhaleError::PluginError("全部内置音源更新失败，请稍后重试".into()));
+        }
+        for (previous_code, record) in results.into_iter().flatten() {
+            if self.db.update_lx_script(&previous_code, &record)? {
+                self.invalidate_source_routes();
+                updated += 1;
+            }
         }
         Ok(updated)
     }
 
     // --- Built-in Platform Account & Cloud Playlist Sync ---
+
+    /// Returns the shared web-login configuration (entry URLs, cookie capture rules,
+    /// auto-click helper script, and hints) for the requested platform or plugin.
+    pub fn get_platform_login_config(&self, plugin_id: &str) -> PlatformLoginConfig {
+        let pid = canonical_platform_id(plugin_id);
+        let plugin = self.db.get_plugin(pid).ok().flatten();
+        let name = plugin.as_ref().map(|p| p.name.as_str());
+        let src_url = plugin.as_ref().and_then(|p| p.src_url.as_deref());
+        crate::platform_login::login_config_for(pid, name, src_url)
+    }
+
+    /// Evaluates whether a captured WebView `Cookie` header satisfies the platform's
+    /// required credential keys.
+    pub fn is_platform_cookie_authenticated(&self, plugin_id: &str, cookie_header: &str) -> bool {
+        crate::platform_login::is_cookie_authenticated(plugin_id, cookie_header)
+    }
+
+    /// 校验期间只把候选凭据传给本次请求，避免其它任务读到临时账号。
+    pub async fn verify_and_save_platform_cookie(
+        &self,
+        plugin_id: &str,
+        cookie: &str,
+        force: bool,
+    ) -> Result<VerifyPlatformCookieResult, WhaleError> {
+        let pid = canonical_platform_id(plugin_id);
+        let trimmed = cookie.trim();
+        if trimmed.is_empty() {
+            return Ok(VerifyPlatformCookieResult {
+                verified: false,
+                can_force: false,
+                account: PlatformAccountInfo {
+                    platform_id: pid.to_string(),
+                    ..Default::default()
+                },
+                message: "请先粘贴完整 Cookie 字符串再验证".to_string(),
+            });
+        }
+
+        let prev_vars = self
+            .db
+            .get_plugin(pid)?
+            .map(|p| p.user_vars)
+            .unwrap_or_default();
+        self.logs.register_secrets([trimmed.to_string()]);
+        let save = || {
+            let mut vars = self.db.get_plugin(pid)?.ok_or_else(|| {
+                WhaleError::PluginError("平台已移除".to_string())
+            })?.user_vars;
+            if vars.get("cookie") != prev_vars.get("cookie") {
+                return Err(WhaleError::InvalidArgument("账号已变更，请重新登录".to_string()));
+            }
+            vars.insert("cookie".to_string(), trimmed.to_string());
+            self.set_plugin_user_vars(pid, vars)
+        };
+
+        if force {
+            save()?;
+            // 兼容客户端用 verified 判断保存成功，实际登录状态仍需刷新。
+            let account = PlatformAccountInfo {
+                platform_id: pid.to_string(),
+                ..Default::default()
+            };
+            return Ok(VerifyPlatformCookieResult {
+                verified: true,
+                can_force: false,
+                account,
+                message: "已保存 Cookie".to_string(),
+            });
+        }
+
+        // 与 get_platform_account_info 共用暂停酷狗登录的限制。
+        let candidate = if pid == "kg" {
+            self.get_platform_account_info(pid).await
+        } else {
+            self.platforms.get_account_info(pid, Some(trimmed)).await
+        };
+        match candidate {
+            Ok(account) if account.logged_in => {
+                save()?;
+                let message = match account
+                    .nickname
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(nick) => format!("验证成功：已登录「{nick}」"),
+                    None => "验证成功：登录状态有效".to_string(),
+                };
+                Ok(VerifyPlatformCookieResult {
+                    verified: true,
+                    can_force: false,
+                    account,
+                    message,
+                })
+            }
+            Ok(account) => {
+                Ok(VerifyPlatformCookieResult {
+                    verified: false,
+                    can_force: true,
+                    account,
+                    message: "未检测到有效登录态，请检查 Cookie 或改用网页登录".to_string(),
+                })
+            }
+            Err(err) => {
+                Ok(VerifyPlatformCookieResult {
+                    verified: false,
+                    can_force: true,
+                    account: PlatformAccountInfo {
+                        platform_id: pid.to_string(),
+                        ..Default::default()
+                    },
+                    message: format!("校验失败（{err}），可重试或点击「仍要保存」"),
+                })
+            }
+        }
+    }
 
     pub async fn get_platform_account_info(
         &self,
@@ -917,17 +1062,6 @@ impl WhaleEngine {
         let mut failed_sources: u32 = 0;
         while let Some((index, result, error)) = stream.next().await {
             if let Some(err) = error {
-                if let Some(bucket) = buckets.get_mut(index) {
-                    *bucket = Some(SearchResult {
-                        is_end: true,
-                        tracks: Vec::new(),
-                        artists: Vec::new(),
-                        albums: Vec::new(),
-                        sheets: Vec::new(),
-                        sources_searched: 0,
-                        sources_failed: 0,
-                    });
-                }
                 failed_sources += 1;
                 self.logs
                     .push("search", "warn", &format!("aggregate search: {err}"));
@@ -938,6 +1072,11 @@ impl WhaleEngine {
             }
         }
 
+        // 全部失败不能当作空页。部分失败时通过 sources_failed 提供本页重试，
+        // is_end 继续只表示成功平台是否还有下一页，避免永久失败导致无限翻页。
+        if failed_sources as usize == plugin_count {
+            return Err(WhaleError::NetworkError("所有平台搜索失败，请重试".into()));
+        }
         let is_end = buckets.iter().flatten().all(|result| result.is_end);
         let ordered_results: Vec<SearchResult> = buckets.into_iter().flatten().collect();
 
@@ -1077,8 +1216,10 @@ impl WhaleEngine {
         let mut track_buckets: Vec<Vec<Track>> = vec![Vec::new(); platform_count];
         let mut sheet_buckets: Vec<Vec<MusicSheet>> = vec![Vec::new(); platform_count];
 
+        let mut failed_platforms = 0;
         while let Some((index, pid, tracks, sheets, error)) = stream.next().await {
             if let Some(err) = error {
+                failed_platforms += 1;
                 self.logs
                     .push(&pid, "warn", &format!("aggregate home feed: {err}"));
             }
@@ -1090,6 +1231,13 @@ impl WhaleEngine {
             }
         }
 
+        // 榜单和歌单分别请求，全部平台报错且对应候选池为空时保留客户端旧页。
+        if failed_platforms == platform_count
+            && (track_buckets.iter().all(Vec::is_empty)
+                || (sheet_limit > 1 && sheet_buckets.iter().all(Vec::is_empty)))
+        {
+            return Err(WhaleError::NetworkError("平台推荐加载失败，请重试".into()));
+        }
         // 基于多热榜/多歌单候选池做按排名衰减权重的无放回随机抽样，兼具高热度优先与刷新新鲜感。
         let tracks = weighted_sample_dedup(
             &track_buckets,
@@ -1340,89 +1488,7 @@ impl WhaleEngine {
         track: &Track,
         quality_pref: AudioQuality,
     ) -> Result<PlayableSource, WhaleError> {
-        let settings = self.db.get_settings()?;
-        // 1. Downloaded or scanned local copy takes top priority when enabled.
-        if settings.prefer_local_playback {
-            if let Some(local_src) = self.resolver.check_local_source(
-                track,
-                quality_pref,
-                settings.fallback_policy,
-            )? {
-                return Ok(local_src);
-            }
-        }
-        // 2. Transparent playback cache: reuse cached file offline when quality meets preference.
-        let cached_hit = self.stream_cache.lookup(&track.uid, quality_pref);
-        if let Some((ref cached_path, cached_quality)) = cached_hit {
-            if cached_quality.rank() >= quality_pref.rank() {
-                let opt = QualityOption::from_coarse(cached_quality);
-                return Ok(PlayableSource {
-                    uri: cached_path.to_string_lossy().to_string(),
-                    is_local: true,
-                    headers: std::collections::HashMap::new(),
-                    quality: cached_quality,
-                    quality_id: Some(opt.id),
-                    quality_label: Some(opt.label),
-                    mime_hint: None,
-                    expires_at_ms: None,
-                    resolved_plugin_id: Some("stream_cache".to_string()),
-                    fallback_used: false,
-                });
-            }
-        }
-        // 3. Online resolution; fall back to lower-tier cached copy if offline.
-        match self
-            .resolver
-            .resolve_playable(
-                track,
-                quality_pref,
-                settings.fallback_policy,
-                settings.prefer_local_playback,
-            )
-            .await
-        {
-            Ok(source) => {
-                if !source.is_local {
-                    let cache_mgr = self.stream_cache.clone();
-                    let client = self.runtime.http_client().clone();
-                    let uid = track.uid.clone();
-                    let src_clone = source.clone();
-                    let mode = settings.stream_cache_limit_mode;
-                    let max_bytes = settings.stream_cache_max_bytes;
-                    let max_tracks = settings.stream_cache_max_tracks;
-                    tokio::spawn(async move {
-                        // 公网流延后 2s 再启动静默缓存，优先把全部带宽让给播放器首帧缓冲（本地回环测试免延迟）
-                        if !src_clone.uri.starts_with("http://127.0.0.1")
-                            && !src_clone.uri.starts_with("http://localhost")
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                        }
-                        cache_mgr
-                            .cache_remote_source(client, uid, src_clone, mode, max_bytes, max_tracks)
-                            .await;
-                    });
-                }
-                Ok(source)
-            }
-            Err(err) => {
-                if let Some((cached_path, cached_quality)) = cached_hit {
-                    let opt = QualityOption::from_coarse(cached_quality);
-                    return Ok(PlayableSource {
-                        uri: cached_path.to_string_lossy().to_string(),
-                        is_local: true,
-                        headers: std::collections::HashMap::new(),
-                        quality: cached_quality,
-                        quality_id: Some(opt.id),
-                        quality_label: Some(opt.label),
-                        mime_hint: None,
-                        expires_at_ms: None,
-                        resolved_plugin_id: Some("stream_cache".to_string()),
-                        fallback_used: false,
-                    });
-                }
-                Err(err)
-            }
-        }
+        self.resolve_playback(track, Some(quality_pref.as_str()), true, true).await
     }
 
     /// Strict single-platform resolution used when the user manually turns off
@@ -1461,7 +1527,20 @@ impl WhaleEngine {
         quality_id: Option<&str>,
         allow_cross_source: bool,
     ) -> Result<PlayableSource, WhaleError> {
+        self.resolve_playback(track, quality_id, allow_cross_source, false).await
+    }
+
+    /// 旧粗档接口保留本地优先语义，桌面常规播放先尝试达到目标档位再回退。
+    async fn resolve_playback(
+        &self,
+        track: &Track,
+        quality_id: Option<&str>,
+        allow_cross_source: bool,
+        legacy_local_first: bool,
+    ) -> Result<PlayableSource, WhaleError> {
         let settings = self.db.get_settings()?;
+        // 切歌解析即刻中止上一首尚未完成的静默流缓存，防止大文件后台下载拖垮新歌首帧缓冲
+        let cache_gen = self.stream_cache.cancel_in_flight_downloads();
         let normalized_id = quality_id
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
@@ -1481,52 +1560,60 @@ impl WhaleEngine {
             .and_then(QualityOption::from_raw_id)
             .map(|o| o.tier)
             .unwrap_or_else(|| AudioQuality::Super);
+        let max_cache_cap = max_allowed_tier_for_request(normalized_id);
 
-        if (is_auto || is_coarse_pref) && allow_cross_source && settings.prefer_local_playback {
-            if let Some(local_src) = self.resolver.check_local_source(
-                track,
-                target_coarse,
-                settings.fallback_policy,
-            )? {
-                if is_auto || local_src.quality.rank() >= target_coarse.rank() {
-                    return Ok(local_src);
+        let allow_copies = is_coarse_pref && allow_cross_source;
+        let mut offline = None;
+        if allow_copies && settings.prefer_local_playback {
+            if let Some(local) = self.resolver.check_local_source(track, target_coarse)? {
+                if is_auto
+                    || local.quality.rank() >= target_coarse.rank()
+                    || (legacy_local_first
+                        && settings.fallback_policy
+                            == crate::models::FallbackPolicy::SameSourceQualityFirst)
+                {
+                    return Ok(local);
                 }
+                offline = Some(local);
             }
         }
-
-        let cached_hit = if allow_cross_source {
-            self.stream_cache.lookup(&track.uid, target_coarse)
-        } else {
-            None
-        };
-        if (is_auto || is_coarse_pref) && allow_cross_source {
-            if let Some((ref cached_path, cached_quality)) = cached_hit {
-                let cache_satisfies = if is_auto {
-                    let max_avail = self
-                        .resolver
+        // 低档下载与缓存均可离线兜底。已上报坏副本时，即使文件删除失败也跳过。
+        if allow_copies && !self.resolver.is_track_source_failed(&track.uid, "stream_cache") {
+            if let Some((path, quality)) =
+                self.stream_cache
+                    .lookup_matching(&track.uid, target_coarse, max_cache_cap, Some(track))
+            {
+                let opt = QualityOption::from_coarse(quality);
+                let cached = PlayableSource {
+                    uri: path.to_string_lossy().into_owned(),
+                    is_local: true,
+                    headers: HashMap::new(),
+                    quality,
+                    quality_id: Some(opt.id),
+                    quality_label: Some(opt.label),
+                    mime_hint: None,
+                    expires_at_ms: None,
+                    resolved_plugin_id: Some("stream_cache".into()),
+                    fallback_used: false,
+                };
+                let required = if is_auto {
+                    self.resolver
                         .get_available_qualities(track)
                         .await
                         .ok()
-                        .and_then(|list| list.first().map(|o| o.tier))
-                        .unwrap_or(AudioQuality::High);
-                    cached_quality.rank() >= max_avail.rank()
+                        .and_then(|list| list.first().map(|opt| opt.tier))
+                        .unwrap_or(AudioQuality::High)
                 } else {
-                    cached_quality.rank() >= target_coarse.rank()
+                    target_coarse
                 };
-                if cache_satisfies {
-                    let opt = QualityOption::from_coarse(cached_quality);
-                    return Ok(PlayableSource {
-                        uri: cached_path.to_string_lossy().to_string(),
-                        is_local: true,
-                        headers: std::collections::HashMap::new(),
-                        quality: cached_quality,
-                        quality_id: Some(opt.id),
-                        quality_label: Some(opt.label),
-                        mime_hint: None,
-                        expires_at_ms: None,
-                        resolved_plugin_id: Some("stream_cache".to_string()),
-                        fallback_used: false,
-                    });
+                if quality.rank() >= required.rank() {
+                    return Ok(cached);
+                }
+                if offline
+                    .as_ref()
+                    .is_none_or(|local| quality.rank() > local.quality.rank())
+                {
+                    offline = Some(cached);
                 }
             }
         }
@@ -1537,7 +1624,7 @@ impl WhaleEngine {
                 track,
                 normalized_id,
                 settings.fallback_policy,
-                settings.prefer_local_playback && is_auto && allow_cross_source,
+                false,
                 allow_cross_source,
             )
             .await
@@ -1546,45 +1633,28 @@ impl WhaleEngine {
                 if !source.is_local {
                     let cache_mgr = self.stream_cache.clone();
                     let client = self.runtime.http_client().clone();
-                    let uid = track.uid.clone();
+                    let expected = track.clone();
                     let src_clone = source.clone();
                     let mode = settings.stream_cache_limit_mode;
                     let max_bytes = settings.stream_cache_max_bytes;
                     let max_tracks = settings.stream_cache_max_tracks;
                     tokio::spawn(async move {
-                        // 公网流延后 2s 再启动静默缓存，优先把全部带宽让给播放器首帧缓冲（本地回环测试免延迟）
+                        // 公网流延后 4s 再启动静默缓存，优先把全部带宽让给播放器首帧缓冲（本地回环测试免延迟）
                         if !src_clone.uri.starts_with("http://127.0.0.1")
                             && !src_clone.uri.starts_with("http://localhost")
                         {
-                            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
                         }
                         cache_mgr
-                            .cache_remote_source(client, uid, src_clone, mode, max_bytes, max_tracks)
+                            .cache_stream(
+                                client, &expected.uid, Some(&expected), src_clone, mode, max_bytes, max_tracks, cache_gen,
+                            )
                             .await;
                     });
                 }
                 Ok(source)
             }
-            Err(err) => {
-                if is_auto || is_coarse_pref {
-                    if let Some((cached_path, cached_quality)) = cached_hit {
-                        let opt = QualityOption::from_coarse(cached_quality);
-                        return Ok(PlayableSource {
-                            uri: cached_path.to_string_lossy().to_string(),
-                            is_local: true,
-                            headers: std::collections::HashMap::new(),
-                            quality: cached_quality,
-                            quality_id: Some(opt.id),
-                            quality_label: Some(opt.label),
-                            mime_hint: None,
-                            expires_at_ms: None,
-                            resolved_plugin_id: Some("stream_cache".to_string()),
-                            fallback_used: false,
-                        });
-                    }
-                }
-                Err(err)
-            }
+            Err(err) => offline.ok_or(err),
         }
     }
 
@@ -1598,8 +1668,58 @@ impl WhaleEngine {
 
     /// Marks `(track_uid, plugin_id)` as temporarily failing so subsequent playback
     /// retries immediately skip the faulty source and try the next candidate.
+    /// 若失败的是本地播放缓存 (`stream_cache`)，同步清理损坏缓存文件以触发在线重拉自愈。
     pub fn report_playback_failure(&self, track_uid: &str, plugin_id: &str) {
         self.resolver.report_playback_failure(track_uid, plugin_id);
+        // 断网时旧的低档缓存仍可离线兜底。仅在缓存本身失败时删除该曲副本。
+        if plugin_id.trim() == "stream_cache" {
+            self.stream_cache.invalidate_track(track_uid);
+        } else {
+            self.stream_cache.cancel_in_flight_downloads();
+        }
+    }
+
+    /// 校验当前播放音源返回音频的实际时长是否与原曲一致，并同步更新该音源在对应平台上的准确度评分；
+    /// 若严重不符则同时失效可能正在写入的流缓存并拉黑本轮坏源，返回 `false` 驱动自动换源。
+    pub fn report_source_duration_check(
+        &self,
+        track_uid: &str,
+        platform_id: Option<&str>,
+        plugin_id: &str,
+        expected_duration_sec: f64,
+        actual_duration_sec: f64,
+    ) -> bool {
+        let valid = self.resolver.report_source_duration_check(
+            track_uid,
+            platform_id,
+            plugin_id,
+            expected_duration_sec,
+            actual_duration_sec,
+        );
+        if !valid {
+            if matches!(plugin_id.trim(), "local" | "local_download" | "local_library") {
+                self.stream_cache.cancel_in_flight_downloads();
+            } else {
+                self.stream_cache.invalidate_track(track_uid);
+            }
+        }
+        valid
+    }
+
+    /// 按 3 个内置平台返回各 LX 音源的动态评分排行（按总分降序）。
+    pub fn list_platform_source_scores(&self) -> Result<Vec<PlatformSourceScores>, WhaleError> {
+        self.resolver.list_platform_source_scores()
+    }
+
+    /// 重置全部或指定平台的音源动态评分统计。
+    pub fn reset_source_scores(&self, platform_id: Option<&str>) -> Result<(), WhaleError> {
+        self.resolver.reset_source_scores(platform_id)
+    }
+
+    /// 删除指定曲目的全部本地流缓存文件。
+    pub fn invalidate_track_stream_cache(&self, track_uid: &str) -> usize {
+        self.resolver.forget_track_urls(track_uid);
+        self.stream_cache.invalidate_track(track_uid)
     }
 
     pub async fn get_lyric(&self, track: &Track) -> Result<LyricData, WhaleError> {
@@ -1755,11 +1875,11 @@ impl WhaleEngine {
 
     /// 从本地曲库移除指定路径的记录；当 `delete_file` 为 true 时同步删除磁盘文件（忽略不存在或只读失败）。
     pub fn remove_local_track(&self, file_path: &str, delete_file: bool) -> Result<(), WhaleError> {
-        self.db.delete_local_track_by_path(file_path)?;
+        // 删除失败时保留索引，让用户恢复授权后重试。
         if delete_file && !file_path.trim().is_empty() {
-            let _ = std::fs::remove_file(file_path);
+            crate::downloader::remove_if_present(std::path::Path::new(file_path))?;
         }
-        Ok(())
+        self.db.delete_local_track_by_path(file_path)
     }
 
     // --- Downloads & Stream Cache ---
@@ -1810,6 +1930,8 @@ impl WhaleEngine {
     }
 
     pub fn clear_stream_cache(&self) -> Result<(), WhaleError> {
+        // clear 在与最终落盘共用的锁内递增下载代次。
+        self.resolver.clear_direct_urls();
         self.stream_cache.clear()
     }
 
@@ -1820,17 +1942,44 @@ impl WhaleEngine {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), WhaleError> {
+        let previous = self.db.get_settings()?;
         self.db.save_settings(settings)?;
-        // Enforce updated cache cap immediately when user lowers max cache size or track count.
-        let _ = self.stream_cache.enforce_limits(
+        self.downloader.set_concurrency(settings.max_concurrent_downloads);
+        // 已安排的静默任务持有旧上限，变更时即刻作废，避免裁剪后回填。
+        if previous.stream_cache_limit_mode != settings.stream_cache_limit_mode
+            || previous.stream_cache_max_bytes != settings.stream_cache_max_bytes
+            || previous.stream_cache_max_tracks != settings.stream_cache_max_tracks
+        {
+            self.stream_cache.cancel_in_flight_downloads();
+        }
+        self.stream_cache.enforce_limits(
             settings.stream_cache_limit_mode,
             settings.stream_cache_max_bytes,
             settings.stream_cache_max_tracks,
-        );
-        Ok(())
+        )
     }
 
     // --- LAN P2P Sync & Offline Backups ---
+
+    /// 新端读取会话进度和事务明细，旧端仍可使用原有摘要接口。
+    pub fn lan_host_progress(&self) -> Option<crate::sync::LanProgress> {
+        self.sync.lan_host_progress()
+    }
+
+    pub async fn sync_with_lan_peer_report(
+        &self,
+        pairing_payload: &str,
+    ) -> Result<crate::storage::MergeReport, WhaleError> {
+        self.sync.sync_with_lan_peer_report(pairing_payload).await
+    }
+
+    pub fn import_backup_report(
+        &self,
+        path: &str,
+        passphrase: Option<&str>,
+    ) -> Result<crate::storage::MergeReport, WhaleError> {
+        Ok(self.sync.import_backup_report(path, passphrase)?.1)
+    }
 
     pub async fn start_lan_sync_host(&self) -> Result<LanSyncHostInfo, WhaleError> {
         self.sync.start_lan_sync_host().await
@@ -2030,6 +2179,37 @@ where
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn aggregate_failure_preserves_credentials_and_reports_unavailable_pages() {
+        // 只启用指向本地模拟服务的网易云，空响应模拟平台不可用。
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::with_data_dir(dir.path());
+        config.register_builtin_lx_sources = false;
+        let platforms = PlatformRegistry::with_endpoints(
+            reqwest::Client::new(), server.uri(), server.uri(), server.uri(),
+        );
+        let engine = WhaleEngine::with_platforms(config, platforms).unwrap();
+        engine.set_plugin_enabled("tx", false).unwrap();
+        engine.set_plugin_enabled("kg", false).unwrap();
+        engine.set_plugin_user_vars("wy", HashMap::from([
+            ("cookie".into(), "MUSIC_U=old".into()),
+            ("other".into(), "preserve".into()),
+        ])).unwrap();
+        let failed = engine.verify_and_save_platform_cookie("wy", "MUSIC_U=new", false).await.unwrap();
+        assert!(!failed.verified && failed.can_force);
+        assert_eq!(engine.get_builtin_platform_cookie("wy").as_deref(), Some("MUSIC_U=old"));
+        assert!(engine.search_all("测试", 2, SearchType::Music).await.is_err());
+        assert!(engine.aggregate_home_feed(30, 30).await.is_err());
+        assert!(engine.aggregate_home_feed(120, 1).await.is_err());
+
+        let forced = engine.verify_and_save_platform_cookie("wy", "MUSIC_U=new", true).await.unwrap();
+        assert!(forced.verified && !forced.account.logged_in);
+        let vars = engine.db.get_plugin("wy").unwrap().unwrap().user_vars;
+        assert_eq!(vars["cookie"], "MUSIC_U=new");
+        assert_eq!(vars["other"], "preserve");
+    }
+
     fn dummy_track(uid: &str, title: &str, artist: &str) -> Track {
         Track {
             uid: uid.to_string(),
@@ -2080,5 +2260,342 @@ mod tests {
             }
         }
         assert!(head_hits > tail_hits * 2, "head_hits={head_hits} vs tail_hits={tail_hits}");
+    }
+}
+
+#[cfg(test)]
+mod resolver_regression {
+    use super::*;
+    use crate::models::{DownloadState, FallbackPolicy};
+    use crate::resolver::score_candidate;
+    use tempfile::TempDir;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 每个用例独占临时库。不注册线上服务，跨平台用例显式注入回环端点。
+    fn isolated_config(dir: &TempDir) -> EngineConfig {
+        let mut config = EngineConfig::with_data_dir(dir.path());
+        config.register_builtin_lx_sources = false;
+        config.register_builtins = false;
+        config
+    }
+
+    fn song() -> Track {
+        Track {
+            uid: "wy:123".into(),
+            plugin_id: "wy".into(),
+            raw_id: "123".into(),
+            title: "测试曲".into(),
+            artist: "测试歌手".into(),
+            album: None,
+            duration_sec: Some(272.0),
+            artwork_url: None,
+            extra_json: "{}".into(),
+        }
+    }
+
+    async fn install_lx(engine: &WhaleEngine, url: &str) -> String {
+        let code = r#"/**
+ * @name ResolverFixture
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async ({ source }) => 'AUDIO_URL');
+const music = { name: '样本', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] };
+send(EVENT_NAMES.inited, { sources: { wy: music, tx: music, kw: music } });"#;
+        let meta = engine
+            .install_plugin_from_code(&code.replace("AUDIO_URL", url), None)
+            .await
+            .unwrap();
+        assert_eq!(meta.lx_supported_platforms, ["tx", "wy"]);
+        meta.id
+    }
+
+    #[test]
+    fn conflicting_versions_never_pass_the_match_threshold() {
+        let original = song();
+        for version in [
+            "Live",
+            "伴奏",
+            "纯音乐",
+            "现场",
+            "粤语版",
+            "钢琴版",
+            "Remix",
+            "试听",
+        ] {
+            let mut other = original.clone();
+            other.title = format!("测试曲（{version}）");
+            other.duration_sec = Some(273.0);
+            assert_eq!(score_candidate(&original, &other), 0, "{version}");
+            assert_eq!(score_candidate(&other, &original), 0, "{version}");
+            assert!(score_candidate(&other, &other) >= 65);
+        }
+    }
+
+    #[tokio::test]
+    async fn scanned_copy_requires_identity_duration_and_quality_and_can_be_bypassed() {
+        let dir = TempDir::new().unwrap();
+        let engine = WhaleEngine::new(isolated_config(&dir)).unwrap();
+        let track = song();
+        let file = dir.path().join("song.flac");
+        std::fs::write(&file, b"fLaCfixture").unwrap();
+        let mut local = LocalTrack {
+            id: "scan".into(),
+            file_path: file.to_string_lossy().into_owned(),
+            title: track.title.clone(),
+            artist: String::new(),
+            album: None,
+            duration_sec: track.duration_sec,
+            file_size: 11,
+            mtime: 1,
+            format: "flac".into(),
+        };
+        for (artist, duration) in [("", 272.0), ("测试歌手甲", 272.0), ("测试歌手", 60.0)] {
+            local.artist = artist.into();
+            local.duration_sec = Some(duration);
+            engine.db.upsert_local_track(&local).unwrap();
+            assert!(engine
+                .resolve_playable_by_quality_id(&track, Some("super"), true)
+                .await
+                .is_err());
+        }
+        local.duration_sec = track.duration_sec;
+        engine.db.upsert_local_track(&local).unwrap();
+        assert!(engine
+            .resolve_playable_by_quality_id(&track, Some("standard"), true)
+            .await
+            .is_err());
+        let src = engine
+            .resolve_playable_by_quality_id(&track, Some("super"), true)
+            .await
+            .unwrap();
+        assert_eq!(src.resolved_plugin_id.as_deref(), Some("local_library"));
+        engine.report_playback_failure(&track.uid, "local_library");
+        assert!(engine
+            .resolve_playable_by_quality_id(&track, Some("super"), true)
+            .await
+            .is_err());
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn lower_download_survives_offline_and_failed_copy_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let engine = WhaleEngine::new(isolated_config(&dir)).unwrap();
+        let track = song();
+        let file = dir.path().join("download.mp3");
+        engine.db.upsert_track(&track).unwrap();
+        engine
+            .db
+            .insert_download_task(&DownloadTask {
+                id: "offline".into(),
+                track_uid: track.uid.clone(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: None,
+                duration_sec: track.duration_sec,
+                artwork_url: None,
+                quality: AudioQuality::Low,
+                state: DownloadState::Completed,
+                received_bytes: 10,
+                total_bytes: Some(10),
+                temp_path: String::new(),
+                final_path: Some(file.to_string_lossy().into_owned()),
+                error_msg: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        std::fs::write(&file, b"<html>404").unwrap();
+        assert!(engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .is_err());
+        std::fs::write(&file, b"ID3fixture").unwrap();
+        let hit = engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        assert_eq!(hit.quality, AudioQuality::Low);
+        assert_eq!(hit.resolved_plugin_id.as_deref(), Some("local_download"));
+        // 存量库可能同时有无损和标准两个副本。上限排除无损后仍应命中标准。
+        let lossless = dir.path().join("higher.flac");
+        std::fs::write(&lossless, b"fLaCfixture").unwrap();
+        let mut higher = engine.db.find_completed_download(&track.uid).unwrap().unwrap();
+        higher.id = "higher".into();
+        higher.final_path = Some(lossless.to_string_lossy().into_owned());
+        higher.quality = AudioQuality::Super;
+        engine.db.insert_download_task(&higher).unwrap();
+        let low = engine.resolve_playable_by_quality_id(&track, Some("low"), true).await.unwrap();
+        assert_eq!(low.quality, AudioQuality::Low);
+        engine.report_playback_failure(&track.uid, "local_download");
+        assert!(engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .is_err());
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn three_http_preflight_failures_open_the_platform_circuit() {
+        let dir = TempDir::new().unwrap();
+        let engine = WhaleEngine::new(isolated_config(&dir)).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(path("/dead"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(3)
+            .mount(&server)
+            .await;
+        install_lx(&engine, &format!("{}/dead", server.uri())).await;
+        for _ in 0..4 {
+            assert!(engine
+                .resolve_playable_by_quality_id(&song(), Some("320k"), true)
+                .await
+                .is_err());
+        }
+        let scores = engine.list_platform_source_scores().unwrap();
+        assert!(scores.iter().find(|p| p.platform_id == "wy").unwrap().sources[0].in_cooldown);
+        assert!(!scores.iter().find(|p| p.platform_id == "tx").unwrap().sources[0].in_cooldown);
+    }
+
+    #[tokio::test]
+    async fn cross_platform_route_beats_lower_official_and_reports_to_actual_platform() {
+        // 原平台仅有 128k，候选平台的 LX 能给 320k；坏源上报始终传原曲 UID。
+        let dir = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let mut config = isolated_config(&dir);
+        config.register_builtins = true;
+        let registry = PlatformRegistry::with_endpoints(
+            reqwest::Client::new(),
+            server.uri(),
+            format!("{}/qq", server.uri()),
+            server.uri(),
+        );
+        let engine = WhaleEngine::with_platforms(config, registry).unwrap();
+        engine.set_plugin_enabled("kg", false).unwrap();
+        let mut settings = engine.get_settings().unwrap();
+        settings.fallback_policy = FallbackPolicy::LosslessOverOriginal;
+        engine.save_settings(&settings).unwrap();
+        Mock::given(path("/eapi/song/enhance/player/url"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"url": "https://fixture.invalid/low.mp3", "type": "mp3", "br": 128000}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/qq"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "req_0": {"code": 0, "data": {
+                    "body": {"song": {"list": [{"mid": "candidate", "name": "测试曲",
+                        "singer": [{"name": "测试歌手"}], "interval": 272}]}},
+                    "midurlinfo": []
+                }}
+            })))
+            .mount(&server)
+            .await;
+        let id = install_lx(&engine, "https://fixture.invalid/high.mp3").await;
+        let track = song();
+        engine.report_playback_failure(&track.uid, &id);
+        let selected = engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        assert!(selected.fallback_used);
+        assert_eq!(selected.quality, AudioQuality::High);
+        assert_eq!(selected.resolved_plugin_id.as_deref(), Some(id.as_str()));
+        // 从内存再次命中后，仍需使用跨平台候选的标识和评分分区。
+        engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        assert!(!engine.report_source_duration_check(&track.uid, Some("wy"), &id, 272.0, 45.0));
+        engine.report_playback_failure(&track.uid, &id);
+        let scores = engine.list_platform_source_scores().unwrap();
+        let tx = &scores.iter().find(|p| p.platform_id == "tx").unwrap().sources[0];
+        let wy = &scores.iter().find(|p| p.platform_id == "wy").unwrap().sources[0];
+        assert!(tx.accuracy_score < wy.accuracy_score);
+        assert!(tx.retry_rate > 0.0);
+        let retried = engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        assert_eq!(retried.quality, AudioQuality::Low);
+        assert_eq!(retried.resolved_plugin_id.as_deref(), Some("wy"));
+    }
+
+    #[tokio::test]
+    async fn cache_failure_clear_and_disable_discard_direct_urls() {
+        let dir = TempDir::new().unwrap();
+        let engine = WhaleEngine::new(isolated_config(&dir)).unwrap();
+        let server = MockServer::start().await;
+        // 禁止落盘，只计每次真正选路产生的预检请求。
+        let mut settings = engine.get_settings().unwrap();
+        settings.stream_cache_limit_mode = crate::models::StreamCacheLimitMode::Bytes;
+        settings.stream_cache_max_bytes = 0;
+        engine.save_settings(&settings).unwrap();
+        Mock::given(path("/audio"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xff; 8192]))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let id = install_lx(&engine, &format!("{}/audio", server.uri())).await;
+        let track = song();
+        for _ in 0..2 {
+            engine
+                .resolve_playable_by_quality_id(&track, Some("high"), true)
+                .await
+                .unwrap();
+        }
+        let generation = engine.stream_cache.current_generation();
+        assert!(!engine.report_source_duration_check(&track.uid, Some("wy"), "stream_cache", 272.0, 45.0));
+        assert!(engine.stream_cache.current_generation() > generation);
+        assert!(engine.resolver.is_track_source_failed(&track.uid, "stream_cache"));
+        engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        engine.clear_stream_cache().unwrap();
+        engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .unwrap();
+        engine.set_plugin_enabled(&id, false).unwrap();
+        assert!(engine
+            .resolve_playable_by_quality_id(&track, Some("high"), true)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn update_and_inspection_preserve_last_user_choice() {
+        let dir = TempDir::new().unwrap();
+        let engine = WhaleEngine::new(isolated_config(&dir)).unwrap();
+        let id = install_lx(&engine, "https://fixture.invalid/song").await;
+        let previous = engine.db.get_plugin(&id).unwrap().unwrap();
+        engine.set_plugin_enabled(&id, false).unwrap();
+        let mut next = previous.clone();
+        next.code.push_str("\n// 新版");
+        next.version = "2".into();
+        assert!(engine.apply_lx_updates(vec![None, None]).is_err());
+        assert_eq!(
+            engine
+                .apply_lx_updates(vec![None, Some((previous.code.clone(), next.clone()))])
+                .unwrap(),
+            1
+        );
+        engine.db.update_lx_capabilities(&previous, "{}").unwrap();
+        let current = engine.db.get_plugin(&id).unwrap().unwrap();
+        assert!(!current.enabled);
+        assert_eq!(current.meta_json, next.meta_json);
+        assert_eq!(
+            engine
+                .apply_lx_updates(vec![Some((next.code.clone(), next.clone()))])
+                .unwrap(),
+            0
+        );
+        engine.remove_plugin(&id).unwrap();
+        assert!(!engine.db.update_lx_script(&next.code, &previous).unwrap());
+        engine.db.update_lx_capabilities(&current, "{}").unwrap();
+        assert!(engine.db.get_plugin(&id).unwrap().is_none());
     }
 }

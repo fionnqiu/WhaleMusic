@@ -32,6 +32,14 @@ fn build_minimal_mp3_bytes() -> Vec<u8> {
     out
 }
 
+// 383 帧 MPEG-1 Layer III 约 10 秒，分别使用实际 128/320 kbps 帧头与长度。
+fn download_mp3_sample(high: bool) -> Vec<u8> {
+    let (size, bitrate) = if high { (1044, 0xe0) } else { (417, 0x90) };
+    let mut frame = vec![0; size];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
+    frame.repeat(383)
+}
+
 fn build_minimal_flac_bytes() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"fLaC");
@@ -45,10 +53,11 @@ fn build_minimal_flac_bytes() -> Vec<u8> {
     streaminfo[11] = 0xC4;
     streaminfo[12] = 0x42;
     streaminfo[13] = 0xF0;
-    streaminfo[17] = 0x01;
+    // FLAC STREAMINFO 和填充块与测试曲目时长、远端预检条件一致。
+    streaminfo[14..18].copy_from_slice(&441_000u32.to_be_bytes());
     out.extend_from_slice(&streaminfo);
-    out.extend_from_slice(&[0x81, 0x00, 0x00, 0x10]);
-    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&[0x81, 0x00, 0x10, 0x00]);
+    out.extend_from_slice(&[0u8; 4096]);
     out.extend_from_slice(&[0xFF, 0xF8, 0x69, 0x00, 0x00, 0x00]);
     out
 }
@@ -59,6 +68,7 @@ fn build_minimal_jpeg_bytes() -> Vec<u8> {
 
 fn new_engine(dir: &Path, timeout_ms: u64) -> WhaleEngine {
     let mut cfg = EngineConfig::with_data_dir(dir);
+    cfg.preflight_remote_urls = false;
     cfg.runtime_config = RuntimeConfig {
         timeout_ms,
         ..RuntimeConfig::default()
@@ -465,7 +475,7 @@ async fn test_downloader_range_resume_corrupt_rejection_and_lofty_tags() {
     let server = MockServer::start().await;
     let base = server.uri();
 
-    let mp3_bytes = build_minimal_mp3_bytes();
+    let mp3_bytes = download_mp3_sample(false);
     let flac_bytes = build_minimal_flac_bytes();
     let jpeg_bytes = build_minimal_jpeg_bytes();
 
@@ -979,9 +989,8 @@ async fn test_search_all_merges_dedupes_and_skips_failing_platform() {
         format!("{base}/musicu.fcg"),
         format!("{base}/tx_lyric"),
     );
-    // Focus this partial-failure test on `wy` + `tx` by disabling `kg` and `kw`.
+    // Focus this partial-failure test on `wy` + `tx` by disabling `kg`.
     engine.set_plugin_enabled("kg", false).unwrap();
-    engine.set_plugin_enabled("kw", false).unwrap();
 
     let res = engine.search_all("测试", 1, SearchType::Music).await.unwrap();
     assert_eq!(res.sources_searched, 2);
@@ -997,7 +1006,6 @@ async fn test_search_all_merges_dedupes_and_skips_failing_platform() {
         format!("{base}/tx_lyric"),
     );
     engine_fail.set_plugin_enabled("kg", false).unwrap();
-    engine_fail.set_plugin_enabled("kw", false).unwrap();
     let partial = engine_fail.search_all("测试", 1, SearchType::Music).await.unwrap();
     assert_eq!(partial.sources_searched, 1);
     assert_eq!(partial.sources_failed, 1);
@@ -1012,11 +1020,11 @@ async fn test_builtin_sources_register_once_and_stay_deleted() {
 
     let engine = new_engine_with_builtins(&path);
     let metas = engine.list_plugins().unwrap();
-    assert_eq!(metas.iter().filter(|m| m.source_kind == "builtin_platform").count(), 4);
+    assert_eq!(metas.iter().filter(|m| m.source_kind == "builtin_platform").count(), 3);
     assert!(metas.iter().any(|m| m.id == "wy" && m.enabled));
     assert!(metas.iter().any(|m| m.id == "tx" && m.enabled));
     assert!(metas.iter().any(|m| m.id == "kg" && m.enabled));
-    assert!(metas.iter().any(|m| m.id == "kw" && m.enabled));
+    assert!(!metas.iter().any(|m| m.id == "kw"));
     for p in metas.iter().filter(|m| m.source_kind == "builtin_platform") {
         assert!(p.supported_search_types.contains(&"artist".to_string()));
     }
@@ -1044,6 +1052,7 @@ async fn test_restore_builtins_only_revives_deleted_ones() {
     let plugins = engine.list_plugins().unwrap();
     assert!(plugins.iter().find(|m| m.id == "wy").unwrap().enabled);
     assert!(!plugins.iter().find(|m| m.id == "tx").unwrap().enabled);
+    assert!(plugins.iter().all(|m| m.id != "kw"));
     assert!(engine.restore_builtin_plugins().unwrap().is_empty());
 }
 
@@ -1179,6 +1188,7 @@ async fn test_legacy_musicfree_database_migration_to_lx() {
 
             INSERT INTO plugins VALUES ('builtin_netease', '网易云音乐（内置）', '1.0.0', NULL, '', 1, '{"cookie":"legacy_ck"}', '{}', 1000, NULL);
             INSERT INTO plugins VALUES ('builtin_qq', 'QQ 音乐（内置）', '1.0.0', NULL, '', 0, '{}', '{}', 1000, NULL);
+            INSERT INTO plugins VALUES ('kw', '酷我音乐', '2.2.0', 'https://www.kuwo.cn', '', 1, '{}', '{"sourceKind":"builtin_platform"}', 1000, NULL);
             INSERT INTO plugins VALUES ('old_mf_plugin', 'LegacyMF', '1.0.0', NULL, 'module.exports = { platform: "Old" };', 1, '{}', '{}', 1000, NULL);
             INSERT INTO subscriptions VALUES ('sub-1', 'OldSub', 'https://example.com/plugins.json', NULL, 1000, NULL);
 
@@ -1199,7 +1209,7 @@ async fn test_legacy_musicfree_database_migration_to_lx() {
     let engine = new_engine_with_builtins(tmp.path());
 
     let plugins = engine.list_plugins().unwrap();
-    assert!(plugins.iter().all(|p| p.id != "builtin_netease" && p.id != "builtin_qq" && p.id != "old_mf_plugin"));
+    assert!(plugins.iter().all(|p| p.id != "builtin_netease" && p.id != "builtin_qq" && p.id != "old_mf_plugin" && p.id != "kw"));
     let wy = plugins.iter().find(|p| p.id == "wy").unwrap();
     assert!(wy.enabled);
     assert_eq!(wy.user_vars_values.get("cookie").map(String::as_str), Some("legacy_ck"));
@@ -1229,7 +1239,7 @@ async fn test_legacy_musicfree_database_migration_to_lx() {
 }
 
 #[tokio::test]
-async fn test_kg_kw_platforms_artist_album_details_sort_and_strict_source_switch() {
+async fn test_kg_platform_artist_album_details_sort_and_strict_source_switch() {
     let server = MockServer::start().await;
     let base = server.uri();
 
@@ -1340,19 +1350,29 @@ async fn test_kg_kw_platforms_artist_album_details_sort_and_strict_source_switch
         .mount(&server)
         .await;
 
-    // Kugou (`kg`) mocks: HAS "晴天"
+    // Kugou (`kg`) mocks: HAS "晴天" plus an unrelated cover song -> unrelated song must be EXCLUDED by find_track_sources!
     Mock::given(method("GET"))
         .and(path("/song_search_v2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": {
-                "lists": [{
-                    "FileHash": "KGHASH001",
-                    "SongName": "晴天",
-                    "SingerName": "周杰伦",
-                    "AlbumName": "叶惠美",
-                    "AlbumID": "8801",
-                    "Duration": 269
-                }]
+                "lists": [
+                    {
+                        "FileHash": "KGHASH001",
+                        "SongName": "晴天",
+                        "SingerName": "周杰伦",
+                        "AlbumName": "叶惠美",
+                        "AlbumID": "8801",
+                        "Duration": 269
+                    },
+                    {
+                        "FileHash": "KGHASH_UNRELATED",
+                        "SongName": "完全无关的翻唱",
+                        "SingerName": "路人歌手",
+                        "AlbumName": "合集",
+                        "AlbumID": "8802",
+                        "Duration": 200
+                    }
+                ]
             }
         })))
         .mount(&server)
@@ -1372,21 +1392,6 @@ async fn test_kg_kw_platforms_artist_album_details_sort_and_strict_source_switch
             "data": {
                 "info": [{ "hash": "KGHASH001", "filename": "周杰伦 - 晴天", "duration": 269 }]
             }
-        })))
-        .mount(&server)
-        .await;
-
-    // Kuwo (`kw`) mocks: only returns an unrelated cover song -> should be EXCLUDED by find_track_sources!
-    Mock::given(method("GET"))
-        .and(path("/r.s"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "abslist": [{
-                "MUSICRID": "MUSIC_998877",
-                "SONGNAME": "完全无关的翻唱",
-                "ARTIST": "路人歌手",
-                "ALBUM": "合集",
-                "DURATION": "200"
-            }]
         })))
         .mount(&server)
         .await;
@@ -1431,7 +1436,7 @@ async fn test_kg_kw_platforms_artist_album_details_sort_and_strict_source_switch
         .unwrap();
     assert_eq!(kg_album.tracks[0].plugin_id, "kg");
 
-    // 4. find_track_sources returns ONLY platforms that have the song (wy, tx, kg), excluding `kw`
+    // 4. find_track_sources returns ONLY platforms that have the matching song (wy, tx, kg) and excludes unrelated covers
     let wy_track = Track {
         uid: "wy:1001".to_string(),
         plugin_id: "wy".to_string(),
@@ -1448,7 +1453,10 @@ async fn test_kg_kw_platforms_artist_album_details_sort_and_strict_source_switch
     assert!(source_ids.contains(&"wy"));
     assert!(source_ids.contains(&"tx"));
     assert!(source_ids.contains(&"kg"));
-    assert!(!source_ids.contains(&"kw"), "unrelated kw result must be filtered out");
+    assert!(
+        sources.iter().all(|s| s.track.title != "完全无关的翻唱"),
+        "unrelated candidate result must be filtered out"
+    );
 
     // 5. Strict single-source playback (`resolve_playable_for_source`) does NOT jump from `tx` to `wy`
     let tx_cand = sources.into_iter().find(|s| s.plugin_id == "tx").unwrap().track;
@@ -1573,7 +1581,7 @@ async fn test_qq_search_falls_back_cleanly_on_rate_limit_2001() {
 }
 
 #[tokio::test]
-async fn test_bundled_17_lx_sources_registration_and_top5_defaults() {
+async fn test_bundled_16_lx_sources_registration_and_all_enabled_defaults() {
     let tmp = TempDir::new().unwrap();
     let cfg = EngineConfig::with_data_dir(tmp.path());
     assert!(cfg.register_builtin_lx_sources);
@@ -1585,26 +1593,26 @@ async fn test_bundled_17_lx_sources_registration_and_top5_defaults() {
         .filter(|p| p.source_kind == "lx_source")
         .collect();
     assert_eq!(lx_sources.len(), 16);
-
-    let enabled_ids: Vec<&str> = lx_sources
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.id.as_str())
-        .collect();
-    assert_eq!(
-        enabled_ids,
-        vec![
-            "lx_builtin_qingliang",
-            "lx_builtin_xinglan",
-            "lx_builtin_qdy",
-            "lx_builtin_xinghai",
-        ]
+    assert!(
+        lx_sources.iter().all(|p| p.enabled),
+        "all 16 bundled LX sources must be enabled by default"
     );
 
+    // Manually disabling a bundled LX source persists across relaunches (migration marker prevents override).
+    engine.set_plugin_enabled("lx_builtin_fish", false).unwrap();
+    let relaunched = WhaleEngine::new(EngineConfig::with_data_dir(tmp.path())).unwrap();
+    let fish = relaunched
+        .list_plugins()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "lx_builtin_fish")
+        .unwrap();
+    assert!(!fish.enabled);
+
     // Deleting a bundled LX source removes it from active list, and restore revives only the deleted one.
-    engine.remove_plugin("lx_builtin_qingliang").unwrap();
+    relaunched.remove_plugin("lx_builtin_qingliang").unwrap();
     assert_eq!(
-        engine
+        relaunched
             .list_plugins()
             .unwrap()
             .into_iter()
@@ -1612,10 +1620,10 @@ async fn test_bundled_17_lx_sources_registration_and_top5_defaults() {
             .count(),
         15
     );
-    let restored = engine.restore_builtin_lx_sources().unwrap();
+    let restored = relaunched.restore_builtin_lx_sources().unwrap();
     assert_eq!(restored, vec!["lx_builtin_qingliang".to_string()]);
     assert_eq!(
-        engine
+        relaunched
             .list_plugins()
             .unwrap()
             .into_iter()
@@ -1623,6 +1631,25 @@ async fn test_bundled_17_lx_sources_registration_and_top5_defaults() {
             .count(),
         16
     );
+
+    // Simulate a legacy DB row from the old "top 4 only" version (`isBuiltinLx` without `defaultEnabledV2`, `enabled = 0`).
+    drop(relaunched);
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("whalemusic.db")).unwrap();
+        conn.execute(
+            "UPDATE plugins SET enabled = 0, meta_json = '{\"sourceKind\":\"lx_source\",\"isBuiltinLx\":true}' WHERE id = 'lx_builtin_changqing'",
+            [],
+        )
+        .unwrap();
+    }
+    let upgraded = WhaleEngine::new(EngineConfig::with_data_dir(tmp.path())).unwrap();
+    let changqing = upgraded
+        .list_plugins()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "lx_builtin_changqing")
+        .unwrap();
+    assert!(changqing.enabled, "legacy disabled bundled LX source should upgrade to enabled");
 }
 
 #[tokio::test]
@@ -2074,7 +2101,8 @@ async fn test_stream_cache_offline_reuse_and_count_limit() {
     use whale_core::models::{PlayableSource, StreamCacheLimitMode};
 
     let server = MockServer::start().await;
-    let fake_audio = vec![0x49u8; 16 * 1024]; // 16 KiB valid payload
+    let mut fake_audio = build_minimal_mp3_bytes();
+    fake_audio.resize(16 * 1024, 0u8); // 16 KiB valid MP3 payload with ID3 magic header
 
     Mock::given(method("GET"))
         .and(path("/audio/song1.mp3"))
@@ -2355,20 +2383,40 @@ async fn test_dynamic_available_qualities_and_auto_highest_resolution() {
     assert_eq!(low_src.quality_id.as_deref(), Some("128k"));
 }
 
+// 失败事件直接给出原因，期限到达后终止断言，避免等待已不可能到达的完成事件。
+async fn expect_download_completed(
+    rx: &mut tokio::sync::broadcast::Receiver<whale_core::WhaleEvent>,
+    expected_id: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout_at(deadline, rx.recv()).await
+            .expect("等待下载完成超时").expect("下载事件接收失败");
+        if let whale_core::WhaleEvent::DownloadStateChanged { task_id, state, error, .. } = event {
+            if task_id != expected_id { continue; }
+            match state {
+                DownloadState::Completed => return,
+                DownloadState::Failed | DownloadState::Cancelled => panic!("下载未完成：{error:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() {
     let server = MockServer::start().await;
-    let mp3_bytes = build_minimal_mp3_bytes();
+    let mp3_bytes = download_mp3_sample(false);
     let flac_bytes = build_minimal_flac_bytes();
 
     Mock::given(method("GET"))
         .and(path("/audio_low.mp3"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(mp3_bytes.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(mp3_bytes))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/audio_high.mp3"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(mp3_bytes))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(download_mp3_sample(true)))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -2403,7 +2451,7 @@ async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() 
         title: "兰亭序".to_string(),
         artist: "周杰伦".to_string(),
         album: Some("魔杰座".to_string()),
-        duration_sec: Some(253.0),
+        duration_sec: Some(10.0),
         artwork_url: None,
         extra_json: r#"{"source":"wy","songmid":"upgrade_01"}"#.to_string(),
     };
@@ -2421,19 +2469,7 @@ async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() 
     assert_eq!(low_tasks.len(), 1);
     let low_id = low_tasks[0].id.clone();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(Ok(whale_core::WhaleEvent::DownloadStateChanged {
-            task_id,
-            state: DownloadState::Completed,
-            ..
-        })) = tokio::time::timeout_at(deadline, rx.recv()).await
-        {
-            if task_id == low_id {
-                break;
-            }
-        }
-    }
+    expect_download_completed(&mut rx, &low_id).await;
     let after_low = engine.list_downloads().unwrap();
     assert_eq!(after_low.len(), 1);
     assert_eq!(after_low[0].quality, AudioQuality::Low);
@@ -2450,19 +2486,7 @@ async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() 
         .await
         .unwrap();
     let high_id = high_tasks[0].id.clone();
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(Ok(whale_core::WhaleEvent::DownloadStateChanged {
-            task_id,
-            state: DownloadState::Completed,
-            ..
-        })) = tokio::time::timeout_at(deadline2, rx.recv()).await
-        {
-            if task_id == high_id {
-                break;
-            }
-        }
-    }
+    expect_download_completed(&mut rx, &high_id).await;
     let after_high = engine.list_downloads().unwrap();
     assert_eq!(after_high.len(), 1);
     assert_eq!(after_high[0].quality, AudioQuality::High);
@@ -2480,19 +2504,7 @@ async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() 
         .await
         .unwrap();
     let super_id = super_tasks[0].id.clone();
-    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(Ok(whale_core::WhaleEvent::DownloadStateChanged {
-            task_id,
-            state: DownloadState::Completed,
-            ..
-        })) = tokio::time::timeout_at(deadline3, rx.recv()).await
-        {
-            if task_id == super_id {
-                break;
-            }
-        }
-    }
+    expect_download_completed(&mut rx, &super_id).await;
     let after_super = engine.list_downloads().unwrap();
     assert_eq!(after_super.len(), 1);
     assert_eq!(after_super[0].quality, AudioQuality::Super);
@@ -2508,9 +2520,8 @@ async fn test_download_quality_upgrade_replaces_lower_quality_file_and_record() 
 #[tokio::test]
 async fn test_concurrent_lx_race_and_coarse_quality_stream_cache_fast_hit() {
     let server = MockServer::start().await;
-    // 构造超过 stream_cache 最小校验阈值的有效音频负载
-    let mut mp3_bytes = build_minimal_mp3_bytes();
-    mp3_bytes.resize(32 * 1024, 0u8);
+    // 以真实帧时长验证缓存命中，避免把短音频扩容成伪造的长歌。
+    let mp3_bytes = download_mp3_sample(false);
 
     // 模拟高优先级音源响应极慢（1500ms），低优先级音源秒回（0ms）
     Mock::given(method("GET"))
@@ -2610,7 +2621,7 @@ send(EVENT_NAMES.inited, {{
         title: "七里香".to_string(),
         artist: "周杰伦".to_string(),
         album: Some("七里香".to_string()),
-        duration_sec: Some(299.0),
+        duration_sec: Some(10.0),
         artwork_url: None,
         extra_json: r#"{"source":"wy","songmid":"race_fast_01"}"#.to_string(),
     };
@@ -2682,7 +2693,7 @@ async fn test_delete_download_task_keep_or_delete_file() {
     let tmp = TempDir::new().unwrap();
     let server = MockServer::start().await;
     let base = server.uri();
-    let mp3_bytes = build_minimal_mp3_bytes();
+    let mp3_bytes = download_mp3_sample(false);
     Mock::given(method("GET"))
         .and(path("/dl/song.mp3"))
         .respond_with(
@@ -2719,7 +2730,7 @@ send(EVENT_NAMES.inited, {{
         artist: "Tester".to_string(),
         album: Some("Album".to_string()),
         artwork_url: None,
-        duration_sec: Some(120.0),
+        duration_sec: Some(10.0),
         extra_json: "{}".to_string(),
     };
     let t2 = Track {
@@ -2730,7 +2741,7 @@ send(EVENT_NAMES.inited, {{
         artist: "Tester".to_string(),
         album: Some("Album".to_string()),
         artwork_url: None,
-        duration_sec: Some(120.0),
+        duration_sec: Some(10.0),
         extra_json: "{}".to_string(),
     };
 
@@ -2773,4 +2784,268 @@ send(EVENT_NAMES.inited, {{
     assert!(!p2.exists(), "delete_file=true 时应删除已下载音频");
     assert!(engine.get_track(&t2.uid).unwrap().is_some());
     assert!(engine.list_downloads().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_standard_quality_never_upgrades_to_lossless_and_scores_rank_lx_sources() {
+    let server = MockServer::start().await;
+
+    // 模拟官方 wy 返回无损 FLAC（用户设置高品质时绝不能越级跳无损）
+    Mock::given(method("POST"))
+        .and(path("/eapi/song/enhance/player/url"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "url": "http://m7c.music.126.net/over_tier.flac", "type": "flac", "br": 999000 }]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let base = server.uri();
+    let engine = new_engine_with_mock_platforms(
+        tmp.path(),
+        base.clone(),
+        format!("{base}/musicu.fcg"),
+        format!("{base}/tx_lyric"),
+    );
+
+    // 安装两个支持 wy + tx 的 LX 音源：A 初始优先级更高（priority 更小），但故意让 A 在 wy 上报错失败
+    let lx_a = r#"
+/**
+ * @name LXScoreA
+ * @version 1.0.0
+ * @author Test
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async ({ source, info }) => {
+  if (source === 'wy') {
+    throw new Error('simulated upstream error');
+  }
+  return `https://cdn.example.com/a/${source}/${info.type}.mp3`;
+});
+send(EVENT_NAMES.inited, {
+  openDevTools: false,
+  sources: {
+    wy: { name: "网易云", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] },
+    tx: { name: "QQ", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] }
+  }
+});
+"#;
+    let lx_b = r#"
+/**
+ * @name LXScoreB
+ * @version 1.0.0
+ * @author Test
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async ({ source, info }) => {
+  return `https://cdn.example.com/b/${source}/${info.type}.mp3`;
+});
+send(EVENT_NAMES.inited, {
+  openDevTools: false,
+  sources: {
+    wy: { name: "网易云", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] },
+    tx: { name: "QQ", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] }
+  }
+});
+"#;
+
+    let meta_a = engine.install_plugin_from_code(lx_a, None).await.unwrap();
+    let meta_b = engine.install_plugin_from_code(lx_b, None).await.unwrap();
+    assert!(meta_a.priority < meta_b.priority);
+
+    let track_wy = Track {
+        uid: "wy:std_cap_01".to_string(),
+        plugin_id: "wy".to_string(),
+        raw_id: "std_cap_01".to_string(),
+        title: "晴天".to_string(),
+        artist: "周杰伦".to_string(),
+        album: None,
+        duration_sec: Some(269.0),
+        artwork_url: None,
+        extra_json: r#"{"source":"wy","songmid":"std_cap_01"}"#.to_string(),
+    };
+
+    // 1. 以「高品质（standard）」解析：绝不能跳无损 FLAC，且应由 LX B 返回 320k MP3（方案 A）
+    let resolved = engine
+        .resolve_playable_by_quality_id(&track_wy, Some("standard"), true)
+        .await
+        .unwrap();
+    assert_ne!(
+        resolved.quality,
+        AudioQuality::Super,
+        "设置高品质时严禁越级返回无损音质"
+    );
+    assert_eq!(resolved.quality, AudioQuality::High);
+    assert_eq!(resolved.quality_id.as_deref(), Some("320k"));
+    assert_eq!(resolved.resolved_plugin_id.as_deref(), Some(meta_b.id.as_str()));
+
+    // 2. 查看三平台评分列表（方案 B：仅展示 LX 音源，且 wy 上 B 评分高于报错的 A，tx 上 A/B 分数不受 wy 影响）
+    let groups = engine.list_platform_source_scores().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(
+        groups.iter().map(|g| g.platform_id.as_str()).collect::<Vec<_>>(),
+        vec!["wy", "tx", "kg"]
+    );
+    let wy_group = groups.iter().find(|g| g.platform_id == "wy").unwrap();
+    let tx_group = groups.iter().find(|g| g.platform_id == "tx").unwrap();
+    assert!(wy_group.sources.iter().all(|s| s.source_id != "wy"));
+    let wy_a = wy_group.sources.iter().find(|s| s.source_id == meta_a.id).unwrap();
+    let wy_b = wy_group.sources.iter().find(|s| s.source_id == meta_b.id).unwrap();
+    assert!(
+        wy_b.total_score > wy_a.total_score,
+        "wy 上成功的 B({:.1}) 评分应高于报错的 A({:.1})",
+        wy_b.total_score,
+        wy_a.total_score
+    );
+    assert_eq!(wy_group.sources[0].source_id, meta_b.id);
+
+    let tx_a = tx_group.sources.iter().find(|s| s.source_id == meta_a.id).unwrap();
+    let tx_b = tx_group.sources.iter().find(|s| s.source_id == meta_b.id).unwrap();
+    assert!(
+        (tx_a.total_score - tx_b.total_score).abs() < 0.01,
+        "wy 平台报错不应影响 tx 平台上的评分"
+    );
+
+    // 3. 验证流缓存上限保护与损坏文件自动清理
+    let cache_dir = tmp.path().join("stream_cache");
+    let cache_mgr = whale_core::downloader::StreamCacheManager::new(cache_dir.clone());
+    // 写入合法 FLAC 无损缓存：当请求 standard（上限 High）时不应越级命中该无损缓存
+    let mut flac_bytes = b"fLaC".to_vec();
+    flac_bytes.resize(16 * 1024, 0u8);
+    Mock::given(method("GET"))
+        .and(path("/valid.flac"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "audio/flac")
+                .set_body_bytes(flac_bytes),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bad_html.flac"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "audio/flac")
+                .set_body_bytes(b"<html><body>403 Forbidden</body></html>".repeat(400)),
+        )
+        .mount(&server)
+        .await;
+
+    let http = reqwest::Client::new();
+    let flac_src = whale_core::models::PlayableSource {
+        uri: format!("{}/valid.flac", server.uri()),
+        is_local: false,
+        headers: std::collections::HashMap::new(),
+        quality: AudioQuality::Super,
+        quality_id: Some("flac".to_string()),
+        quality_label: Some("无损 FLAC".to_string()),
+        mime_hint: Some("audio/flac".to_string()),
+        resolved_plugin_id: Some(meta_b.id.clone()),
+        fallback_used: false,
+        expires_at_ms: None,
+    };
+    cache_mgr
+        .cache_remote_source(
+            http.clone(),
+            "wy:cap_cache_test".to_string(),
+            flac_src,
+            whale_core::models::StreamCacheLimitMode::Bytes,
+            1024 * 1024 * 1024,
+            100,
+        )
+        .await;
+    assert!(
+        cache_mgr
+            .lookup_with_cap("wy:cap_cache_test", AudioQuality::Standard, Some(AudioQuality::High))
+            .is_none(),
+        "高品质上限不得越级命中已缓存的无损 FLAC"
+    );
+    assert!(
+        cache_mgr
+            .lookup_with_cap("wy:cap_cache_test", AudioQuality::Super, Some(AudioQuality::Super))
+            .is_some(),
+        "选择无损时应正常命中无损缓存"
+    );
+
+    // 伪装成音频的 HTML 响应不得落盘缓存
+    let bad_src = whale_core::models::PlayableSource {
+        uri: format!("{}/bad_html.flac", server.uri()),
+        is_local: false,
+        headers: std::collections::HashMap::new(),
+        quality: AudioQuality::Super,
+        quality_id: Some("flac".to_string()),
+        quality_label: Some("无损 FLAC".to_string()),
+        mime_hint: Some("audio/flac".to_string()),
+        resolved_plugin_id: Some(meta_b.id.clone()),
+        fallback_used: false,
+        expires_at_ms: None,
+    };
+    cache_mgr
+        .cache_remote_source(
+            http,
+            "wy:corrupt_cache_test".to_string(),
+            bad_src,
+            whale_core::models::StreamCacheLimitMode::Bytes,
+            1024 * 1024 * 1024,
+            100,
+        )
+        .await;
+    assert!(
+        cache_mgr.lookup("wy:corrupt_cache_test", AudioQuality::Super).is_none(),
+        "HTML 伪装响应必须被魔数校验拦截，不得写入流缓存"
+    );
+
+    // 4. 重置评分后 wy 平台恢复初始一致分
+    engine.reset_source_scores(Some("wy")).unwrap();
+    let after_reset = engine.list_platform_source_scores().unwrap();
+    let wy_reset = after_reset.iter().find(|g| g.platform_id == "wy").unwrap();
+    let wy_a2 = wy_reset.sources.iter().find(|s| s.source_id == meta_a.id).unwrap();
+    let wy_b2 = wy_reset.sources.iter().find(|s| s.source_id == meta_b.id).unwrap();
+    assert!((wy_a2.total_score - wy_b2.total_score).abs() < 0.01);
+}
+
+#[test]
+fn score_candidate_rejects_short_duration_mismatch() {
+    let target = Track {
+        uid: "tx:target_432".to_string(),
+        plugin_id: "tx".to_string(),
+        raw_id: "target_432".to_string(),
+        title: "风华正茂".to_string(),
+        artist: "门尼".to_string(),
+        album: Some("风华正茂".to_string()),
+        duration_sec: Some(272.0), // 4:32
+        artwork_url: None,
+        extra_json: "{}".to_string(),
+    };
+    let short_wrong = Track {
+        uid: "wy:short_100".to_string(),
+        plugin_id: "wy".to_string(),
+        raw_id: "short_100".to_string(),
+        title: "风华正茂".to_string(),
+        artist: "门尼".to_string(),
+        album: Some("风华正茂".to_string()),
+        duration_sec: Some(60.0), // 1:00
+        artwork_url: None,
+        extra_json: "{}".to_string(),
+    };
+    let full_match = Track {
+        uid: "wy:full_431".to_string(),
+        plugin_id: "wy".to_string(),
+        raw_id: "full_431".to_string(),
+        title: "风华正茂".to_string(),
+        artist: "门尼".to_string(),
+        album: Some("风华正茂".to_string()),
+        duration_sec: Some(271.0), // 4:31
+        artwork_url: None,
+        extra_json: "{}".to_string(),
+    };
+    assert_eq!(
+        whale_core::resolver::score_candidate(&target, &short_wrong),
+        0,
+        "同歌名同歌手但时长为 1:00 vs 4:32 不应视为有效匹配"
+    );
+    assert!(
+        whale_core::resolver::score_candidate(&target, &full_match) >= 95,
+        "时长吻合的完整歌曲应保持高匹配分"
+    );
 }

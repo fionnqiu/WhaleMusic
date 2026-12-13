@@ -10,11 +10,14 @@ use crate::platforms::{clean_cdn_url, format_interval, PLATFORM_WY};
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const DEFAULT_WY_BASE: &str = "https://music.163.com";
 const CHART_NAMES: [&str; 4] = ["飙升榜", "新歌榜", "热歌榜", "原创榜"];
 const PAGE_SIZE: usize = 30;
+const SONG_DETAIL_BATCH: usize = 500;
+const ARTIST_PAGE_SIZE: usize = 100;
+const MAX_ARTIST_PAGES: usize = 1000;
 
 #[derive(Clone)]
 pub struct NeteasePlatform {
@@ -71,6 +74,11 @@ impl NeteasePlatform {
             .map_err(|e| WhaleError::NetworkError(format!("网易云接口请求失败: {e}")))?;
 
         if !resp.status().is_success() {
+            // 旧网关可能直接以 HTTP 状态表示作品路由不可用，交给分页调用方按页码决定是否回退。
+            let status = resp.status().as_u16();
+            if api_path == "/api/v1/artist/songs" && matches!(status, 404 | 405 | 501) {
+                return Ok(json!({ "code": status }));
+            }
             return Err(WhaleError::NetworkError(format!(
                 "网易云接口返回 HTTP {}",
                 resp.status().as_u16()
@@ -606,10 +614,80 @@ impl NeteasePlatform {
             .collect())
     }
 
+    /// 歌单返回的内嵌曲目可能截断或乱序。按完整索引补缺，批次返回顺序不参与排序。
+    async fn playlist_tracks(
+        &self,
+        playlist: &serde_json::Value,
+        cookie: Option<&str>,
+    ) -> Result<Vec<Track>, WhaleError> {
+        let embedded: Vec<_> = playlist["tracks"].as_array().into_iter().flatten()
+            .filter_map(|song| self.normalize_song(song))
+            .collect();
+        let Some(ids) = playlist["trackIds"].as_array().filter(|ids| !ids.is_empty()) else {
+            return Ok(embedded);
+        };
+
+        let mut seen = HashSet::new();
+        let mut order: Vec<_> = ids.iter()
+            .filter_map(|entry| id_string(Some(entry.get("id").unwrap_or(entry))))
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        let mut by_id = HashMap::new();
+        for track in embedded {
+            // 兼容索引不完整的旧响应，保留只出现在 tracks 中的有效曲目。
+            if seen.insert(track.raw_id.clone()) {
+                order.push(track.raw_id.clone());
+            }
+            by_id.insert(track.raw_id.clone(), track);
+        }
+        let missing: Vec<_> = order.iter()
+            .filter(|id| !by_id.contains_key(*id))
+            .map(|id| id.parse::<u64>().map_err(|_| {
+                WhaleError::PluginError("网易云歌单包含无效曲目标识".into())
+            }))
+            .collect::<Result<_, _>>()?;
+        for (index, batch) in missing.chunks(SONG_DETAIL_BATCH).enumerate() {
+            let label = format!("网易云歌单第 {} 批曲目", index + 1);
+            let entries: Vec<_> = batch.iter().map(|id| json!({"id": id})).collect();
+            // EAPI 要求两个字段均为序列化后的数组字符串。
+            let response = self.post_eapi(
+                "/api/v3/song/detail",
+                "/eapi/v3/song/detail",
+                json!({"c": json!(entries).to_string(), "ids": json!(batch).to_string()}),
+                cookie,
+            ).await.map_err(|e| WhaleError::PluginError(format!("{label}加载失败：{e}")))?;
+            let songs = Self::response_songs(&response, &label)?;
+            for track in songs.iter().filter_map(|song| self.normalize_song(song)) {
+                by_id.entry(track.raw_id.clone()).or_insert(track);
+            }
+            if batch.iter().any(|id| !by_id.contains_key(&id.to_string())) {
+                return Err(WhaleError::PluginError(format!("{label}返回不完整，请重试")));
+            }
+        }
+        Ok(order.iter().filter_map(|id| by_id.remove(id)).collect())
+    }
+
+    /// HTTP 成功仍可能携带业务错误，避免把错误页当成末页。
+    fn check_detail_code(response: &serde_json::Value, label: &str) -> Result<(), WhaleError> {
+        if let Some(code) = id_string(response.get("code")).filter(|code| code != "200") {
+            return Err(WhaleError::PluginError(format!("{label}加载失败，错误码 {code}")));
+        }
+        Ok(())
+    }
+
+    fn response_songs<'a>(
+        response: &'a serde_json::Value,
+        label: &str,
+    ) -> Result<&'a [serde_json::Value], WhaleError> {
+        Self::check_detail_code(response, label)?;
+        response["songs"].as_array().map(Vec::as_slice)
+            .ok_or_else(|| WhaleError::PluginError(format!("{label}缺少曲目列表")))
+    }
+
     pub async fn get_music_sheet_info(
         &self,
         extra_json: &str,
-        _page: u32,
+        page: u32,
         cookie: Option<&str>,
     ) -> Result<MusicSheet, WhaleError> {
         let parsed: serde_json::Value =
@@ -617,27 +695,24 @@ impl NeteasePlatform {
         let id = id_string(parsed.get("id"))
             .ok_or_else(|| WhaleError::InvalidArgument("歌单缺少 id".to_string()))?;
 
-        let val = self
-            .post_eapi(
+        // 端侧按页探测结束，只有第一页发起网络请求并返回完整歌单。
+        let val = if page > 1 {
+            serde_json::Value::Null
+        } else {
+            self.post_eapi(
                 "/api/v6/playlist/detail",
                 "/eapi/v6/playlist/detail",
                 json!({ "id": id, "n": 1000, "s": 0, "t": 0 }),
                 cookie,
-            )
-            .await?;
+            ).await?
+        };
+        Self::check_detail_code(&val, "网易云歌单")?;
 
         let pl = val
             .get("playlist")
             .or_else(|| val.get("result"))
             .unwrap_or(&val);
-        let tracks = pl
-            .get("tracks")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| self.normalize_song(s))
-            .collect();
+        let tracks = self.playlist_tracks(pl, cookie).await?;
 
         let sheet_id = id_string(pl.get("id")).unwrap_or(id);
         let title = pl
@@ -757,29 +832,101 @@ impl NeteasePlatform {
         })
     }
 
+    /// 首页不支持分页接口时返回空选项，已开始分页后禁止用热门歌曲覆盖作品列表。
+    async fn artist_songs(
+        &self,
+        artist_id: &str,
+        cookie: Option<&str>,
+        artist: &mut serde_json::Value,
+    ) -> Result<Option<Vec<Track>>, WhaleError> {
+        let mut tracks = Vec::new();
+        let mut offset = 0;
+        let mut seen = HashSet::new();
+        let mut total = None;
+        let mut promised_more = false;
+        for number in 1..=MAX_ARTIST_PAGES {
+            let label = format!("网易云歌手作品第 {number} 页");
+            let value = self.post_eapi(
+                "/api/v1/artist/songs",
+                "/eapi/v1/artist/songs",
+                json!({
+                    "id": artist_id, "offset": offset, "limit": ARTIST_PAGE_SIZE,
+                    "order": "hot", "private_cloud": true
+                }),
+                cookie,
+            ).await.map_err(|error| WhaleError::NetworkError(format!("{label}加载失败：{error}")))?;
+            if number == 1 {
+                let code = id_string(value.get("code"));
+                let unsupported = matches!(code.as_deref(), Some("404" | "405" | "501"));
+                let legacy_shape = matches!(code.as_deref(), None | Some("200"))
+                    && value["songs"].is_null();
+                if unsupported || legacy_shape {
+                    return Ok(None);
+                }
+            }
+            let songs = Self::response_songs(&value, &label)?;
+            if number == 1 {
+                if let Some(fields) = value["artist"].as_object() {
+                    // 作品接口可能只带部分歌手字段，保留搜索结果里的头像和名称。
+                    if let Some(metadata) = artist.as_object_mut() {
+                        metadata.extend(fields.clone());
+                    }
+                }
+            }
+            let before = tracks.len();
+            tracks.extend(songs.iter()
+                .filter_map(|song| self.normalize_song(song))
+                .filter(|track| seen.insert(track.raw_id.clone())));
+            // 偏移量按服务端原始条数推进，跨页重叠只在展示时去重。
+            offset += songs.len();
+            total = value["total"].as_u64().or(total);
+            let more = value["more"].as_bool().or_else(|| value["hasMore"].as_bool());
+            let has_next = more.or_else(|| total.map(|count| (offset as u64) < count));
+            if tracks.len() == before {
+                if !songs.is_empty() || promised_more || has_next == Some(true) {
+                    return Err(WhaleError::PluginError(format!("{label}未返回新曲目")));
+                }
+                return Ok(Some(tracks));
+            }
+            if !has_next.unwrap_or(songs.len() >= ARTIST_PAGE_SIZE) {
+                return Ok(Some(tracks));
+            }
+            promised_more = has_next == Some(true);
+        }
+        // 即使服务持续返回新标识且永远宣称还有下一页，也要有明确的终止条件。
+        Err(WhaleError::PluginError(format!("网易云歌手作品超过 {MAX_ARTIST_PAGES} 页")))
+    }
+
     pub async fn get_artist_works(
         &self,
         extra_json: &str,
-        _page: u32,
+        page: u32,
         cookie: Option<&str>,
     ) -> Result<MusicSheet, WhaleError> {
         let parsed: serde_json::Value = serde_json::from_str(extra_json).unwrap_or(json!({}));
         let artist_id = id_string(parsed.get("id").or_else(|| parsed.get("artistId")))
             .ok_or_else(|| WhaleError::InvalidArgument("缺少网易云歌手 ID".to_string()))?;
 
-        let api_path = format!("/api/v1/artist/{artist_id}");
-        let eapi_path = format!("/eapi/v1/artist/{artist_id}");
-        let val = self.post_eapi(&api_path, &eapi_path, json!({}), cookie).await?;
-
-        let artist_obj = val.get("artist").unwrap_or(&parsed);
-        let tracks = val
-            .get("hotSongs")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| self.normalize_song(s))
-            .collect();
+        let mut artist_obj = parsed;
+        let (tracks, subtitle) = if page > 1 {
+            (Vec::new(), "歌手作品")
+        } else if let Some(songs) = self.artist_songs(&artist_id, cookie, &mut artist_obj).await? {
+            (songs, "歌手作品")
+        } else {
+            let legacy = self.post_eapi(
+                &format!("/api/v1/artist/{artist_id}"),
+                &format!("/eapi/v1/artist/{artist_id}"),
+                json!({}), cookie,
+            ).await?;
+            Self::check_detail_code(&legacy, "网易云歌手热门歌曲")?;
+            let hot = legacy["hotSongs"].as_array().ok_or_else(|| {
+                WhaleError::PluginError("网易云歌手热门歌曲加载失败".into())
+            })?;
+            if let Some(artist) = legacy.get("artist") {
+                artist_obj = artist.clone();
+            }
+            (hot.iter().filter_map(|song| self.normalize_song(song)).collect(), "歌手热门歌曲")
+        };
 
         let title = artist_obj
             .get("name")
@@ -800,7 +947,7 @@ impl NeteasePlatform {
             plugin_id: PLATFORM_WY.to_string(),
             raw_id: artist_id,
             title,
-            artist: Some("歌手热门歌曲".to_string()),
+            artist: Some(subtitle.to_string()),
             cover_url,
             description,
             play_count: None,
@@ -1156,6 +1303,149 @@ fn parse_netease_vip_info(
         return (true, Some("音乐包".to_string()));
     }
     (false, None)
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    async fn fixture() -> (MockServer, NeteasePlatform) {
+        let server = MockServer::start().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let platform = NeteasePlatform::with_base_url(client, server.uri());
+        (server, platform)
+    }
+
+    // 直接比对现有 EAPI 封装生成的表单，错误的偏移量、字段类型或重复请求都会导致测试失败。
+    async fn expect_post(
+        server: &MockServer,
+        route: &str,
+        body: serde_json::Value,
+        response: serde_json::Value,
+    ) {
+        let params = netease_eapi_params(&format!("/api/{route}"), &body.to_string());
+        let expected = format!("params={params}");
+        Mock::given(method("POST"))
+            .and(path(format!("/eapi/{route}")))
+            .and(move |request: &Request| request.body == expected.as_bytes())
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn artist_page(server: &MockServer, offset: usize, response: serde_json::Value) {
+        expect_post(server, "v1/artist/songs", json!({
+            "id":"7", "offset":offset, "limit":100, "order":"hot", "private_cloud":true
+        }), response).await;
+    }
+
+    #[tokio::test]
+    async fn playlist_fetches_only_missing_ids_and_restores_index_order() {
+        let (server, platform) = fixture().await;
+        // 内嵌曲目倒序并缺首曲，索引混用字符串和数字，缺失部分跨两个批次。
+        let mut ids: Vec<_> = (1..=1501).map(|id| json!({"id":id})).collect();
+        ids[0] = json!({"id":"1"});
+        let embedded: Vec<_> = (2..=1001).rev().map(|id| json!({"id":id})).collect();
+        expect_post(&server, "v6/playlist/detail", json!({"id":"8","n":1000,"s":0,"t":0}),
+            json!({"playlist":{"name":"长歌单","trackIds":ids,"tracks":embedded}})).await;
+        let missing: Vec<_> = std::iter::once(1).chain(1002..=1501).collect();
+        for batch in missing.chunks(500) {
+            let mut songs: Vec<_> = batch.iter().map(|id| json!({"id":id})).collect();
+            let body = json!({
+                "c": serde_json::to_string(&songs).unwrap(),
+                "ids": serde_json::to_string(batch).unwrap()
+            });
+            songs.reverse();
+            expect_post(&server, "v3/song/detail", body, json!({"code":200,"songs":songs})).await;
+        }
+        let (name, tracks) = platform.import_music_sheet("8", None).await.unwrap();
+        assert_eq!(name, "长歌单");
+        assert_eq!(tracks.len(), 1501);
+        for (position, track) in tracks.iter().enumerate() {
+            assert_eq!(track.raw_id, (position + 1).to_string());
+        }
+        let next = platform.get_music_sheet_info(r#"{"id":8}"#, 2, None).await.unwrap();
+        assert!(next.tracks.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn playlist_incomplete_batch_is_an_error() {
+        let (server, platform) = fixture().await;
+        expect_post(&server, "v6/playlist/detail", json!({"id":"8","n":1000,"s":0,"t":0}),
+            json!({"result":{"trackIds":[1,2],"tracks":[{"id":1}]}})).await;
+        expect_post(&server, "v3/song/detail", json!({"c":"[{\"id\":2}]","ids":"[2]"}),
+            json!({"code":200,"songs":[]})).await;
+        let error = platform.import_music_sheet("8", None).await.unwrap_err();
+        assert!(error.to_string().contains("第 1 批"));
+    }
+
+    #[tokio::test]
+    async fn artist_uses_raw_offsets_and_deduplicates_overlapping_pages() {
+        let (server, platform) = fixture().await;
+        artist_page(&server, 0, json!({"songs":[{"id":1},{"id":2}],"more":true})).await;
+        artist_page(&server, 2, json!({"songs":[{"id":"2"},{"id":3}],"more":true})).await;
+        artist_page(&server, 4, json!({"songs":[{"id":4}],"more":false})).await;
+        let input = r#"{"artistId":"7","name":"歌手甲","picUrl":"http://img/a"}"#;
+        let sheet = platform.get_artist_works(input, 1, None).await.unwrap();
+        assert_eq!(sheet.title, "歌手甲");
+        assert_eq!(sheet.cover_url.as_deref(), Some("https://img/a"));
+        let ids: Vec<_> = sheet.tracks.iter().map(|track| track.raw_id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3", "4"]);
+        assert!(platform.get_artist_works(input, 2, None).await.unwrap().tracks.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn artist_uses_total_when_more_is_absent() {
+        let (server, platform) = fixture().await;
+        artist_page(&server, 0, json!({"songs":[{"id":1}],"total":2})).await;
+        artist_page(&server, 1, json!({"songs":[{"id":2}]})).await;
+        let sheet = platform.get_artist_works(r#"{"id":7}"#, 1, None).await.unwrap();
+        assert_eq!(sheet.tracks.len(), 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn artist_falls_back_only_on_unsupported_first_page() {
+        let (server, platform) = fixture().await;
+        artist_page(&server, 0, json!({"code":404})).await;
+        expect_post(&server, "v1/artist/7", json!({}),
+            json!({"artist":{"name":"歌手乙"},"hotSongs":[{"id":9}]})).await;
+        let sheet = platform.get_artist_works(r#"{"id":7}"#, 1, None).await.unwrap();
+        assert_eq!(sheet.title, "歌手乙");
+        assert_eq!(sheet.tracks[0].raw_id, "9");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn artist_first_page_service_failure_is_visible() {
+        let (server, platform) = fixture().await;
+        artist_page(&server, 0, json!({"code":503})).await;
+        let error = platform.get_artist_works(r#"{"id":7}"#, 1, None).await.unwrap_err();
+        assert!(error.to_string().contains("第 1 页"));
+        assert!(error.to_string().contains("503"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn artist_rejects_errors_empty_or_repeated_pages_without_retry() {
+        for response in [
+            json!({"code":500}),
+            json!({"songs":[],"more":false}),
+            json!({"songs":[{"id":1}],"more":true}),
+        ] {
+            let (server, platform) = fixture().await;
+            artist_page(&server, 0, json!({"songs":[{"id":1}],"more":true})).await;
+            artist_page(&server, 1, response).await;
+            let error = platform.get_artist_works(r#"{"id":7}"#, 1, None).await.unwrap_err();
+            assert!(error.to_string().contains("第 2 页"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
 }
 
 #[cfg(test)]

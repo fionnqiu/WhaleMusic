@@ -1,11 +1,11 @@
 use crate::error::WhaleError;
 use crate::logging::RedactingLogBuffer;
 use crate::models::{BackupSummary, LanSyncHostInfo, LanSyncResult, SyncSnapshot};
-use crate::storage::Database;
+use crate::storage::{Database, MergeReport};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::Argon2;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -43,15 +43,23 @@ struct BackupManifest {
     nonce_b64: Option<String>,
 }
 
-#[allow(dead_code)]
 struct ActiveLanHost {
     info: LanSyncHostInfo,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    progress: Arc<Mutex<LanProgress>>,
+}
+
+/// 只在合并事务提交后递增，主机轮询时无需反复读取整份曲库。
+#[derive(Clone, Default)]
+pub struct LanProgress {
+    pub revision: u64,
+    pub latest: Option<MergeReport>,
 }
 
 #[derive(Clone)]
 struct LanServerState {
     db: Database,
+    progress: Arc<Mutex<LanProgress>>,
     session_token: String,
     pairing_pin: String,
     expires_at_ms: i64,
@@ -62,16 +70,22 @@ struct LanServerState {
 #[derive(Clone)]
 pub struct SyncManager {
     db: Database,
-    http_client: reqwest::Client,
+    /// 专用无代理直连 HTTP 客户端：局域网 P2P 同步严禁走系统/Clash HTTP 代理，防止请求被代理转发或拒绝。
+    lan_client: reqwest::Client,
     logs: RedactingLogBuffer,
     active_host: Arc<Mutex<Option<ActiveLanHost>>>,
 }
 
 impl SyncManager {
     pub fn new(db: Database, http_client: reqwest::Client, logs: RedactingLogBuffer) -> Self {
+        let lan_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(6))
+            .build()
+            .unwrap_or(http_client);
         Self {
             db,
-            http_client,
+            lan_client,
             logs,
             active_host: Arc::new(Mutex::new(None)),
         }
@@ -99,8 +113,10 @@ impl SyncManager {
         let port = local_addr.port();
         let host_ip = detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
 
+        let progress = Arc::new(Mutex::new(LanProgress::default()));
         let state = LanServerState {
             db: self.db.clone(),
+            progress: progress.clone(),
             session_token: session_token.clone(),
             pairing_pin: pairing_pin.clone(),
             expires_at_ms,
@@ -108,10 +124,13 @@ impl SyncManager {
 
         let app = Router::new()
             .route("/whale-sync/v1/exchange", post(handle_lan_exchange))
+            // 解除 Axum 默认 2MB 请求体限制，避免歌单/收藏较多的设备同步时触发 HTTP 413 异常
+            .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let active_ref = self.active_host.clone();
+        let serving_token = session_token.clone();
 
         tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -122,7 +141,10 @@ impl SyncManager {
             });
             let _ = server.await;
             if let Ok(mut guard) = active_ref.lock() {
-                *guard = None;
+                // 旧服务优雅退出时，新会话可能已开启。
+                if guard.as_ref().is_some_and(|host| host.info.session_token == serving_token) {
+                    *guard = None;
+                }
             }
         });
 
@@ -141,11 +163,23 @@ impl SyncManager {
         if let Ok(mut guard) = self.active_host.lock() {
             *guard = Some(ActiveLanHost {
                 info: info.clone(),
+                progress,
                 shutdown_tx: Some(shutdown_tx),
             });
         }
 
         Ok(info)
+    }
+
+    /// 到期后即使仍有连接正在关闭，也应允许界面重新配对。
+    pub fn lan_host_progress(&self) -> Option<LanProgress> {
+        let guard = self.active_host.lock().ok()?;
+        let host = guard.as_ref()?;
+        if Utc::now().timestamp_millis() >= host.info.expires_at_ms {
+            return None;
+        }
+        let progress = host.progress.lock().ok()?.clone();
+        Some(progress)
     }
 
     pub async fn stop_lan_sync_host(&self) -> Result<(), WhaleError> {
@@ -164,9 +198,25 @@ impl SyncManager {
     /// URI or JSON `LanSyncHostInfo`, encrypts local metadata snapshot, performs
     /// one-handshake bidirectional merge, and atomically applies merged result.
     pub async fn sync_with_lan_peer(&self, pairing_payload: &str) -> Result<LanSyncResult, WhaleError> {
-        let peer = parse_pairing_payload(pairing_payload)?;
-        if Utc::now().timestamp_millis() > peer.expires_at_ms {
-            return Err(WhaleError::SyncError("LAN pairing session has expired".to_string()));
+        let counts = self.sync_with_lan_peer_report(pairing_payload).await?.counts;
+        Ok(LanSyncResult {
+            merged_plugins: counts.plugins,
+            merged_subscriptions: counts.subscriptions,
+            merged_playlists: counts.playlists,
+            merged_favorites: counts.favorites,
+            merged_settings: counts.settings,
+        })
+    }
+
+    /// 保留旧端结果结构，新增明细用于展示本机缺失的文件。
+    pub async fn sync_with_lan_peer_report(&self, pairing_payload: &str) -> Result<MergeReport, WhaleError> {
+        let cleaned_payload = pairing_payload.trim().replace("&amp;", "&");
+        if cleaned_payload.len() == 6 && cleaned_payload.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(WhaleError::SyncError("请在对端复制完整配对信息并粘贴到此处".into()));
+        }
+        let peer = parse_pairing_payload(&cleaned_payload)?;
+        if Utc::now().timestamp_millis() >= peer.expires_at_ms {
+            return Err(WhaleError::SyncError("局域网配对会话已过期，请在对端重新开启同步服务".to_string()));
         }
 
         let key = derive_session_key(&peer.session_token, &peer.pairing_pin);
@@ -177,22 +227,27 @@ impl SyncManager {
 
         let url = format!("http://{}:{}/whale-sync/v1/exchange", peer.host_ip, peer.port);
         let resp = self
-            .http_client
+            .lan_client
             .post(&url)
             .json(&env)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(45))
             .send()
             .await
-            .map_err(|e| WhaleError::SyncError(format!("failed connecting to LAN peer: {e}")))?;
+            .map_err(|e| {
+                WhaleError::SyncError(format!(
+                    "连接对端({}:{})失败：{e}。请确认两台设备处于同一 Wi-Fi 并允许本地网络访问",
+                    peer.host_ip, peer.port
+                ))
+            })?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             return Err(WhaleError::SyncError(
-                "LAN pairing verification failed (invalid PIN or expired session)".to_string(),
+                "局域网配对校验失败（配对码无效或已过期）".to_string(),
             ));
         }
         if !resp.status().is_success() {
             return Err(WhaleError::SyncError(format!(
-                "LAN peer returned HTTP {}",
+                "对端同步服务返回 HTTP {}",
                 resp.status().as_u16()
             )));
         }
@@ -204,15 +259,7 @@ impl SyncManager {
         let decrypted = decrypt_aes_gcm(&key, &resp_env)?;
         let merged_remote: SyncSnapshot = serde_json::from_slice(&decrypted)
             .map_err(|e| WhaleError::SyncError(format!("corrupt peer snapshot: {e}")))?;
-        let counts = self.db.merge_sync_snapshot(&merged_remote)?;
-
-        Ok(LanSyncResult {
-            merged_plugins: counts.plugins,
-            merged_subscriptions: counts.subscriptions,
-            merged_playlists: counts.playlists,
-            merged_favorites: counts.favorites,
-            merged_settings: counts.settings,
-        })
+        self.db.merge_sync_report(&merged_remote)
     }
 
     pub fn export_backup(
@@ -322,6 +369,15 @@ impl SyncManager {
         path: &str,
         passphrase: Option<&str>,
     ) -> Result<BackupSummary, WhaleError> {
+        Ok(self.import_backup_report(path, passphrase)?.0)
+    }
+
+    /// 摘要与跳过数来自同一事务，避免导入前后另查数据库造成计数偏差。
+    pub fn import_backup_report(
+        &self,
+        path: &str,
+        passphrase: Option<&str>,
+    ) -> Result<(BackupSummary, MergeReport), WhaleError> {
         let file = std::fs::File::open(path)
             .map_err(|e| WhaleError::StorageError(format!("cannot open backup file: {e}")))?;
         let mut archive = ZipArchive::new(file)
@@ -386,16 +442,39 @@ impl SyncManager {
 
         let snapshot: SyncSnapshot = serde_json::from_slice(&snapshot_bytes)
             .map_err(|e| WhaleError::SyncError(format!("invalid snapshot JSON: {e}")))?;
-        self.db.merge_sync_snapshot(&snapshot)?;
+        let report = self.db.merge_sync_report(&snapshot)?;
 
-        Ok(BackupSummary {
+        let summary = BackupSummary {
             path: path.to_string(),
             encrypted: manifest.encrypted,
-            plugins_count: snapshot.plugins.len(),
-            subscriptions_count: snapshot.subscriptions.len(),
-            playlists_count: snapshot.playlists.len(),
-            favorites_count: snapshot.favorites.len(),
-        })
+            plugins_count: report.counts.plugins,
+            subscriptions_count: report.counts.subscriptions,
+            playlists_count: report.counts.playlists,
+            favorites_count: report.counts.favorites,
+        };
+        Ok((summary, report))
+    }
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_host_hides_pairing_before_shutdown_finishes() {
+        let (events, _) = tokio::sync::broadcast::channel(4);
+        let sync = SyncManager::new(
+            Database::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            RedactingLogBuffer::new(events),
+        );
+        sync.start_lan_sync_host().await.unwrap();
+        // 模拟已过期但服务器尚未清理的时间窗口。
+        sync.active_host.lock().unwrap().as_mut().unwrap().info.expires_at_ms = 0;
+        assert!(sync.lan_host_progress().is_none());
+        sync.start_lan_sync_host().await.unwrap();
+        assert_eq!(sync.lan_host_progress().unwrap().revision, 0);
+        sync.stop_lan_sync_host().await.unwrap();
     }
 }
 
@@ -403,7 +482,7 @@ async fn handle_lan_exchange(
     State(state): State<LanServerState>,
     Json(env): Json<EncryptedEnvelope>,
 ) -> Result<Json<EncryptedEnvelope>, (StatusCode, String)> {
-    if Utc::now().timestamp_millis() > state.expires_at_ms {
+    if Utc::now().timestamp_millis() >= state.expires_at_ms {
         return Err((StatusCode::UNAUTHORIZED, "session expired".to_string()));
     }
     let key = derive_session_key(&state.session_token, &state.pairing_pin);
@@ -412,10 +491,14 @@ async fn handle_lan_exchange(
     let remote: SyncSnapshot = serde_json::from_slice(&plain)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid snapshot: {e}")))?;
 
-    state
+    let report = state
         .db
-        .merge_sync_snapshot(&remote)
+        .merge_sync_report(&remote)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(mut progress) = state.progress.lock() {
+        progress.revision += 1;
+        progress.latest = Some(report);
+    }
     let merged = state
         .db
         .export_sync_snapshot()
@@ -517,12 +600,49 @@ fn parse_pairing_payload(payload: &str) -> Result<LanSyncHostInfo, WhaleError> {
     })
 }
 
-/// Detects the primary outbound LAN IPv4 address using a non-transmitting UDP connect trick.
+/// 通过内核路由探测真实局域网 IPv4：优先试探常见私网网关网段（绕开系统代理/VPN 默认路由对 8.8.8.8 分配的 TUN 虚拟 IP 如 198.18.x.x），
+/// 若均未命中再回退公网探测。
 fn detect_lan_ipv4() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) => Some(ip.to_string()),
-        IpAddr::V6(_) => None,
+    let is_usable_lan_v4 = |ip: std::net::Ipv4Addr| -> bool {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        let oct = ip.octets();
+        // 排除代理 TUN 常见的 Fake-IP 网段 (198.18.0.0/15)
+        if oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) {
+            return false;
+        }
+        true
+    };
+
+    let mut fallback: Option<String> = None;
+    for target in [
+        "192.168.1.254:80",
+        "192.168.0.254:80",
+        "10.0.0.254:80",
+        "172.16.0.254:80",
+        "223.5.5.5:80",
+        "8.8.8.8:80",
+    ] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            if let IpAddr::V4(ip) = local.ip() {
+                if !is_usable_lan_v4(ip) {
+                    continue;
+                }
+                if ip.is_private() {
+                    return Some(ip.to_string());
+                }
+                if fallback.is_none() {
+                    fallback = Some(ip.to_string());
+                }
+            }
+        }
     }
+    fallback
 }

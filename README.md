@@ -1,23 +1,17 @@
 # WhaleMusic
 
-零云端依赖、本地优先（Local-First）的 HarmonyOS 7 音乐播放器。采用 **「Rust 共享核心内核 + ArkTS 原生端壳」** 架构：Rust 内核内嵌 QuickJS 沙箱以运行落雪（LX Music）自定义音源。
+WhaleMusic 是一款本地优先的聚合音乐播放器，提供 macOS 和 HarmonyOS 7 原生客户端。两个客户端通过 Rust 共享核心访问音乐平台，并通过 QuickJS 沙箱运行落雪（LX Music）自定义音源。
 
-> 当前首个版本仅包含 **HarmonyOS 7** 端。
+[下载 macOS 版（Apple 芯片）](https://github.com/fionnqiu/WhaleMusic/releases/tag/macos-v0.1.0) · [下载 HarmonyOS 7 版](https://github.com/fionnqiu/WhaleMusic/releases/tag/v1.0.0)
 
 ## 这是什么
 
-WhaleMusic 是一款运行在 **HarmonyOS 7（API 26）** 上的聚合音乐播放器：
-
-- 它把网易云音乐、QQ 音乐、酷狗音乐、酷我音乐四个平台的搜索、榜单、推荐歌单、歌单导入、歌词等能力，用纯 Rust 内核原生实现，并统一聚合到一个界面里——搜索与推荐会并发查询全部已启用平台并跨源去重。
+- 它把网易云音乐、QQ 音乐、酷狗音乐三个平台的搜索、榜单、推荐歌单、歌单导入、歌词等能力，用纯 Rust 内核原生实现，并统一聚合到一个界面里——搜索与推荐会并发查询全部已启用平台并跨源去重。
 - 它内置落雪（LX Music）自定义音源运行时，可在设置里管理、启用多个音源，播放时按优先级轮询、失败自动转移，并支持跨平台智能换源。
 - 它是**本地优先**的：播放记录、歌单、下载与缓存全部保存在设备本地 SQLite，不依赖任何自建云端服务；多设备之间通过局域网直连加密同步或 `.whalebkp` 加密备份文件迁移数据。
-- 它是**原生鸿蒙应用**：界面全部使用 `@kit.ArkUI` / `@kit.UIDesignKit` 官方组件，支持沉浸材质、G2 连续曲率圆角、AVSession 实况窗播控与深浅色三档外观。
-
-简单说：**一个装在鸿蒙手机上、可以把多个音乐平台和自定义音源聚合到一起播放、下载和管理的本地音乐 App。**
-
 > 免责声明：本项目仅供个人学习与技术研究使用。应用本身不提供、不托管任何音乐内容；所有音频资源来自用户自行配置的第三方平台与音源，请在使用时遵守相关平台的服务条款并尊重音乐版权。
 
-## 截图
+## HarmonyOS 截图
 
 | 首页 | 我的 | 播放详情 |
 |---|---|---|
@@ -33,7 +27,7 @@ WhaleMusic 是一款运行在 **HarmonyOS 7（API 26）** 上的聚合音乐播�
 
 ## 特性
 
-- **内置平台引擎**：纯 Rust 原生实现网易云音乐、QQ 音乐、酷狗音乐、酷我音乐，覆盖搜索（歌曲 / 歌手 / 专辑 / 歌单）、榜单、推荐歌单、歌单导入、专辑与歌手详情、歌词。
+- **内置平台引擎**：纯 Rust 原生实现网易云音乐、QQ 音乐、酷狗音乐，覆盖搜索（歌曲 / 歌手 / 专辑 / 歌单）、榜单、推荐歌单、歌单导入、专辑与歌手详情、歌词。
 - **LX 音源运行时**：`rquickjs` 隔离沙箱 + HTTP 桥接 + zlib，完整支持 `globalThis.lx` 事件协议与 `utils.crypto` / `utils.zlib`，内置 16 个 LX 音源，支持多源按优先级故障转移。
 - **双层播放解析**：本地优先 4 级缓存 → LX 音源轮询 → 内置平台直链兜底 → 跨平台智能换源。
 - **下载与曲库**：HTTP `Range` 断点续传、`lofty` 标签 / 封面 / 歌词写入、双语 LRC 解析、本地曲库扫描。
@@ -48,8 +42,9 @@ core/
   whale-plugin-runtime/   QuickJS-NG 沙箱 + HTTP 桥接 + LX 音源运行时（shim/dist/lx-shim.js）
   whale-core/             内置平台引擎、播放解析、下载器、歌词、曲库扫描、同步、SQLite 存储
   whale-ffi-ohos/         面向 HarmonyOS 7 的 napi-ohos N-API 桥接层
-  whale-ffi-uniffi/       UniFFI 桥接层（预留给后续桌面 / 移动端）
+  whale-ffi-uniffi/       macOS 等客户端使用的 UniFFI 桥接层
 apps/
+  macos/                  macOS 14 及以上 SwiftUI 原生端
   harmonyos/              HarmonyOS 7（API 26）ArkTS/ArkUI 原生端
 assets/                   品牌标识矢量源文件与截图
 scripts/                  构建、测试与图标生成脚本
@@ -59,7 +54,22 @@ scripts/                  构建、测试与图标生成脚本
 
 `@kit.ArkUI` / `@kit.UIDesignKit` 原生组件、G2 连续曲率圆角、沉浸材质、漏斗形变播放详情页、悬浮玻璃 Dock 播控、多选三阶段衔接动画、AVSession 实况窗循环模式切换、深浅色三档外观模式。
 
-## 安装
+## macOS 安装与构建
+
+适用于搭载 Apple 芯片的 Mac，需 macOS 14 或更高版本。支持菜单栏歌词、桌面悬浮歌词、本地曲库和局域网同步。
+
+下载 [WhaleMusic_v0.1.0_macOS.dmg](https://github.com/fionnqiu/WhaleMusic/releases/download/macos-v0.1.0/WhaleMusic_v0.1.0_macOS.dmg)，打开磁盘映像，将 WhaleMusic 拖入「应用程序」。此版本采用本地临时签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
+
+从源码构建时，请安装 Xcode 26 和 Rust 工具链，在仓库根目录运行以下命令。脚本会生成 Swift 绑定和 XCFramework，运行测试并打包。
+
+```zsh
+rustup target add aarch64-apple-darwin
+./scripts/build-macos.sh --package
+```
+
+构建产物位于 `apps/macos/build/WhaleMusic.app` 和 `apps/macos/build/WhaleMusic.dmg`。
+
+## HarmonyOS 安装
 
 ### 方式一：直接安装发布包（推荐）
 
@@ -95,7 +105,7 @@ USB 连接时更简单：`"$HDC" install -r WhaleMusic_v1.0.0_HarmonyOS.hap` 即
 - 架构：arm64-v8a。
 - 首次启动后，请在「我的 → 设置」中按需启用平台与 LX 音源；如需使用平台账号能力，需自行登录对应平台账号。
 
-## 快速开始（从源码构建）
+## HarmonyOS 源码构建
 
 ### 环境要求
 

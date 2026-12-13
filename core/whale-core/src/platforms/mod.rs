@@ -1,4 +1,4 @@
-//! Built-in music platform providers (`wy` NetEase, `tx` QQ, `kg` Kugou, `kw` Kuwo).
+//! Built-in music platform providers (`wy` NetEase, `tx` QQ, `kg` Kugou).
 //!
 //! In WhaleMusic's two-layer LX architecture, built-in platforms provide
 //! search, discovery (charts / recommended sheets / album / artist), playlist import,
@@ -7,7 +7,6 @@
 
 pub mod crypto;
 pub mod kugou;
-pub mod kuwo;
 pub mod netease;
 pub mod qq;
 
@@ -20,16 +19,14 @@ use crate::models::{
 pub const PLATFORM_WY: &str = "wy";
 pub const PLATFORM_TX: &str = "tx";
 pub const PLATFORM_KG: &str = "kg";
-pub const PLATFORM_KW: &str = "kw";
 
 /// Maps legacy MusicFree built-in ids (`builtin_netease` / `builtin_qq`) and
-/// LX platform codes onto canonical platform identifiers (`wy` / `tx` / `kg` / `kw`).
+/// LX platform codes onto canonical platform identifiers (`wy` / `tx` / `kg`).
 pub fn canonical_platform_id(id: &str) -> &str {
     match id.trim() {
         "builtin_netease" | "wy" => PLATFORM_WY,
         "builtin_qq" | "tx" => PLATFORM_TX,
         "kg" | "kugou" => PLATFORM_KG,
-        "kw" | "kuwo" => PLATFORM_KW,
         other => other,
     }
 }
@@ -38,7 +35,7 @@ pub fn canonical_platform_id(id: &str) -> &str {
 pub fn is_builtin_platform(id: &str) -> bool {
     matches!(
         canonical_platform_id(id),
-        PLATFORM_WY | PLATFORM_TX | PLATFORM_KG | PLATFORM_KW
+        PLATFORM_WY | PLATFORM_TX | PLATFORM_KG
     )
 }
 
@@ -98,7 +95,6 @@ pub struct PlatformRegistry {
     wy: netease::NeteasePlatform,
     tx: qq::QqPlatform,
     kg: kugou::KugouPlatform,
-    kw: kuwo::KuwoPlatform,
 }
 
 impl PlatformRegistry {
@@ -106,8 +102,7 @@ impl PlatformRegistry {
         Self {
             wy: netease::NeteasePlatform::new(http.clone()),
             tx: qq::QqPlatform::new(http.clone()),
-            kg: kugou::KugouPlatform::new(http.clone()),
-            kw: kuwo::KuwoPlatform::new(http),
+            kg: kugou::KugouPlatform::new(http),
         }
     }
 
@@ -122,8 +117,7 @@ impl PlatformRegistry {
         Self {
             wy: netease::NeteasePlatform::with_base_url(http.clone(), wy_base_url.clone()),
             tx: qq::QqPlatform::with_endpoints(http.clone(), tx_musicu_url, tx_lyric_url),
-            kg: kugou::KugouPlatform::with_base_url(http.clone(), wy_base_url.clone()),
-            kw: kuwo::KuwoPlatform::with_base_url(http, wy_base_url),
+            kg: kugou::KugouPlatform::with_base_url(http, wy_base_url),
         }
     }
 
@@ -139,7 +133,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.search(query, page, search_type, cookie).await,
             PLATFORM_TX => self.tx.search(query, page, search_type, cookie).await,
             PLATFORM_KG => self.kg.search(query, page, search_type, cookie).await,
-            PLATFORM_KW => self.kw.search(query, page, search_type, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -153,7 +146,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_top_lists(cookie).await,
             PLATFORM_TX => self.tx.get_top_lists(cookie).await,
             PLATFORM_KG => self.kg.get_top_lists(cookie).await,
-            PLATFORM_KW => self.kw.get_top_lists(cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -169,7 +161,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_top_list_detail(extra_json, page, cookie).await,
             PLATFORM_TX => self.tx.get_top_list_detail(extra_json, page, cookie).await,
             PLATFORM_KG => self.kg.get_top_list_detail(extra_json, page, cookie).await,
-            PLATFORM_KW => self.kw.get_top_list_detail(extra_json, page, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -183,7 +174,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_recommend_sheet_tags(cookie).await,
             PLATFORM_TX => self.tx.get_recommend_sheet_tags(cookie).await,
             PLATFORM_KG => self.kg.get_recommend_sheet_tags(cookie).await,
-            PLATFORM_KW => self.kw.get_recommend_sheet_tags(cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -199,7 +189,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_recommend_sheets(tag_id, page, cookie).await,
             PLATFORM_TX => self.tx.get_recommend_sheets(tag_id, page, cookie).await,
             PLATFORM_KG => self.kg.get_recommend_sheets(tag_id, page, cookie).await,
-            PLATFORM_KW => self.kw.get_recommend_sheets(tag_id, page, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -215,7 +204,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_music_sheet_info(extra_json, page, cookie).await,
             PLATFORM_TX => self.tx.get_music_sheet_info(extra_json, page, cookie).await,
             PLATFORM_KG => self.kg.get_music_sheet_info(extra_json, page, cookie).await,
-            PLATFORM_KW => self.kw.get_music_sheet_info(extra_json, page, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -231,7 +219,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_album_info(extra_json, page, cookie).await,
             PLATFORM_TX => self.tx.get_album_info(extra_json, page, cookie).await,
             PLATFORM_KG => self.kg.get_album_info(extra_json, page, cookie).await,
-            PLATFORM_KW => self.kw.get_album_info(extra_json, page, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -247,7 +234,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_artist_works(extra_json, page, cookie).await,
             PLATFORM_TX => self.tx.get_artist_works(extra_json, page, cookie).await,
             PLATFORM_KG => self.kg.get_artist_works(extra_json, page, cookie).await,
-            PLATFORM_KW => self.kw.get_artist_works(extra_json, page, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -262,7 +248,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.import_music_sheet(url_like, cookie).await,
             PLATFORM_TX => self.tx.import_music_sheet(url_like, cookie).await,
             PLATFORM_KG => self.kg.import_music_sheet(url_like, cookie).await,
-            PLATFORM_KW => self.kw.import_music_sheet(url_like, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -277,7 +262,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_lyric(track, cookie).await,
             PLATFORM_TX => self.tx.get_lyric(track, cookie).await,
             PLATFORM_KG => self.kg.get_lyric(track, cookie).await,
-            PLATFORM_KW => self.kw.get_lyric(track, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -293,7 +277,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_media_url(track, quality, cookie).await,
             PLATFORM_TX => self.tx.get_media_url(track, quality, cookie).await,
             PLATFORM_KG => self.kg.get_media_url(track, quality, cookie).await,
-            PLATFORM_KW => self.kw.get_media_url(track, quality, cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -321,7 +304,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.get_account_info(cookie).await,
             PLATFORM_TX => self.tx.get_account_info(cookie).await,
             PLATFORM_KG => self.kg.get_account_info(cookie).await,
-            PLATFORM_KW => self.kw.get_account_info(cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -335,7 +317,6 @@ impl PlatformRegistry {
             PLATFORM_WY => self.wy.list_account_playlists(cookie).await,
             PLATFORM_TX => self.tx.list_account_playlists(cookie).await,
             PLATFORM_KG => self.kg.list_account_playlists(cookie).await,
-            PLATFORM_KW => self.kw.list_account_playlists(cookie).await,
             other => Err(WhaleError::PluginError(format!("未知内置平台: {other}"))),
         }
     }
@@ -373,6 +354,67 @@ pub(crate) fn format_interval(seconds: Option<f64>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn qq_web_login_verifies_the_current_session_before_replacing_an_account() {
+        use crate::{EngineConfig, WhaleEngine};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+        // 用临时库贯通弹窗调用的校验、写入和下次刷新。所有资料请求只能发往本机。
+        let server = MockServer::start().await;
+        let mut platforms = PlatformRegistry::with_endpoints(
+            reqwest::Client::new(), server.uri(), server.uri(), server.uri(),
+        );
+        platforms.tx = platforms.tx.with_fallback_base(server.uri());
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::with_data_dir(directory.path());
+        config.register_builtin_lx_sources = false;
+        let engine = WhaleEngine::with_platforms(config, platforms).unwrap();
+        let previous = "uin=54321; qm_keyst=old";
+        let candidate = "uin=o0012345; qm_keyst=fixture";
+        engine.set_plugin_user_vars("tx", HashMap::from([("cookie".into(), previous.into())])).unwrap();
+        let stored = || {
+            let tx = engine.list_plugins().unwrap().into_iter().find(|p| p.id == "tx").unwrap();
+            tx.user_vars_values["cookie"].clone()
+        };
+        let endpoint = "/rsc/fcgi-bin/fcg_get_profile_homepage.fcg";
+        let profile = json!({"code":0, "data":{"creator":{"nick":"测试账号","uin":12345}}});
+        for response in [
+            ResponseTemplate::new(503).set_body_json(&profile),
+            ResponseTemplate::new(200).set_body_json(json!({"code":1000,"data":{}})),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "code":0,"data":{"creator":{"nick":"其他账号","uin":54321}}
+            })),
+        ] {
+            server.reset().await;
+            Mock::given(path(endpoint)).respond_with(response).mount(&server).await;
+            let result = engine.verify_and_save_platform_cookie("tx", candidate, false).await.unwrap();
+            assert!(!result.verified);
+            assert_eq!(stored(), previous);
+        }
+
+        server.reset().await;
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(profile))
+            .mount(&server).await;
+        let result = engine.verify_and_save_platform_cookie("tx", candidate, false).await.unwrap();
+        assert!(result.verified && result.account.logged_in);
+        assert_eq!(stored(), candidate);
+        let refreshed = engine.get_platform_account_info("tx").await.unwrap();
+        assert_eq!(refreshed.user_id.as_deref(), Some("12345"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            // 个人中心以 userid=0 指代当前登录人，loginUin 才是具体账号。
+            let query = request.url.query_pairs().collect::<HashMap<_, _>>();
+            assert_eq!(query["userid"], "0");
+            assert_eq!(query["loginUin"], "12345");
+            assert_eq!(query["ct"], "24");
+            assert_eq!(request.headers["cookie"], candidate);
+        }
+    }
 
     #[test]
     fn test_clean_cdn_url_rules() {

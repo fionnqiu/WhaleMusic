@@ -280,6 +280,34 @@ pub struct PlatformAccountInfo {
     pub vip_label: Option<String>,
 }
 
+/// Shared web-login entry configuration & cookie-capture rules for a music platform.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlatformLoginConfig {
+    pub platform_id: String,
+    pub display_name: String,
+    pub mobile_url: String,
+    pub desktop_url: String,
+    pub default_desktop: bool,
+    pub auto_click_login: bool,
+    pub auto_click_script: String,
+    #[serde(default)]
+    pub cookie_urls: Vec<String>,
+    #[serde(default)]
+    pub cookie_domains: Vec<String>,
+    pub cookie_tutorial_host: String,
+    pub required_keys_hint: String,
+    pub tip: String,
+}
+
+/// Outcome of verifying and saving a platform cookie in core (with automatic rollback on failure).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifyPlatformCookieResult {
+    pub verified: bool,
+    pub can_force: bool,
+    pub account: PlatformAccountInfo,
+    pub message: String,
+}
+
 /// Summary returned after syncing one platform's cloud playlists into local storage.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloudPlaylistSyncResult {
@@ -353,6 +381,42 @@ pub struct PluginMeta {
     pub user_variables: Vec<UserVariableSpec>,
     pub user_vars_values: HashMap<String, String>,
     pub updated_at: i64,
+}
+
+/// 单个音源在指定音乐平台下的动态评分快照（满分 100 分，由错误率/命中率/准确度/延迟/重试率五维度加权得出）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceScoreItem {
+    pub platform_id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub enabled: bool,
+    pub total_score: f64,
+    pub error_score: f64,
+    pub hit_score: f64,
+    /// 时长匹配准确度得分（0.0 ~ 100.0），反映返回音频时长与目标曲目时长是否吻合。
+    #[serde(default)]
+    pub accuracy_score: f64,
+    pub latency_score: f64,
+    pub retry_score: f64,
+    pub avg_latency_ms: u32,
+    pub error_rate: f64,
+    pub hit_rate: f64,
+    /// 时长匹配准确度比率（0.0 ~ 1.0）。
+    #[serde(default)]
+    pub accuracy_rate: f64,
+    pub retry_rate: f64,
+    pub total_requests: u64,
+    pub consecutive_failures: u32,
+    pub in_cooldown: bool,
+    pub updated_at: i64,
+}
+
+/// 单个内置平台（wy / tx / kg）下按总分降序排列的音源评分列表。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformSourceScores {
+    pub platform_id: String,
+    pub platform_name: String,
+    pub sources: Vec<SourceScoreItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

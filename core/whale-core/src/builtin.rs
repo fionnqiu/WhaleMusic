@@ -1,4 +1,4 @@
-//! Built-in platform registry rows stored inside SQLite (`wy`, `tx`, `kg`, `kw`).
+//! Built-in platform registry rows stored inside SQLite (`wy`, `tx`, `kg`).
 //!
 //! Built-in platforms are implemented natively in Rust (`crate::platforms`),
 //! while still keeping a lightweight row in `plugins` so users can toggle them
@@ -6,7 +6,7 @@
 //! them cleanly.
 
 use crate::error::WhaleError;
-use crate::platforms::{PLATFORM_KG, PLATFORM_KW, PLATFORM_TX, PLATFORM_WY};
+use crate::platforms::{PLATFORM_KG, PLATFORM_TX, PLATFORM_WY};
 use crate::storage::{Database, StoredPlugin};
 use chrono::Utc;
 use std::collections::HashMap;
@@ -14,10 +14,12 @@ use std::collections::HashMap;
 pub const BUILTIN_WY_ID: &str = PLATFORM_WY;
 pub const BUILTIN_TX_ID: &str = PLATFORM_TX;
 pub const BUILTIN_KG_ID: &str = PLATFORM_KG;
-pub const BUILTIN_KW_ID: &str = PLATFORM_KW;
 
-pub fn builtin_ids() -> [&'static str; 4] {
-    [BUILTIN_TX_ID, BUILTIN_WY_ID, BUILTIN_KG_ID, BUILTIN_KW_ID]
+/// 已下线的内置平台 ID，启动时自动从存量数据库软删除并清理评分数据。
+const RETIRED_BUILTIN_IDS: &[&str] = &["kw"];
+
+pub fn builtin_ids() -> [&'static str; 3] {
+    [BUILTIN_TX_ID, BUILTIN_WY_ID, BUILTIN_KG_ID]
 }
 
 pub fn is_builtin(plugin_id: &str) -> bool {
@@ -26,7 +28,6 @@ pub fn is_builtin(plugin_id: &str) -> bool {
         BUILTIN_WY_ID
             | BUILTIN_TX_ID
             | BUILTIN_KG_ID
-            | BUILTIN_KW_ID
             | "builtin_netease"
             | "builtin_qq"
     )
@@ -40,7 +41,7 @@ struct BuiltinDef {
     priority: i32,
 }
 
-const DEFS: [BuiltinDef; 4] = [
+const DEFS: [BuiltinDef; 3] = [
     BuiltinDef {
         id: BUILTIN_TX_ID,
         name: "QQ 音乐",
@@ -61,13 +62,6 @@ const DEFS: [BuiltinDef; 4] = [
         version: "2.2.0",
         src_url: "https://www.kugou.com",
         priority: 2,
-    },
-    BuiltinDef {
-        id: BUILTIN_KW_ID,
-        name: "酷我音乐",
-        version: "2.2.0",
-        src_url: "https://www.kuwo.cn",
-        priority: 3,
     },
 ];
 
@@ -147,8 +141,17 @@ pub fn restore_builtins(db: &Database) -> Result<Vec<&'static str>, WhaleError> 
 }
 
 /// Registers built-in platforms if absent (and refreshes metadata on active rows
-/// while preserving user-edited `enabled` / `user_vars`).
+/// while preserving user-edited `enabled` / `user_vars`), while retiring removed ones.
 pub fn register_builtins(db: &Database) -> Result<(), WhaleError> {
+    // 若本地历史数据库仍存在已下线内置平台（如酷我），启动时自动软删移出并清理其动态评分记录。
+    for retired_id in RETIRED_BUILTIN_IDS {
+        if let Some(existing) = db.get_plugin_any_state(retired_id)? {
+            if existing.deleted_at.is_none() {
+                db.soft_delete_plugin(retired_id)?;
+            }
+        }
+        let _ = db.clear_source_scores(Some(retired_id));
+    }
     let now = Utc::now().timestamp_millis();
     for def in &DEFS {
         if let Some(existing) = db.get_plugin_any_state(def.id)? {

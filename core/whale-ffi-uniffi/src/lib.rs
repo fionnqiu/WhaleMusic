@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use whale_core::{
-    AlbumItem, AppSettings, ArtistItem, AudioQuality, BackupSummary, DownloadState, DownloadTask,
-    EngineConfig, FallbackPolicy, LanSyncHostInfo, LanSyncResult, LocalTrack, LyricData, LyricLine,
-    MusicSheet, PlayableSource, Playlist, PluginDebugResult, PluginLogEntry, PluginMeta,
-    QualityOption, RecommendTag, SearchResult, SearchType, TopListGroup, TopListItem, Track,
-    TrackSourceOption, UserVariableSpec, WhaleEngine, WhaleError, WhaleEvent,
+    AlbumItem, AppSettings, ArtistItem, AudioQuality, BackupSummary, CloudPlaylistSyncResult,
+    DownloadState, DownloadTask, EngineConfig, FallbackPolicy, LanSyncHostInfo, LanSyncResult,
+    LocalTrack, LyricData, LyricLine, MusicSheet, PlatformAccountInfo, PlatformLoginConfig,
+    PlatformSourceScores, PlayableSource, Playlist, PluginDebugResult, PluginLogEntry, PluginMeta,
+    QualityOption, RecommendTag, SearchResult, SearchType, SourceScoreItem, StreamCacheLimitMode,
+    TopListGroup, TopListItem, Track, TrackSourceOption, UserVariableSpec,
+    VerifyPlatformCookieResult, WhaleEngine, WhaleError, WhaleEvent,
 };
 
 uniffi::setup_scaffolding!();
@@ -287,6 +289,74 @@ pub struct FfiSearchResult {
 pub struct FfiHomeFeed {
     pub tracks: Vec<FfiTrack>,
     pub sheets: Vec<FfiMusicSheet>,
+}
+
+/// 单个 LX 音源在指定音乐平台下的动态评分快照（UniFFI 桥接结构）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSourceScoreItem {
+    pub platform_id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub enabled: bool,
+    pub total_score: f64,
+    pub error_score: f64,
+    pub hit_score: f64,
+    pub accuracy_score: f64,
+    pub latency_score: f64,
+    pub retry_score: f64,
+    pub avg_latency_ms: u32,
+    pub error_rate: f64,
+    pub hit_rate: f64,
+    pub accuracy_rate: f64,
+    pub retry_rate: f64,
+    pub total_requests: u64,
+    pub consecutive_failures: u32,
+    pub in_cooldown: bool,
+    pub updated_at: i64,
+}
+
+impl From<SourceScoreItem> for FfiSourceScoreItem {
+    fn from(s: SourceScoreItem) -> Self {
+        Self {
+            platform_id: s.platform_id,
+            source_id: s.source_id,
+            source_name: s.source_name,
+            enabled: s.enabled,
+            total_score: s.total_score,
+            error_score: s.error_score,
+            hit_score: s.hit_score,
+            accuracy_score: s.accuracy_score,
+            latency_score: s.latency_score,
+            retry_score: s.retry_score,
+            avg_latency_ms: s.avg_latency_ms,
+            error_rate: s.error_rate,
+            hit_rate: s.hit_rate,
+            accuracy_rate: s.accuracy_rate,
+            retry_rate: s.retry_rate,
+            total_requests: s.total_requests,
+            consecutive_failures: s.consecutive_failures,
+            in_cooldown: s.in_cooldown,
+            updated_at: s.updated_at,
+        }
+    }
+}
+
+/// 单个内置平台（wy / tx / kg）下按总分降序排列的 LX 音源评分列表。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPlatformSourceScores {
+    pub platform_id: String,
+    pub platform_name: String,
+    pub sources: Vec<FfiSourceScoreItem>,
+}
+
+impl From<PlatformSourceScores> for FfiPlatformSourceScores {
+    fn from(p: PlatformSourceScores) -> Self {
+        Self {
+            platform_id: p.platform_id,
+            platform_name: p.platform_name,
+            sources: p.sources.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 impl From<SearchResult> for FfiSearchResult {
@@ -698,6 +768,43 @@ impl From<LanSyncResult> for FfiLanSyncResult {
     }
 }
 
+/// 复用原合并摘要，额外区分歌单成员、跳过记录和缺失文件。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMergeReport {
+    pub merged: FfiLanSyncResult,
+    pub playlist_tracks: u64,
+    pub skipped_playlists: u64,
+    pub skipped_tracks: u64,
+    pub skipped_favorites: u64,
+    pub missing_files: u64,
+}
+
+impl From<whale_core::storage::MergeReport> for FfiMergeReport {
+    fn from(report: whale_core::storage::MergeReport) -> Self {
+        let counts = report.counts;
+        Self {
+            merged: FfiLanSyncResult {
+                merged_plugins: counts.plugins as u64,
+                merged_subscriptions: counts.subscriptions as u64,
+                merged_playlists: counts.playlists as u64,
+                merged_favorites: counts.favorites as u64,
+                merged_settings: counts.settings as u64,
+            },
+            playlist_tracks: report.playlist_tracks as u64,
+            skipped_playlists: report.skipped_playlists as u64,
+            skipped_tracks: report.skipped_tracks as u64,
+            skipped_favorites: report.skipped_favorites as u64,
+            missing_files: report.missing_files as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLanProgress {
+    pub revision: u64,
+    pub latest: Option<FfiMergeReport>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiBackupSummary {
     pub path: String,
@@ -721,6 +828,135 @@ impl From<BackupSummary> for FfiBackupSummary {
     }
 }
 
+/// Eviction strategy for the automatic playback stream cache.
+/// Mirrors `whale_core::StreamCacheLimitMode` so Android/macOS can offer the same
+/// "limit by bytes" / "limit by track count" LRU modes as the HarmonyOS shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStreamCacheLimitMode {
+    Bytes,
+    Count,
+}
+
+impl From<StreamCacheLimitMode> for FfiStreamCacheLimitMode {
+    fn from(m: StreamCacheLimitMode) -> Self {
+        match m {
+            StreamCacheLimitMode::Bytes => Self::Bytes,
+            StreamCacheLimitMode::Count => Self::Count,
+        }
+    }
+}
+
+impl From<FfiStreamCacheLimitMode> for StreamCacheLimitMode {
+    fn from(m: FfiStreamCacheLimitMode) -> Self {
+        match m {
+            FfiStreamCacheLimitMode::Bytes => Self::Bytes,
+            FfiStreamCacheLimitMode::Count => Self::Count,
+        }
+    }
+}
+
+/// Logged-in account profile + VIP status for a built-in platform.
+/// `is_vip` already reflects the strict per-platform membership validation in core,
+/// so shells must render the badge from this flag instead of re-deriving it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPlatformAccountInfo {
+    pub platform_id: String,
+    pub logged_in: bool,
+    pub user_id: Option<String>,
+    pub nickname: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_vip: bool,
+    pub vip_label: Option<String>,
+}
+
+impl From<PlatformAccountInfo> for FfiPlatformAccountInfo {
+    fn from(i: PlatformAccountInfo) -> Self {
+        Self {
+            platform_id: i.platform_id,
+            logged_in: i.logged_in,
+            user_id: i.user_id,
+            nickname: i.nickname,
+            avatar_url: i.avatar_url,
+            is_vip: i.is_vip,
+            vip_label: i.vip_label,
+        }
+    }
+}
+
+/// Summary returned after syncing one platform's cloud playlists into local storage.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiCloudPlaylistSyncResult {
+    pub platform_id: String,
+    pub synced_playlists: u64,
+    pub total_tracks: u64,
+}
+
+/// Shared web-login entry configuration & cookie-capture rules for a music platform.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPlatformLoginConfig {
+    pub platform_id: String,
+    pub display_name: String,
+    pub mobile_url: String,
+    pub desktop_url: String,
+    pub default_desktop: bool,
+    pub auto_click_login: bool,
+    pub auto_click_script: String,
+    pub cookie_urls: Vec<String>,
+    pub cookie_domains: Vec<String>,
+    pub cookie_tutorial_host: String,
+    pub required_keys_hint: String,
+    pub tip: String,
+}
+
+impl From<PlatformLoginConfig> for FfiPlatformLoginConfig {
+    fn from(c: PlatformLoginConfig) -> Self {
+        Self {
+            platform_id: c.platform_id,
+            display_name: c.display_name,
+            mobile_url: c.mobile_url,
+            desktop_url: c.desktop_url,
+            default_desktop: c.default_desktop,
+            auto_click_login: c.auto_click_login,
+            auto_click_script: c.auto_click_script,
+            cookie_urls: c.cookie_urls,
+            cookie_domains: c.cookie_domains,
+            cookie_tutorial_host: c.cookie_tutorial_host,
+            required_keys_hint: c.required_keys_hint,
+            tip: c.tip,
+        }
+    }
+}
+
+/// Outcome of verifying and saving a platform cookie in core.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiVerifyPlatformCookieResult {
+    pub verified: bool,
+    pub can_force: bool,
+    pub account: FfiPlatformAccountInfo,
+    pub message: String,
+}
+
+impl From<VerifyPlatformCookieResult> for FfiVerifyPlatformCookieResult {
+    fn from(r: VerifyPlatformCookieResult) -> Self {
+        Self {
+            verified: r.verified,
+            can_force: r.can_force,
+            account: r.account.into(),
+            message: r.message,
+        }
+    }
+}
+
+impl From<CloudPlaylistSyncResult> for FfiCloudPlaylistSyncResult {
+    fn from(r: CloudPlaylistSyncResult) -> Self {
+        Self {
+            platform_id: r.platform_id,
+            synced_playlists: r.synced_playlists as u64,
+            total_tracks: r.total_tracks as u64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAppSettings {
     pub preferred_quality: FfiAudioQuality,
@@ -732,6 +968,11 @@ pub struct FfiAppSettings {
     pub filename_template: String,
     pub write_sibling_lrc: bool,
     pub stream_cache_max_bytes: u64,
+    /// LRU eviction mode; previously dropped by this binding, which made the
+    /// "limit by track count" cache mode unreachable from Android/macOS.
+    pub stream_cache_limit_mode: FfiStreamCacheLimitMode,
+    /// Track-count cap used when `stream_cache_limit_mode == Count`.
+    pub stream_cache_max_tracks: u32,
 }
 
 impl From<AppSettings> for FfiAppSettings {
@@ -746,13 +987,14 @@ impl From<AppSettings> for FfiAppSettings {
             filename_template: s.filename_template,
             write_sibling_lrc: s.write_sibling_lrc,
             stream_cache_max_bytes: s.stream_cache_max_bytes,
+            stream_cache_limit_mode: s.stream_cache_limit_mode.into(),
+            stream_cache_max_tracks: s.stream_cache_max_tracks as u32,
         }
     }
 }
 
 impl From<FfiAppSettings> for AppSettings {
     fn from(s: FfiAppSettings) -> Self {
-        let defaults = AppSettings::default();
         Self {
             preferred_quality: s.preferred_quality.into(),
             download_quality: s.download_quality.into(),
@@ -763,8 +1005,10 @@ impl From<FfiAppSettings> for AppSettings {
             filename_template: s.filename_template,
             write_sibling_lrc: s.write_sibling_lrc,
             stream_cache_max_bytes: s.stream_cache_max_bytes,
-            stream_cache_limit_mode: defaults.stream_cache_limit_mode,
-            stream_cache_max_tracks: defaults.stream_cache_max_tracks,
+            // Round-trip the caller's cache mode instead of resetting to defaults,
+            // otherwise saving settings would silently undo the user's choice.
+            stream_cache_limit_mode: s.stream_cache_limit_mode.into(),
+            stream_cache_max_tracks: s.stream_cache_max_tracks as usize,
         }
     }
 }
@@ -857,41 +1101,66 @@ pub struct FfiWhaleEngine {
     listener: Arc<Mutex<Option<Box<dyn FfiWhaleEventListener>>>>,
 }
 
+/// Shared constructor body for [`FfiWhaleEngine::new`] and
+/// [`FfiWhaleEngine::new_with_secret_key`]. It lives outside the `#[uniffi::export]`
+/// impl block because UniFFI 0.28 rejects non-exported associated functions inside it.
+fn build_engine(
+    data_dir: String,
+    secret_key_hex: Option<String>,
+) -> Result<Arc<FfiWhaleEngine>, FfiWhaleError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| FfiWhaleError::StorageError {
+            detail: format!("failed creating tokio runtime: {e}"),
+        })?;
+    // Enter the runtime briefly so `DownloadManager::recover_unfinished_tasks` can spawn on Tokio.
+    let inner = {
+        let _guard = runtime.enter();
+        let mut cfg = EngineConfig::with_data_dir(data_dir);
+        // `None` keeps the legacy plaintext behaviour; a 64-char hex key makes core
+        // encrypt sensitive plugin `user_vars` (platform cookies) at rest.
+        cfg.secret_key_hex = secret_key_hex;
+        WhaleEngine::new(cfg)?
+    };
+    let listener: Arc<Mutex<Option<Box<dyn FfiWhaleEventListener>>>> = Arc::new(Mutex::new(None));
+
+    let mut rx = inner.subscribe_events();
+    let listener_ref = listener.clone();
+    runtime.spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let Ok(guard) = listener_ref.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb.on_event(ev.into());
+                }
+            }
+        }
+    });
+
+    Ok(Arc::new(FfiWhaleEngine {
+        inner,
+        runtime,
+        listener,
+    }))
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl FfiWhaleEngine {
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Arc<Self>, FfiWhaleError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| FfiWhaleError::StorageError {
-                detail: format!("failed creating tokio runtime: {e}"),
-            })?;
-        // Enter the runtime briefly so `DownloadManager::recover_unfinished_tasks` can spawn on Tokio.
-        let inner = {
-            let _guard = runtime.enter();
-            WhaleEngine::new(EngineConfig::with_data_dir(data_dir))?
-        };
-        let listener: Arc<Mutex<Option<Box<dyn FfiWhaleEventListener>>>> =
-            Arc::new(Mutex::new(None));
+        build_engine(data_dir, None)
+    }
 
-        let mut rx = inner.subscribe_events();
-        let listener_ref = listener.clone();
-        runtime.spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let Ok(guard) = listener_ref.lock() {
-                    if let Some(cb) = guard.as_ref() {
-                        cb.on_event(ev.into());
-                    }
-                }
-            }
-        });
-
-        Ok(Arc::new(Self {
-            inner,
-            runtime,
-            listener,
-        }))
+    /// Same as [`Self::new`] but lets the shell supply a 32-byte hex key used by core
+    /// to encrypt sensitive plugin `user_vars` (platform cookies) at rest.
+    /// HarmonyOS passes its Asset-Store key through `initEngine(dataDir, secretKeyHex)`;
+    /// Android/macOS obtain the key from Keystore/Keychain and pass it here.
+    #[uniffi::constructor]
+    pub fn new_with_secret_key(
+        data_dir: String,
+        secret_key_hex: Option<String>,
+    ) -> Result<Arc<Self>, FfiWhaleError> {
+        build_engine(data_dir, secret_key_hex)
     }
 
     pub fn set_event_listener(&self, listener: Option<Box<dyn FfiWhaleEventListener>>) {
@@ -1486,6 +1755,35 @@ impl FfiWhaleEngine {
         Ok(self.inner.save_settings(&settings.into())?)
     }
 
+    /// 主机空闲时只读取内存中的提交序号和最近结果。
+    pub fn lan_host_progress(&self) -> Option<FfiLanProgress> {
+        self.inner.lan_host_progress().map(|progress| FfiLanProgress {
+            revision: progress.revision,
+            latest: progress.latest.map(Into::into),
+        })
+    }
+
+    pub async fn sync_with_lan_peer_report(
+        &self,
+        pairing_payload: String,
+    ) -> Result<FfiMergeReport, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.sync_with_lan_peer_report(&pairing_payload).await })
+            .await
+            .map_err(|e| FfiWhaleError::SyncError { detail: e.to_string() })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn import_backup_report(
+        &self,
+        path: String,
+        passphrase: Option<String>,
+    ) -> Result<FfiMergeReport, FfiWhaleError> {
+        Ok(self.inner.import_backup_report(&path, passphrase.as_deref())?.into())
+    }
+
     pub async fn start_lan_sync_host(&self) -> Result<FfiLanSyncHostInfo, FfiWhaleError> {
         let eng = self.inner.clone();
         self.runtime
@@ -1544,5 +1842,250 @@ impl FfiWhaleEngine {
             .inner
             .import_backup(&path, passphrase.as_deref())?
             .into())
+    }
+
+    // --- Platform accounts & cloud playlists ---
+    //
+    // The HarmonyOS shell reaches these through its JSON bridge; they were missing from
+    // this binding, which left Android/macOS without login state, VIP validation and
+    // cloud playlists. They are thin forwarders so all shells share one core implementation.
+
+    /// Returns the shared web-login configuration for `plugin_id`.
+    pub fn get_platform_login_config(&self, plugin_id: String) -> FfiPlatformLoginConfig {
+        self.inner.get_platform_login_config(&plugin_id).into()
+    }
+
+    /// Evaluates whether a captured `Cookie` header satisfies `plugin_id`'s credential keys.
+    pub fn is_platform_cookie_authenticated(&self, plugin_id: String, cookie_header: String) -> bool {
+        self.inner
+            .is_platform_cookie_authenticated(&plugin_id, &cookie_header)
+    }
+
+    /// Saves a cookie and verifies the login state via core (rolling back on failure unless `force` is true).
+    pub async fn verify_and_save_platform_cookie(
+        &self,
+        plugin_id: String,
+        cookie: String,
+        force: bool,
+    ) -> Result<FfiVerifyPlatformCookieResult, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                eng.verify_and_save_platform_cookie(&plugin_id, &cookie, force)
+                    .await
+            })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Fetches the logged-in profile and strictly validated VIP status for a built-in platform.
+    pub async fn get_platform_account_info(
+        &self,
+        plugin_id: String,
+    ) -> Result<FfiPlatformAccountInfo, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.get_platform_account_info(&plugin_id).await })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Lists the cloud playlists of the account currently logged in on `plugin_id`.
+    pub async fn list_platform_account_playlists(
+        &self,
+        plugin_id: String,
+    ) -> Result<Vec<FfiMusicSheet>, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.list_platform_account_playlists(&plugin_id).await })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    /// Syncs one cloud playlist into local storage and returns the resulting local playlist.
+    /// `fallback_title` / `fallback_cover` are used when the remote sheet lacks them.
+    pub async fn sync_cloud_playlist(
+        &self,
+        plugin_id: String,
+        extra_json: String,
+        fallback_title: Option<String>,
+        fallback_cover: Option<String>,
+    ) -> Result<FfiPlaylist, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                eng.sync_cloud_playlist(
+                    &plugin_id,
+                    &extra_json,
+                    fallback_title.as_deref(),
+                    fallback_cover.as_deref(),
+                )
+                .await
+            })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Syncs every cloud playlist of `plugin_id` into local storage.
+    pub async fn sync_all_platform_playlists(
+        &self,
+        plugin_id: String,
+    ) -> Result<FfiCloudPlaylistSyncResult, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.sync_all_platform_playlists(&plugin_id).await })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    // --- Batch library mutations ---
+
+    /// Adds many tracks to favorites in one transaction; returns how many were newly added.
+    pub fn add_favorites_batch(&self, tracks: Vec<FfiTrack>) -> Result<u32, FfiWhaleError> {
+        let tracks: Vec<Track> = tracks.into_iter().map(Into::into).collect();
+        Ok(self.inner.add_favorites_batch(&tracks)? as u32)
+    }
+
+    /// Removes many tracks from favorites in one transaction; returns how many were removed.
+    pub fn remove_favorites_batch(&self, track_uids: Vec<String>) -> Result<u32, FfiWhaleError> {
+        Ok(self.inner.remove_favorites_batch(&track_uids)? as u32)
+    }
+
+    /// Removes tracks from a self-created playlist; returns how many were removed.
+    pub fn remove_tracks_from_playlist(
+        &self,
+        playlist_id: String,
+        track_uids: Vec<String>,
+    ) -> Result<u32, FfiWhaleError> {
+        Ok(self
+            .inner
+            .remove_tracks_from_playlist(&playlist_id, &track_uids)? as u32)
+    }
+
+    /// Looks up a previously stored track by uid (used to resolve download tasks back
+    /// to their original online track so favorites stay in sync).
+    pub fn get_track(&self, track_uid: String) -> Result<Option<FfiTrack>, FfiWhaleError> {
+        Ok(self.inner.get_track(&track_uid)?.map(Into::into))
+    }
+
+    /// Drops a local track from the index, optionally deleting the audio file on disk.
+    pub fn remove_local_track(
+        &self,
+        file_path: String,
+        delete_file: bool,
+    ) -> Result<(), FfiWhaleError> {
+        Ok(self
+            .inner
+            .remove_local_track(&file_path, delete_file)?)
+    }
+
+    /// Tells the resolver a source failed for a track so automatic failover can move on
+    /// to the next candidate. Also purges corrupted `stream_cache` files and updates
+    /// the per-platform dynamic source score.
+    pub fn report_playback_failure(&self, track_uid: String, plugin_id: String) {
+        self.inner.report_playback_failure(&track_uid, &plugin_id);
+    }
+
+    /// Validates actual resolved audio duration against expected track duration, updating
+    /// the source's accuracy score dimension and returning `false` on severe mismatch.
+    pub fn report_source_duration_check(
+        &self,
+        track_uid: String,
+        platform_id: Option<String>,
+        plugin_id: String,
+        expected_duration_sec: f64,
+        actual_duration_sec: f64,
+    ) -> bool {
+        self.inner.report_source_duration_check(
+            &track_uid,
+            platform_id.as_deref(),
+            &plugin_id,
+            expected_duration_sec,
+            actual_duration_sec,
+        )
+    }
+
+    /// Returns per-platform LX source dynamic scores across `wy` / `tx` / `kg`,
+    /// sorted by total score descending within each platform.
+    pub fn list_platform_source_scores(&self) -> Result<Vec<FfiPlatformSourceScores>, FfiWhaleError> {
+        Ok(self
+            .inner
+            .list_platform_source_scores()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Resets dynamic source scores (and circuit breakers) for all platforms or one platform.
+    pub fn reset_source_scores(&self, platform_id: Option<String>) -> Result<(), FfiWhaleError> {
+        Ok(self.inner.reset_source_scores(platform_id.as_deref())?)
+    }
+
+    /// Evicts cached stream files for `track_uid` when local playback reports corruption.
+    pub fn invalidate_track_stream_cache(&self, track_uid: String) -> u32 {
+        self.inner.invalidate_track_stream_cache(&track_uid) as u32
+    }
+
+    // --- Downloads & stream cache ---
+
+    /// Deletes a download task record, optionally deleting the downloaded/temp file.
+    pub async fn delete_download_task(
+        &self,
+        task_id: String,
+        delete_file: bool,
+    ) -> Result<(), FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.delete_download_task(&task_id, delete_file).await })
+            .await
+            .map_err(|e| FfiWhaleError::StorageError {
+                detail: e.to_string(),
+            })?
+            .map_err(Into::into)
+    }
+
+    /// Number of tracks currently held in the playback stream cache (for the count-based LRU UI).
+    pub fn stream_cache_track_count(&self) -> u64 {
+        self.inner.stream_cache_track_count() as u64
+    }
+
+    // --- Built-in LX sources ---
+
+    /// Revives soft-deleted bundled LX sources; returns the ids that were restored.
+    pub fn restore_builtin_lx_sources(&self) -> Result<Vec<String>, FfiWhaleError> {
+        Ok(self.inner.restore_builtin_lx_sources()?)
+    }
+
+    /// Re-downloads the bundled LX source scripts; returns how many were updated.
+    pub async fn update_builtin_lx_sources(&self) -> Result<u32, FfiWhaleError> {
+        let eng = self.inner.clone();
+        self.runtime
+            .spawn(async move { eng.update_builtin_lx_sources().await })
+            .await
+            .map_err(|e| FfiWhaleError::NetworkError {
+                detail: e.to_string(),
+            })?
+            .map(|n| n as u32)
+            .map_err(Into::into)
     }
 }

@@ -20,6 +20,8 @@ for arg in "$@"; do
 done
 
 export PATH="$HOME/.cargo/bin:$PATH"
+# Rust 的 C 依赖和 Swift 主程序采用同一最低系统版本，避免依赖默认使用构建机系统版本。
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 cd "$REPO_ROOT"
 
 if [ ! -f "$REPO_ROOT/core/whale-plugin-runtime/shim/dist/lx-shim.js" ]; then
@@ -72,6 +74,17 @@ if [ "$PACKAGE_DMG" -eq 1 ]; then
   if [ -f "$MACOS_DIR/Resources/AppIcon.icns" ]; then
     cp "$MACOS_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
   fi
+  # SwiftPM emits the target's `resources:` as a separate `WhaleMusic_WhaleMusic.bundle`.
+  # The generated `Bundle.module` accessor only searches `Bundle.main.resourceURL` /
+  # `bundleURL` for it and calls `fatalError` when missing, so without this copy the
+  # packaged app crashes on launch as soon as the brand logo is rendered.
+  SPM_BUNDLE="$MACOS_DIR/.build/release/WhaleMusic_WhaleMusic.bundle"
+  if [ ! -d "$SPM_BUNDLE" ]; then
+    echo "error: SwiftPM resource bundle not found at $SPM_BUNDLE" >&2
+    exit 1
+  fi
+  rm -rf "$APP_BUNDLE/Contents/Resources/WhaleMusic_WhaleMusic.bundle"
+  cp -R "$SPM_BUNDLE" "$APP_BUNDLE/Contents/Resources/WhaleMusic_WhaleMusic.bundle"
   cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,9 +98,17 @@ if [ "$PACKAGE_DMG" -eq 1 ]; then
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>用于在同一无线局域网内与其他设备上的 WhaleMusic 同步歌单、收藏与设置。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
 </dict>
 </plist>
 PLIST
+  # 链接时的临时签名没有包含新写入的资源与 Info.plist，组装完整后重新签名并验证。
+  codesign --force --sign - "$APP_BUNDLE"
+  codesign --verify --deep --strict "$APP_BUNDLE"
   hdiutil create -volname "WhaleMusic" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$MACOS_DIR/build/WhaleMusic.dmg"
   echo "==> Packaged DMG at $MACOS_DIR/build/WhaleMusic.dmg"
 fi

@@ -51,18 +51,39 @@ impl QqPlatform {
         self
     }
 
+    // 网页常用 o 前缀及左侧补零，服务端会返回数字。只接受完整的十进制账号。
+    fn normalized_uin(value: &str) -> Option<&str> {
+        let digits = value.strip_prefix('o').unwrap_or(value).trim_start_matches('0');
+        (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some(digits)
+    }
+
     fn parse_uin(cookie: Option<&str>) -> String {
-        let Some(c) = cookie else {
-            return "0".to_string();
+        // 同时存在多个登录标识时按登录方式选取，避免结果随 WebKit 的枚举顺序改变。
+        let wechat = match cookie_value(cookie, "login_type").as_deref() {
+            Some("2") => true,
+            Some("1") => false,
+            _ => cookie_value(cookie, "wxopenid").is_some(),
         };
-        if let Ok(re) = Regex::new(r"(?:^|;\s*)(?:uin|wxuin)=o?(\d+)") {
-            if let Some(cap) = re.captures(c) {
-                if let Some(m) = cap.get(1) {
-                    return m.as_str().to_string();
-                }
-            }
-        }
-        "0".to_string()
+        let fields = if wechat {
+            ["wxuin", "uin", "p_uin", "qqmusic_uin"]
+        } else {
+            ["uin", "wxuin", "p_uin", "qqmusic_uin"]
+        };
+        fields
+            .iter()
+            .find_map(|field| {
+                let value = cookie_value(cookie, field)?;
+                Self::normalized_uin(&value).map(String::from)
+            })
+            .unwrap_or_else(|| "0".into())
+    }
+
+    /// 仅判断会话是否齐全。登录结果仍由当前用户资料接口确认。
+    pub(crate) fn login_uin(cookie: &str) -> Option<String> {
+        let cookie = Some(cookie);
+        cookie_value(cookie, "qm_keyst").or_else(|| cookie_value(cookie, "qqmusic_key"))?;
+        let uin = Self::parse_uin(cookie);
+        (uin != "0").then_some(uin)
     }
 
     async fn call_qq(
@@ -1231,8 +1252,9 @@ impl QqPlatform {
             let Some(purl) = purl else {
                 continue;
             };
-            // Unauthenticated preview filenames (`RS02`/`O4M0`) only deliver short trial audio.
-            if !has_cookie && (purl.contains("RS02") || purl.contains("O4M0")) {
+            // 过期凭据也可能返回试听地址，文件类型判断与登录状态无关。
+            let normalized = purl.to_ascii_uppercase();
+            if normalized.contains("RS02") || normalized.contains("O4M0") {
                 continue;
             }
             let sip = vkey
@@ -1276,87 +1298,92 @@ impl QqPlatform {
         &self,
         cookie: Option<&str>,
     ) -> Result<PlatformAccountInfo, WhaleError> {
-        let Some(ck) = cookie.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(PlatformAccountInfo {
-                platform_id: PLATFORM_TX.to_string(),
-                logged_in: false,
-                ..Default::default()
-            });
-        };
+        let (account, _) = self.account_and_profile(cookie).await?;
+        Ok(account)
+    }
 
-        let uin = Self::parse_uin(Some(ck));
-        let has_key = cookie_value(Some(ck), "qm_keyst").is_some()
-            || cookie_value(Some(ck), "qqmusic_key").is_some();
-        if uin == "0" && !has_key {
-            return Ok(PlatformAccountInfo {
+    /// 账号校验和云端歌单读取共用本人主页，避免另查指定用户的公开资料。
+    async fn account_and_profile(
+        &self,
+        cookie: Option<&str>,
+    ) -> Result<(PlatformAccountInfo, serde_json::Value), WhaleError> {
+        let Some(uin) = cookie.and_then(Self::login_uin) else {
+            let guest = PlatformAccountInfo {
                 platform_id: PLATFORM_TX.to_string(),
-                logged_in: false,
                 ..Default::default()
-            });
-        }
+            };
+            return Ok((guest, serde_json::Value::Null));
+        };
 
         let base = self.fallback_base.as_deref().unwrap_or(DEFAULT_TX_FALLBACK);
         let url = format!("{base}/rsc/fcgi-bin/fcg_get_profile_homepage.fcg");
-        if let Ok(resp) = self
-            .get_fallback_json(
-                &url,
-                &[
-                    ("format", "json".to_string()),
-                    ("cid", "205360838".to_string()),
-                    ("reqfrom", "1".to_string()),
-                    ("reqtype", "0".to_string()),
-                    ("userid", uin.clone()),
-                ],
-                Some(ck),
-            )
-            .await
-        {
-            if let Some(creator) = resp.get("data").and_then(|d| d.get("creator")) {
-                let nick = creator
-                    .get("nick")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .filter(|s| !s.trim().is_empty());
-                let avatar = creator
-                    .get("headpic")
-                    .and_then(|v| v.as_str())
-                    .map(|u| u.replace("http://", "https://"))
-                    .filter(|s| !s.trim().is_empty());
-                let (is_vip, vip_label) = parse_qq_vip_status(creator);
-                if nick.is_some() || has_key {
-                    return Ok(PlatformAccountInfo {
-                        platform_id: PLATFORM_TX.to_string(),
-                        logged_in: true,
-                        user_id: if uin == "0" { None } else { Some(uin) },
-                        nickname: nick.or_else(|| Some("QQ 音乐用户".to_string())),
-                        avatar_url: avatar,
-                        is_vip,
-                        vip_label,
-                    });
-                }
+        // 与桌面端「我的音乐」一致，userid=0 表示当前会话，具体账号通过 loginUin 传递。
+        let query = [
+            ("format", "json".into()),
+            ("cid", "205360838".into()),
+            ("ct", "24".into()),
+            ("userid", "0".into()),
+            ("reqfrom", "1".into()),
+            ("reqtype", "0".into()),
+            ("hostUin", "0".into()),
+            ("loginUin", uin.clone()),
+            ("needNewCode", "0".into()),
+        ];
+        // 响应体迟到时也要让登录弹窗恢复交互，错误信息中避免带出查询参数。
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.get_fallback_json(&url, &query, cookie),
+        )
+        .await
+        .map_err(|_| WhaleError::NetworkError("QQ 音乐账号校验超时".into()))?
+        .map_err(|_| WhaleError::NetworkError("暂时无法读取 QQ 音乐账号资料".into()))?;
+        Ok((Self::account_from_profile(&response, uin), response))
+    }
+
+    fn account_from_profile(resp: &serde_json::Value, uin: String) -> PlatformAccountInfo {
+        let data = &resp["data"];
+        let creator = &data["creator"];
+        let nick = creator["nick"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        // 部分本人主页只返回加密标识。明文账号可用时须和本次会话一致。
+        let owner = id_string(creator.get("uin"));
+        let mismatched = owner.as_deref().is_some_and(|id| {
+            if id == "0" && id_string(creator.get("encrypt_uin")).is_some() {
+                return false;
             }
+            Self::normalized_uin(id) != Some(uin.as_str())
+        });
+        let denied = ["isLogin", "isOwner", "islogin", "isowner"]
+            .iter()
+            .any(|key| {
+                let flag = &data[*key];
+                flag == false || flag == 0 || flag == "0" || flag == "false"
+            });
+        let success = resp["code"] == 0 || resp["code"] == "0";
+        if !success || nick.is_none() || mismatched || denied {
+            return PlatformAccountInfo {
+                platform_id: PLATFORM_TX.to_string(),
+                ..Default::default()
+            };
         }
 
-        Ok(PlatformAccountInfo {
+        let (is_vip, vip_label) = parse_qq_vip_status(creator);
+        PlatformAccountInfo {
             platform_id: PLATFORM_TX.to_string(),
-            logged_in: has_key || uin != "0",
-            user_id: if uin == "0" { None } else { Some(uin.clone()) },
-            nickname: Some(if uin == "0" {
-                "QQ 音乐用户".to_string()
-            } else {
-                format!("QQ 用户 {uin}")
-            }),
-            avatar_url: None,
-            is_vip: false,
-            vip_label: None,
-        })
+            logged_in: true,
+            user_id: Some(uin),
+            nickname: nick.map(String::from),
+            avatar_url: creator["headpic"].as_str().filter(|s| !s.trim().is_empty())
+                .map(|url| url.replace("http://", "https://")),
+            is_vip,
+            vip_label,
+        }
     }
 
     pub async fn list_account_playlists(
         &self,
         cookie: Option<&str>,
     ) -> Result<Vec<MusicSheet>, WhaleError> {
-        let info = self.get_account_info(cookie).await?;
+        let (info, home) = self.account_and_profile(cookie).await?;
         if !info.logged_in {
             return Ok(Vec::new());
         }
@@ -1368,48 +1395,73 @@ impl QqPlatform {
         let mut sheets: Vec<MusicSheet> = Vec::new();
         let mut id_to_index: HashMap<String, usize> = HashMap::new();
 
-        // 1) Fetch homepage ("我喜欢" + created playlists).
-        if let Ok(home) = self
-            .get_fallback_json(
-                &format!("{base}/rsc/fcgi-bin/fcg_get_profile_homepage.fcg"),
-                &[
-                    ("format", "json".to_string()),
-                    ("cid", "205360838".to_string()),
-                    ("reqfrom", "1".to_string()),
-                    ("reqtype", "0".to_string()),
-                    ("userid", uin.clone()),
-                ],
-                Some(ck),
-            )
-            .await
-        {
-            if let Some(data) = home.get("data") {
-                if let Some(mymusic) = data.get("mymusic").and_then(|v| v.as_array()) {
-                    for fav in mymusic {
-                        let Some(id) = id_string(
-                            fav.get("id")
-                                .or_else(|| fav.get("dissid"))
-                                .or_else(|| fav.get("tid")),
-                        ) else {
-                            continue;
-                        };
-                        let title = fav
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("我喜欢的音乐")
-                            .to_string();
-                        // Skip virtual asset rows like "已购音乐" / "数字专辑" (`id == "0"` or `type != 0`),
-                        // which are not `disstid` playlists and trigger error 10004 in `uniform_get_Dissinfo`.
-                        let item_type = fav.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if id == "0"
-                            || item_type != 0
-                            || title.contains("已购")
-                            || title.contains("数字专辑")
-                            || title.contains("付费音乐包")
-                        {
+        // 1) 直接复用已通过校验的本人主页中「我喜欢」和自建歌单。
+        if let Some(data) = home.get("data") {
+            if let Some(mymusic) = data.get("mymusic").and_then(|v| v.as_array()) {
+                for fav in mymusic {
+                    let Some(id) = id_string(
+                        fav.get("id")
+                            .or_else(|| fav.get("dissid"))
+                            .or_else(|| fav.get("tid")),
+                    ) else {
+                        continue;
+                    };
+                    let title = fav
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("我喜欢的音乐")
+                        .to_string();
+                    // Skip virtual asset rows like "已购音乐" / "数字专辑" (`id == "0"` or `type != 0`),
+                    // which are not `disstid` playlists and trigger error 10004 in `uniform_get_Dissinfo`.
+                    let item_type = fav.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if id == "0"
+                        || item_type != 0
+                        || title.contains("已购")
+                        || title.contains("数字专辑")
+                        || title.contains("付费音乐包")
+                    {
+                        continue;
+                    }
+                    let cover = first_valid_qq_cover(fav, &["picurl", "laypic", "pic", "logo"]);
+                    if !id_to_index.contains_key(&id) {
+                        id_to_index.insert(id.clone(), sheets.len());
+                        sheets.push(MusicSheet {
+                            plugin_id: PLATFORM_TX.to_string(),
+                            raw_id: id.clone(),
+                            title: title.clone(),
+                            artist: info.nickname.clone(),
+                            cover_url: cover.clone(),
+                            description: Some("QQ 音乐云端我喜欢".to_string()),
+                            play_count: None,
+                            tracks: Vec::new(),
+                            extra_json: json!({
+                                "id": id,
+                                "title": title,
+                                "coverImg": cover
+                            })
+                            .to_string(),
+                        });
+                    } else if let (Some(&idx), Some(url)) = (id_to_index.get(&id), cover.as_ref()) {
+                        backfill_sheet_cover(&mut sheets[idx], url);
+                    }
+                }
+            }
+            if let Some(mydiss) = data
+                .get("mydiss")
+                .and_then(|m| m.get("list"))
+                .and_then(|v| v.as_array())
+            {
+                for d in mydiss {
+                    if let Some(id) = id_string(d.get("dissid")) {
+                        if id == "0" {
                             continue;
                         }
-                        let cover = first_valid_qq_cover(fav, &["picurl", "laypic", "pic", "logo"]);
+                        let title = d
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("QQ 自建歌单")
+                            .to_string();
+                        let cover = first_valid_qq_cover(d, &["picurl", "logo", "diss_cover"]);
                         if !id_to_index.contains_key(&id) {
                             id_to_index.insert(id.clone(), sheets.len());
                             sheets.push(MusicSheet {
@@ -1418,7 +1470,7 @@ impl QqPlatform {
                                 title: title.clone(),
                                 artist: info.nickname.clone(),
                                 cover_url: cover.clone(),
-                                description: Some("QQ 音乐云端我喜欢".to_string()),
+                                description: None,
                                 play_count: None,
                                 tracks: Vec::new(),
                                 extra_json: json!({
@@ -1430,46 +1482,6 @@ impl QqPlatform {
                             });
                         } else if let (Some(&idx), Some(url)) = (id_to_index.get(&id), cover.as_ref()) {
                             backfill_sheet_cover(&mut sheets[idx], url);
-                        }
-                    }
-                }
-                if let Some(mydiss) = data
-                    .get("mydiss")
-                    .and_then(|m| m.get("list"))
-                    .and_then(|v| v.as_array())
-                {
-                    for d in mydiss {
-                        if let Some(id) = id_string(d.get("dissid")) {
-                            if id == "0" {
-                                continue;
-                            }
-                            let title = d
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("QQ 自建歌单")
-                                .to_string();
-                            let cover = first_valid_qq_cover(d, &["picurl", "logo", "diss_cover"]);
-                            if !id_to_index.contains_key(&id) {
-                                id_to_index.insert(id.clone(), sheets.len());
-                                sheets.push(MusicSheet {
-                                    plugin_id: PLATFORM_TX.to_string(),
-                                    raw_id: id.clone(),
-                                    title: title.clone(),
-                                    artist: info.nickname.clone(),
-                                    cover_url: cover.clone(),
-                                    description: None,
-                                    play_count: None,
-                                    tracks: Vec::new(),
-                                    extra_json: json!({
-                                        "id": id,
-                                        "title": title,
-                                        "coverImg": cover
-                                    })
-                                    .to_string(),
-                                });
-                            } else if let (Some(&idx), Some(url)) = (id_to_index.get(&id), cover.as_ref()) {
-                                backfill_sheet_cover(&mut sheets[idx], url);
-                            }
                         }
                     }
                 }
@@ -1761,6 +1773,10 @@ impl QqPlatform {
             .send()
             .await
             .map_err(|e| WhaleError::NetworkError(format!("QQ音乐备用检索失败: {e}")))?;
+        // HTTP 失败时响应体可能是缓存或网关的旧资料，不能据此确认登录。
+        if !resp.status().is_success() {
+            return Err(WhaleError::NetworkError(format!("QQ 音乐请求失败（{}）", resp.status())));
+        }
         let bytes = resp
             .bytes()
             .await
@@ -2295,8 +2311,92 @@ fn is_qq_inactive_icon_stem(stem: &str) -> bool {
 
 #[cfg(test)]
 mod vip_tests {
-    use super::parse_qq_vip_status;
+    use super::{parse_qq_vip_status, QqPlatform};
     use serde_json::json;
+
+    #[test]
+    fn qq_uses_the_active_login_identity_regardless_of_field_order() {
+        // 多种登录方式共用一个网页。带 o 的补零账号和服务端数值账号应指向同一人。
+        for header in [
+            "uin=o00012345",
+            "uin=0; wxuin=12345",
+            "uin=99999; wxuin=12345; login_type=2",
+            "wxuin=99999; uin=12345; login_type=1",
+            "p_uin=o12345",
+            "qqmusic_uin=12345",
+        ] {
+            assert_eq!(QqPlatform::parse_uin(Some(header)), "12345");
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_expired_session_does_not_allow_trial_files() {
+        use super::{AudioQuality, Track};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        let platform = QqPlatform::with_endpoints(reqwest::Client::new(), server.uri(), server.uri());
+        let track = Track {
+            uid: "tx:1".into(),
+            plugin_id: "tx".into(),
+            raw_id: "1".into(),
+            title: "测试".into(),
+            artist: "甲".into(),
+            album: None,
+            artwork_url: None,
+            duration_sec: None,
+            extra_json: json!({"media_mid":"abc"}).to_string(),
+        };
+        // 即使客户端有凭据，平台也可能只下发试听文件。
+        for purl in ["RS02abc.mp3", "/audio/O4M0abc.m4a?token=test"] {
+            server.reset().await;
+            let body = json!({"req_0":{"code":0,"data":{"midurlinfo":[{"purl":purl}]}}});
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server).await;
+            let result = platform.get_media_url(
+                &track, AudioQuality::Standard, Some("uin=123; qm_keyst=expired")
+            ).await.unwrap();
+            assert!(result.is_none());
+        }
+    }
+
+    #[test]
+    fn qq_profile_requires_a_successful_matching_session() {
+        // 即使返回了昵称，也要排除失效会话和其他用户的主页。
+        for profile in [
+            json!({"code": 1001, "data":{"creator":{"nick":"旧账号"}}}),
+            json!({"code": 0, "data":{"creator":{}}}),
+            json!({"code": 0, "data":{"isLogin":0,"creator":{"nick":"访客"}}}),
+            json!({"code":"0","data":{"isOwner":"0","creator":{"nick":"其他账号"}}}),
+            json!({"code":0,"data":{"isLogin":"false","creator":{"nick":"已过期"}}}),
+            json!({"code":0,"data":{"isowner":0,"creator":{"nick":"公开主页"}}}),
+            json!({"code": 0, "data":{"creator":{"nick":"他人","uin":456}}}),
+        ] {
+            assert!(!QqPlatform::account_from_profile(&profile, "123".into()).logged_in);
+        }
+        let profile = json!({"code":0,"data":{"creator":{"nick":"普通用户","uin":123}}});
+        let account = QqPlatform::account_from_profile(&profile, "123".into());
+        assert!(account.logged_in && !account.is_vip);
+
+        // 本人主页也可能只展示加密标识，账号仍由本次会话提供。
+        let masked = json!({"code":"0","data":{"creator":{"nick":"测试","uin":0,"encrypt_uin":"sample"}}});
+        let account = QqPlatform::account_from_profile(&masked, "123".into());
+        assert!(account.logged_in);
+        assert_eq!(account.user_id.as_deref(), Some("123"));
+    }
+
+    #[tokio::test]
+    async fn qq_profile_failure_never_authenticates_cookie_fields() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(503))
+            .mount(&server).await;
+        let platform = QqPlatform::new(reqwest::Client::new()).with_fallback_base(server.uri());
+        for cookie in ["uin=123", "qm_keyst=test", "uin=123; qm_keyst=expired"] {
+            let result = platform.get_account_info(Some(cookie)).await;
+            assert!(!result.is_ok_and(|account| account.logged_in));
+        }
+    }
 
     #[test]
     fn qq_gray_and_non_vip_lvinfo_are_not_vip() {

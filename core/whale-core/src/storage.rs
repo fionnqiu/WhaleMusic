@@ -35,6 +35,25 @@ pub struct StoredPlugin {
     pub deleted_at: Option<i64>,
 }
 
+/// SQLite 持久化的「(平台, 音源)」动态评分滑动统计记录。
+#[derive(Debug, Clone)]
+pub struct StoredSourceScore {
+    pub platform_id: String,
+    pub source_id: String,
+    pub decayed_requests: f64,
+    pub decayed_errors: f64,
+    pub decayed_empty: f64,
+    pub decayed_retries: f64,
+    /// 时长匹配准确度校验的衰减样本数与累计失配惩罚权重（防止 4:32 歌曲返回 1:00 试听片段仍拿高分）。
+    pub decayed_accuracy_checks: f64,
+    pub decayed_accuracy_errors: f64,
+    pub ewma_latency_ms: f64,
+    pub total_requests: u64,
+    pub consecutive_failures: u32,
+    pub total_score: f64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MergeCounts {
     pub plugins: usize,
@@ -42,6 +61,17 @@ pub struct MergeCounts {
     pub playlists: usize,
     pub favorites: usize,
     pub settings: usize,
+}
+
+/// 导入按歌单、成员和收藏分别计数，避免把歌单元数据更新当成曲目恢复。
+#[derive(Debug, Clone)]
+pub struct MergeReport {
+    pub counts: MergeCounts,
+    pub playlist_tracks: usize,
+    pub skipped_playlists: usize,
+    pub skipped_tracks: usize,
+    pub skipped_favorites: usize,
+    pub missing_files: usize,
 }
 
 #[derive(Clone)]
@@ -70,6 +100,10 @@ impl Database {
         let cipher_key = Self::parse_secret_key_hex(secret_key_hex)?;
         let conn = Connection::open(path)
             .map_err(|e| WhaleError::StorageError(format!("open sqlite failed: {e}")))?;
+        // 在建表、开启 WAL 和迁移明文前验证全部旧密文，避免错误密钥导致空凭据回写。
+        if let Some(key) = cipher_key.as_ref() {
+            Self::verify_existing_credentials(&conn, key)?;
+        }
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             user_vars_cipher_key: cipher_key,
@@ -141,29 +175,58 @@ impl Database {
         Ok(format!("{ENC_USER_VARS_PREFIX}{encoded}"))
     }
 
+    fn verify_existing_credentials(conn: &Connection, key: &[u8; 32]) -> Result<(), WhaleError> {
+        let storage_error = |err: rusqlite::Error| WhaleError::StorageError(err.to_string());
+        let has_plugins: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='plugins')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if !has_plugins {
+            return Ok(());
+        }
+        // 包括停用和软删除记录，后续恢复或同步仍可能读取这些凭据。
+        let mut stmt = conn
+            .prepare("SELECT user_vars_json FROM plugins")
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(storage_error)?;
+        for row in rows {
+            let raw = row.map_err(storage_error)?;
+            if let Some(payload) = raw.trim().strip_prefix(ENC_USER_VARS_PREFIX) {
+                // 固定标记供客户端区分密钥冲突与普通数据库错误，不暴露密文内容。
+                Self::decrypt_user_vars(key, payload).ok_or_else(|| {
+                    WhaleError::StorageError("credential_decryption_failed".into())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 认证与反序列化必须都成功，合法的空字典与解密失败需要区分。
+    fn decrypt_user_vars(key: &[u8; 32], payload: &str) -> Option<HashMap<String, String>> {
+        let combined = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+        if combined.len() < 12 + 16 {
+            return None;
+        }
+        let (nonce, ciphertext) = combined.split_at(12);
+        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+        let plain = cipher.decrypt(Nonce::from_slice(nonce), ciphertext).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
     fn decode_user_vars_with_key(key: Option<&[u8; 32]>, raw: &str) -> HashMap<String, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return HashMap::new();
         }
         if let Some(payload) = trimmed.strip_prefix(ENC_USER_VARS_PREFIX) {
-            let Some(key_bytes) = key else {
-                return HashMap::new();
-            };
-            let Ok(combined) = base64::engine::general_purpose::STANDARD.decode(payload) else {
-                return HashMap::new();
-            };
-            if combined.len() <= 12 {
-                return HashMap::new();
-            }
-            let (nonce_bytes, ciphertext) = combined.split_at(12);
-            let Ok(cipher) = Aes256Gcm::new_from_slice(key_bytes) else {
-                return HashMap::new();
-            };
-            let Ok(plain) = cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) else {
-                return HashMap::new();
-            };
-            return serde_json::from_slice(&plain).unwrap_or_default();
+            return key
+                .and_then(|key| Self::decrypt_user_vars(key, payload))
+                .unwrap_or_default();
         }
         serde_json::from_str(trimmed).unwrap_or_default()
     }
@@ -316,12 +379,57 @@ impl Database {
                 value_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS source_scores (
+                platform_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                decayed_requests REAL NOT NULL DEFAULT 0.0,
+                decayed_errors REAL NOT NULL DEFAULT 0.0,
+                decayed_empty REAL NOT NULL DEFAULT 0.0,
+                decayed_retries REAL NOT NULL DEFAULT 0.0,
+                decayed_accuracy_checks REAL NOT NULL DEFAULT 0.0,
+                decayed_accuracy_errors REAL NOT NULL DEFAULT 0.0,
+                ewma_latency_ms REAL NOT NULL DEFAULT 600.0,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                total_score REAL NOT NULL DEFAULT 88.0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (platform_id, source_id)
+            );
             "#,
         )
         .map_err(|e| WhaleError::StorageError(format!("schema init failed: {e}")))?;
 
         Self::ensure_plugins_priority_column(&conn)?;
+        Self::ensure_source_scores_accuracy_columns(&conn)?;
         self.migrate_legacy_musicfree_to_lx(&conn)?;
+        Ok(())
+    }
+
+    /// 为旧版数据库增量补充 `source_scores` 准确度维度的两列，确保升级零迁移失败。
+    fn ensure_source_scores_accuracy_columns(conn: &Connection) -> Result<(), WhaleError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(source_scores)")
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?
+            .filter_map(Result::ok)
+            .collect();
+        if !cols.iter().any(|c| c == "decayed_accuracy_checks") {
+            conn.execute(
+                "ALTER TABLE source_scores ADD COLUMN decayed_accuracy_checks REAL NOT NULL DEFAULT 0.0",
+                [],
+            )
+            .map_err(|e| WhaleError::StorageError(format!("add decayed_accuracy_checks failed: {e}")))?;
+        }
+        if !cols.iter().any(|c| c == "decayed_accuracy_errors") {
+            conn.execute(
+                "ALTER TABLE source_scores ADD COLUMN decayed_accuracy_errors REAL NOT NULL DEFAULT 0.0",
+                [],
+            )
+            .map_err(|e| WhaleError::StorageError(format!("add decayed_accuracy_errors failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -639,6 +747,50 @@ impl Database {
             ],
         )
         .map_err(|e| WhaleError::StorageError(format!("upsert_plugin failed: {e}")))?;
+        Ok(())
+    }
+
+    /// 网络请求和脚本探测期间允许用户改开关、排序或删除。仅当脚本仍是原版本时
+    /// 写回探测结果，避免整行 upsert 复活墓碑或覆盖并发修改的用户配置。
+    pub(crate) fn update_lx_script(
+        &self,
+        previous_code: &str,
+        plugin: &StoredPlugin,
+    ) -> Result<bool, WhaleError> {
+        let changed = self
+            .lock_conn()?
+            .execute(
+                "UPDATE plugins SET code = ?3, version = ?4, src_url = ?5, meta_json = ?6,
+                    updated_at = MAX(updated_at, ?7)
+             WHERE id = ?1 AND deleted_at IS NULL AND code = ?2
+               AND (code <> ?3 OR version <> ?4 OR src_url IS NOT ?5 OR meta_json <> ?6)",
+                params![
+                    plugin.id,
+                    previous_code,
+                    plugin.code,
+                    plugin.version,
+                    plugin.src_url,
+                    plugin.meta_json,
+                    plugin.updated_at
+                ],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        Ok(changed != 0)
+    }
+
+    /// 首次探测仅补能力元数据，遇到新版脚本或更新后的元数据就放弃旧结果。
+    pub(crate) fn update_lx_capabilities(
+        &self,
+        original: &StoredPlugin,
+        metadata: &str,
+    ) -> Result<(), WhaleError> {
+        self.lock_conn()?
+            .execute(
+                "UPDATE plugins SET meta_json = ?4 WHERE id = ?1 AND deleted_at IS NULL
+             AND code = ?2 AND meta_json = ?3",
+                params![original.id, original.code, original.meta_json, metadata],
+            )
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(())
     }
 
@@ -1579,29 +1731,52 @@ impl Database {
         dir_prefix: &str,
         present_paths: &[String],
     ) -> Result<(), WhaleError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id, file_path FROM local_tracks WHERE file_path LIKE ?1")
+        // 按路径组件比较，避免 LIKE 的通配符、大小写折叠和同名前缀误伤其他目录。
+        let root = Path::new(dir_prefix);
+        if dir_prefix.is_empty() {
+            return Ok(());
+        }
+        let present: HashSet<_> = present_paths.iter().map(Path::new).collect();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let mut stmt = tx.prepare("SELECT id, file_path FROM local_tracks")
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        let prefix_pattern = format!("{}%", dir_prefix);
-        let rows = stmt
-            .query_map(params![prefix_pattern], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let mut to_delete = Vec::new();
-        for r in rows {
-            let (id, path) = r.map_err(|e| WhaleError::StorageError(e.to_string()))?;
-            if !present_paths.contains(&path) {
+        for row in rows {
+            let (id, path) = row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            let path = Path::new(&path);
+            // 并发新增或无权限的文件都要保留，只清理明确不存在的后代。
+            if path != root && path.starts_with(root) && !present.contains(path)
+                && !path.components().any(|c| c == std::path::Component::ParentDir)
+                && matches!(path.try_exists(), Ok(false))
+            {
                 to_delete.push(id);
             }
         }
         drop(stmt);
         for id in to_delete {
-            conn.execute("DELETE FROM local_tracks WHERE id = ?1", params![id])
+            tx.execute("DELETE FROM local_tracks WHERE id = ?1", params![id])
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         }
+        tx.commit().map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(())
+    }
+
+    fn map_local_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalTrack> {
+        let size: i64 = row.get(6)?;
+        Ok(LocalTrack {
+            id: row.get(0)?,
+            file_path: row.get(1)?,
+            title: row.get(2)?,
+            artist: row.get(3)?,
+            album: row.get(4)?,
+            duration_sec: row.get(5)?,
+            file_size: size.max(0) as u64,
+            mtime: row.get(7)?,
+            format: row.get(8)?,
+        })
     }
 
     pub fn list_local_tracks(&self) -> Result<Vec<LocalTrack>, WhaleError> {
@@ -1610,20 +1785,7 @@ impl Database {
             .prepare("SELECT id, file_path, title, artist, album, duration_sec, file_size, mtime, format FROM local_tracks ORDER BY title ASC")
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
-                let sz: i64 = row.get(6)?;
-                Ok(LocalTrack {
-                    id: row.get(0)?,
-                    file_path: row.get(1)?,
-                    title: row.get(2)?,
-                    artist: row.get(3)?,
-                    album: row.get(4)?,
-                    duration_sec: row.get(5)?,
-                    file_size: sz.max(0) as u64,
-                    mtime: row.get(7)?,
-                    format: row.get(8)?,
-                })
-            })
+            .query_map([], Self::map_local_track)
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1632,16 +1794,33 @@ impl Database {
         Ok(out)
     }
 
-    pub fn find_local_track_for(&self, title: &str, artist: &str) -> Result<Option<LocalTrack>, WhaleError> {
-        let all = self.list_local_tracks()?;
-        let t_norm = title.trim().to_ascii_lowercase();
-        let a_norm = artist.trim().to_ascii_lowercase();
-        Ok(all.into_iter().find(|lt| {
-            lt.title.trim().to_ascii_lowercase() == t_norm
-                && (a_norm.is_empty()
-                    || lt.artist.trim().to_ascii_lowercase().contains(&a_norm)
-                    || a_norm.contains(&lt.artist.trim().to_ascii_lowercase()))
-        }))
+    pub fn find_local_track_for(
+        &self,
+        title: &str,
+        artist: &str,
+    ) -> Result<Option<LocalTrack>, WhaleError> {
+        // 缺失歌手或名字互为子串不足以确定是同一首歌。保留完整标题中的版本标记。
+        let artist = artist.trim();
+        let title = title.trim();
+        if title.is_empty()
+            || matches!(
+                artist.to_ascii_lowercase().as_str(),
+                "" | "未知" | "未知歌手" | "未知艺术家" | "unknown" | "unknown artist"
+            )
+        {
+            return Ok(None);
+        }
+        // 起播路径只读取匹配项，避免每次点击歌曲都在锁内排序并展开整座曲库。
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, file_path, title, artist, album, duration_sec, file_size, mtime, format
+             FROM local_tracks WHERE TRIM(title) = ?1 COLLATE NOCASE
+               AND TRIM(artist) = ?2 COLLATE NOCASE LIMIT 1",
+            params![title, artist],
+            Self::map_local_track,
+        )
+        .optional()
+        .map_err(|e| WhaleError::StorageError(e.to_string()))
     }
 
     // --- Download Tasks ---
@@ -1680,11 +1859,36 @@ impl Database {
         let conn = self.lock_conn()?;
         let now = Utc::now().timestamp_millis();
         conn.execute(
-            "UPDATE download_tasks SET received_bytes = ?2, total_bytes = COALESCE(?3, total_bytes), updated_at = ?4 WHERE id = ?1",
+            "UPDATE download_tasks SET received_bytes = ?2, total_bytes = ?3, updated_at = ?4 WHERE id = ?1",
             params![id, received_bytes as i64, total_bytes.map(|b| b as i64), now],
         )
         .map_err(|e| WhaleError::StorageError(e.to_string()))?;
         Ok(())
+    }
+
+    /// 档位与完成状态一次提交，避免读取到按申请音质标记的降档成品。
+    pub(crate) fn complete_download(
+        &self,
+        id: &str,
+        quality: AudioQuality,
+        path: &str,
+    ) -> Result<(), WhaleError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        // 重下可能复用丢失文件的原路径，旧记录不能重新认领新文件或在删除时误删它。
+        tx.execute(
+            "UPDATE download_tasks SET state = 'failed', final_path = NULL, error_msg = '原下载文件已丢失'
+             WHERE final_path = ?1 AND id <> ?2",
+            params![path, id],
+        ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let changed = tx.execute(
+            "UPDATE download_tasks SET state = 'completed', quality = ?2, final_path = ?3, error_msg = NULL, updated_at = ?4 WHERE id = ?1 AND state = 'downloading'",
+            params![id, quality.as_str(), path, Utc::now().timestamp_millis()],
+        ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        if changed != 1 {
+            return Err(WhaleError::StorageError("下载任务已失效".into()));
+        }
+        tx.commit().map_err(|e| WhaleError::StorageError(e.to_string()))
     }
 
     pub fn update_download_task_state(
@@ -1697,7 +1901,7 @@ impl Database {
         let conn = self.lock_conn()?;
         let now = Utc::now().timestamp_millis();
         conn.execute(
-            "UPDATE download_tasks SET state = ?2, final_path = COALESCE(?3, final_path), error_msg = ?4, updated_at = ?5 WHERE id = ?1",
+            "UPDATE download_tasks SET state = ?2, final_path = ?3, error_msg = ?4, updated_at = ?5 WHERE id = ?1",
             params![id, state.as_str(), final_path, error_msg, now],
         )
         .map_err(|e| WhaleError::StorageError(e.to_string()))?;
@@ -1747,23 +1951,9 @@ impl Database {
     }
 
     pub fn find_completed_download(&self, track_uid: &str) -> Result<Option<DownloadTask>, WhaleError> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            r#"
-            SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
-                   t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
-                   d.received_bytes, d.total_bytes, d.temp_path, d.final_path, d.error_msg, d.created_at, d.updated_at
-            FROM download_tasks d
-            LEFT JOIN tracks t ON t.uid = d.track_uid
-            WHERE d.track_uid = ?1 AND d.state = 'completed' AND d.final_path IS NOT NULL
-            ORDER BY d.updated_at DESC
-            LIMIT 1
-            "#,
-            params![track_uid],
-            Self::map_download_task,
-        )
-        .optional()
-        .map_err(|e| WhaleError::StorageError(e.to_string()))
+        // 若最新版本被移走，仍可回退到同曲其他可用版本。
+        Ok(self.list_completed_downloads_for_track(track_uid)?.into_iter()
+            .max_by_key(|task| (task.quality.rank(), task.updated_at)))
     }
 
     pub fn delete_local_track_by_path(&self, file_path: &str) -> Result<(), WhaleError> {
@@ -1801,6 +1991,7 @@ impl Database {
         for r in rows {
             out.push(r.map_err(|e| WhaleError::StorageError(e.to_string()))?);
         }
+        out.retain(|task| task.state == DownloadState::Completed);
         Ok(out)
     }
 
@@ -1817,7 +2008,7 @@ impl Database {
         quality: AudioQuality,
     ) -> Result<Option<DownloadTask>, WhaleError> {
         let conn = self.lock_conn()?;
-        conn.query_row(
+        let mut stmt = conn.prepare(
             r#"
             SELECT d.id, d.track_uid, COALESCE(t.title, ''), COALESCE(t.artist, ''),
                    t.album, t.duration_sec, t.artwork_url, d.quality, d.state,
@@ -1825,13 +2016,18 @@ impl Database {
             FROM download_tasks d
             LEFT JOIN tracks t ON t.uid = d.track_uid
             WHERE d.track_uid = ?1 AND d.quality = ?2 AND d.state IN ('pending', 'downloading', 'paused', 'completed')
-            LIMIT 1
+            ORDER BY d.updated_at DESC
             "#,
-            params![track_uid, quality.as_str()],
-            Self::map_download_task,
-        )
-        .optional()
-        .map_err(|e| WhaleError::StorageError(e.to_string()))
+        ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let rows = stmt.query_map(params![track_uid, quality.as_str()], Self::map_download_task)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        for row in rows {
+            let task = row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            if task.state != DownloadState::Failed {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
     }
 
     fn map_download_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
@@ -1839,6 +2035,16 @@ impl Database {
         let st_str: String = row.get(8)?;
         let recv: i64 = row.get(9)?;
         let total: Option<i64> = row.get(10)?;
+        let mut state = DownloadState::from_str(&st_str);
+        let final_path: Option<String> = row.get(12)?;
+        let mut error_msg = row.get(13)?;
+        // 移动硬盘重新接入后可恢复，读取时校验而不永久改写历史记录。
+        if state == DownloadState::Completed && !final_path.as_deref().is_some_and(|path| {
+            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        }) {
+            state = DownloadState::Failed;
+            error_msg = Some("下载文件丢失或无法访问，请重新下载".to_owned());
+        }
         Ok(DownloadTask {
             id: row.get(0)?,
             track_uid: row.get(1)?,
@@ -1848,12 +2054,12 @@ impl Database {
             duration_sec: row.get(5)?,
             artwork_url: row.get(6)?,
             quality: AudioQuality::from_str_lossy(&q_str),
-            state: DownloadState::from_str(&st_str),
+            state,
             received_bytes: recv.max(0) as u64,
             total_bytes: total.map(|b| b.max(0) as u64),
             temp_path: row.get(11)?,
-            final_path: row.get(12)?,
-            error_msg: row.get(13)?,
+            final_path,
+            error_msg,
             created_at: row.get(14)?,
             updated_at: row.get(15)?,
         })
@@ -1895,6 +2101,105 @@ impl Database {
     }
 
     // --- LAN Sync & Offline Backup Snapshot + LWW Tombstone Merge ---
+
+    /// 缺少歌手时仅允许同一标识匹配，防止仅凭文件名误认同曲。
+    fn sync_file_key(track: &Track) -> String {
+        Self::playlist_track_dedup_key(&track.title, &track.artist)
+            .unwrap_or_else(|| track.uid.clone())
+    }
+
+    /// 文件路径只从接收端数据库取得。优先沿用本机已有标识，再匹配扫描和下载记录。
+    fn sync_file_candidates(conn: &Connection) -> Result<HashMap<String, Vec<Track>>, WhaleError> {
+        let mut stmt = conn.prepare(
+            "SELECT uid, plugin_id, raw_id, title, artist, album, duration_sec, artwork_url, extra_json
+             FROM tracks WHERE plugin_id = 'local'
+             UNION ALL
+             SELECT 'local:' || id, 'local', file_path, title, artist, album, duration_sec, NULL, '{}'
+             FROM local_tracks
+             UNION ALL
+             SELECT 'download:' || d.id, 'local', d.final_path, t.title, t.artist, t.album,
+                    t.duration_sec, t.artwork_url, '{}'
+             FROM download_tasks d JOIN tracks t ON t.uid = d.track_uid
+             WHERE d.state = 'completed' AND d.final_path IS NOT NULL"
+        ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let rows = stmt.query_map([], Self::map_track)
+            .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let mut files = HashMap::<String, Vec<Track>>::new();
+        for row in rows {
+            let mut track = row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            if track.extra_json.is_empty() || track.extra_json == "{}" {
+                track.extra_json = serde_json::json!({"localPath": track.raw_id}).to_string();
+            }
+            files.entry(Self::sync_file_key(&track)).or_default().push(track);
+        }
+        Ok(files)
+    }
+
+    /// 先完成逐标识合并，再按本地添加歌曲的同一规则消除跨平台版本。
+    /// 使用胜者时间写入墓碑，避免每次交换都制造更新或压过后续离线编辑。
+    fn reconcile_sync_playlist(
+        conn: &Connection,
+        id: &str,
+        imported: &mut HashSet<String>,
+    ) -> Result<(), WhaleError> {
+        let mut stmt = conn.prepare(
+            "SELECT pt.track_uid, pt.position, pt.added_at, t.title, t.artist
+             FROM playlist_tracks pt JOIN tracks t ON t.uid = pt.track_uid
+             WHERE pt.playlist_id = ?1 AND pt.deleted_at IS NULL
+             ORDER BY pt.added_at DESC, pt.track_uid DESC"
+        ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let rows = stmt.query_map([id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+        ))).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        let mut winners = HashMap::<String, usize>::new();
+        let mut ordered = Vec::<(String, i64, i64, i64)>::new();
+        let mut losers = Vec::new();
+        for row in rows {
+            let (uid, pos, added, title, artist) =
+                row.map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            if let Some(key) = Self::playlist_track_dedup_key(&title, &artist) {
+                let index = *winners.entry(key).or_insert(ordered.len());
+                if let Some((_, first, timestamp, _)) = ordered.get_mut(index) {
+                    *first = (*first).min(pos);
+                    losers.push((uid, *timestamp));
+                    continue;
+                }
+            }
+            ordered.push((uid, pos, added, pos));
+        }
+        for (uid, timestamp) in losers {
+            imported.remove(&uid);
+            conn.execute(
+                "UPDATE playlist_tracks SET deleted_at = ?3 WHERE playlist_id = ?1 AND track_uid = ?2",
+                params![id, uid, timestamp],
+            ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        }
+        // 离线追加可能产生相同位次，沿用查询中时间和标识的稳定顺序，避免依赖各机 rowid。
+        ordered.sort_by_key(|(_, pos, _, _)| *pos);
+        let mut next = 0;
+        for (uid, pos, _, original) in ordered {
+            let position = pos.max(next);
+            next = position.saturating_add(1);
+            if position != original {
+                conn.execute(
+                    "UPDATE playlist_tracks SET position = ?3 WHERE playlist_id = ?1 AND track_uid = ?2 AND position != ?3",
+                    params![id, uid, position],
+                ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            }
+        }
+        // 封面为派生数据，沿用歌单原时间，避免旧备份抬高歌单的写入时间。
+        let timestamp = conn.query_row(
+            "SELECT updated_at FROM playlists WHERE id = ?1 AND deleted_at IS NULL",
+            [id], |r| r.get::<_, i64>(0),
+        ).optional().map_err(|e| WhaleError::StorageError(e.to_string()))?;
+        if let Some(timestamp) = timestamp {
+            Self::sync_local_playlist_cover_with_conn(conn, id, timestamp)?;
+        } else {
+            imported.clear();
+        }
+        Ok(())
+    }
 
     pub fn export_sync_snapshot(&self) -> Result<SyncSnapshot, WhaleError> {
         let conn = self.lock_conn()?;
@@ -1940,11 +2245,22 @@ impl Database {
 
         let mut tracks = Vec::new();
         {
+            // 仅导出被导出歌单或收藏夹引用的曲目元数据，避免海量搜索/发现缓存撑爆局域网同步包体
             let mut stmt = conn
-                .prepare("SELECT uid, plugin_id, raw_id, title, artist, album, duration_sec, artwork_url, extra_json FROM tracks")
+                .prepare(
+                    r#"
+                    SELECT uid, plugin_id, raw_id, title, artist, album, duration_sec, artwork_url, extra_json
+                    FROM tracks
+                    WHERE uid IN (
+                        SELECT track_uid FROM playlist_tracks WHERE deleted_at IS NULL OR deleted_at >= ?1
+                        UNION
+                        SELECT track_uid FROM favorites WHERE deleted_at IS NULL OR deleted_at >= ?1
+                    )
+                    "#,
+                )
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             let rows = stmt
-                .query_map([], Self::map_track)
+                .query_map(params![cutoff], Self::map_track)
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             for row in rows {
                 tracks.push(row.map_err(|e| WhaleError::StorageError(e.to_string()))?);
@@ -2033,6 +2349,41 @@ impl Database {
             }
         }
 
+        // 仅传递本地歌曲的匹配信息，路径和目录授权始终归本机所有。
+        let mut legacy_ids = HashMap::new();
+        for track in &mut tracks {
+            if track.plugin_id == "local" {
+                // 旧版曾将文件绝对路径拼进标识，导出时同步替换所有引用。
+                if track.uid.contains(['/', '\\']) {
+                    use sha2::{Digest, Sha256};
+                    let alias = format!("local:{}", hex::encode(Sha256::digest(track.uid.as_bytes())));
+                    legacy_ids.insert(track.uid.clone(), alias.clone());
+                    track.uid = alias;
+                }
+                track.raw_id.clear();
+                track.extra_json = "{}".into();
+                track.artwork_url = None;
+            }
+        }
+        for uid in playlist_tracks.iter_mut().map(|row| &mut row.track_uid)
+            .chain(favorites.iter_mut().map(|row| &mut row.track_uid))
+        {
+            if let Some(alias) = legacy_ids.get(uid) {
+                uid.clone_from(alias);
+            }
+        }
+        // 损坏的旧设置单独跳过，避免影响仅导出歌单与收藏的备份。
+        settings.retain_mut(|setting| {
+            if setting.key == "app_settings" {
+                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&setting.value_json) else {
+                    return false;
+                };
+                let Some(fields) = value.as_object_mut() else { return false };
+                fields.insert("download_dir".into(), serde_json::Value::String(String::new()));
+                setting.value_json = value.to_string();
+            }
+            true
+        });
         Ok(SyncSnapshot {
             schema_version: 1,
             generated_at_ms: now,
@@ -2049,6 +2400,10 @@ impl Database {
     /// Atomically merges a remote snapshot using Last-Write-Wins (by `updated_at` /
     /// `max(added_at, deleted_at)`) and 30-day soft-delete tombstones.
     pub fn merge_sync_snapshot(&self, remote: &SyncSnapshot) -> Result<MergeCounts, WhaleError> {
+        Ok(self.merge_sync_report(remote)?.counts)
+    }
+
+    pub fn merge_sync_report(&self, remote: &SyncSnapshot) -> Result<MergeReport, WhaleError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
@@ -2064,7 +2419,31 @@ impl Database {
         };
 
         let mut uid_remap: HashMap<String, String> = HashMap::new();
+        let mut missing = HashSet::new();
+        let mut files = None;
         for t in &remote.tracks {
+            if t.plugin_id == "local" || t.uid.starts_with("local:") || t.uid.starts_with("download:") {
+                if files.is_none() {
+                    files = Some(Self::sync_file_candidates(&tx)?);
+                }
+                let matched = files.as_ref()
+                    .and_then(|index| index.get(&Self::sync_file_key(t)))
+                    .and_then(|items| items.iter()
+                        .filter(|item| Path::new(&item.raw_id).is_file())
+                        .min_by_key(|item| item.uid != t.uid));
+                if let Some(local) = matched {
+                    uid_remap.insert(t.uid.clone(), local.uid.clone());
+                    Self::upsert_track_with_conn(&tx, local)?;
+                    // 通用写入保留旧 raw_id，文件迁移后须以本机可读路径为准。
+                    tx.execute(
+                        "UPDATE tracks SET raw_id = ?2 WHERE uid = ?1 AND plugin_id = 'local' AND raw_id != ?2",
+                        params![local.uid, local.raw_id],
+                    ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                } else {
+                    missing.insert(t.uid.clone());
+                }
+                continue;
+            }
             let pid = canonical_platform_id(&t.plugin_id).to_string();
             let uid = Track::compute_uid(&pid, &t.raw_id);
             if uid != t.uid {
@@ -2205,7 +2584,16 @@ impl Database {
             }
         }
 
+        let mut imported = HashMap::<String, HashSet<String>>::new();
+        let mut missing_files = HashSet::new();
         for rpt in &remote.playlist_tracks {
+            let members = imported.entry(rpt.playlist_id.clone()).or_default();
+            if missing.contains(&rpt.track_uid) {
+                if rpt.deleted_at.is_none() {
+                    missing_files.insert(&rpt.track_uid);
+                }
+                continue;
+            }
             let target_uid = uid_remap
                 .get(&rpt.track_uid)
                 .cloned()
@@ -2222,7 +2610,15 @@ impl Database {
                 .optional()
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             let remote_ts = rpt.added_at.max(rpt.deleted_at.unwrap_or(0));
-            if local_ts.map(|l| remote_ts > l).unwrap_or(true) {
+            // 同毫秒删除优先。胜者可能已在本机，仍需接收对端合并后继承的更早位次。
+            if local_ts == Some(remote_ts) && rpt.deleted_at.is_none() {
+                tx.execute(
+                    "UPDATE playlist_tracks SET position = ?3 WHERE playlist_id = ?1
+                     AND track_uid = ?2 AND deleted_at IS NULL AND position > ?3",
+                    params![rpt.playlist_id, target_uid, rpt.position],
+                ).map_err(|e| WhaleError::StorageError(e.to_string()))?;
+            }
+            if local_ts.map(|l| remote_ts > l || (remote_ts == l && rpt.deleted_at.is_some())).unwrap_or(true) {
                 tx.execute(
                     r#"
                     INSERT INTO playlist_tracks (playlist_id, track_uid, position, added_at, deleted_at)
@@ -2241,10 +2637,29 @@ impl Database {
                     ],
                 )
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                if rpt.deleted_at.is_none() {
+                    members.insert(target_uid);
+                } else {
+                    members.remove(&target_uid);
+                }
             }
         }
 
+        let mut playlist_tracks = 0;
+        for (id, members) in &mut imported {
+            Self::reconcile_sync_playlist(&tx, id, members)?;
+            playlist_tracks += members.len();
+        }
+
+        // 多个旧文件标识可能映射到本机同一个收藏，只计一次。
+        let mut changed_favorites = HashSet::new();
         for rfav in &remote.favorites {
+            if missing.contains(&rfav.track_uid) {
+                if rfav.deleted_at.is_none() {
+                    missing_files.insert(&rfav.track_uid);
+                }
+                continue;
+            }
             let target_uid = uid_remap
                 .get(&rfav.track_uid)
                 .cloned()
@@ -2273,9 +2688,10 @@ impl Database {
                     params![target_uid, rfav.added_at, rfav.deleted_at],
                 )
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-                counts.favorites += 1;
+                changed_favorites.insert(target_uid);
             }
         }
+        counts.favorites = changed_favorites.len();
 
         for rset in &remote.settings {
             let local_ts: Option<i64> = tx
@@ -2287,6 +2703,20 @@ impl Database {
                 .optional()
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
             if local_ts.map(|l| rset.updated_at > l).unwrap_or(true) {
+                // 兼容携带对端下载路径的旧快照，首次同步时沿用默认目录。
+                let mut value_json = rset.value_json.clone();
+                if rset.key == "app_settings" {
+                    let Ok(mut settings) = serde_json::from_str::<AppSettings>(&value_json) else { continue };
+                    let local: Option<String> = tx.query_row(
+                        "SELECT value_json FROM settings WHERE key = 'app_settings'", [], |r| r.get(0),
+                    ).optional().map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                    settings.download_dir = local
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                        .and_then(|value| value.get("download_dir")?.as_str().map(String::from))
+                        .unwrap_or_default();
+                    value_json = serde_json::to_string(&settings)
+                        .map_err(|e| WhaleError::StorageError(e.to_string()))?;
+                }
                 tx.execute(
                     r#"
                     INSERT INTO settings (key, value_json, updated_at)
@@ -2295,7 +2725,7 @@ impl Database {
                         value_json = excluded.value_json,
                         updated_at = excluded.updated_at
                     "#,
-                    params![rset.key, rset.value_json, rset.updated_at],
+                    params![rset.key, value_json, rset.updated_at],
                 )
                 .map_err(|e| WhaleError::StorageError(e.to_string()))?;
                 counts.settings += 1;
@@ -2316,7 +2746,112 @@ impl Database {
 
         tx.commit()
             .map_err(|e| WhaleError::StorageError(e.to_string()))?;
-        Ok(counts)
+        Ok(MergeReport {
+            skipped_playlists: remote.playlists.len() - counts.playlists,
+            skipped_tracks: remote.playlist_tracks.len() - playlist_tracks,
+            skipped_favorites: remote.favorites.len() - counts.favorites,
+            playlist_tracks,
+            missing_files: missing_files.len(),
+            counts,
+        })
+    }
+
+    // --- Source Dynamic Score Persistence ---
+
+    /// 加载全部按平台区分的音源评分统计记录，用于启动时预热内存评分缓存。
+    pub fn load_all_source_scores(&self) -> Result<Vec<StoredSourceScore>, WhaleError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT platform_id, source_id, decayed_requests, decayed_errors, decayed_empty, decayed_retries, decayed_accuracy_checks, decayed_accuracy_errors, ewma_latency_ms, total_requests, consecutive_failures, total_score, updated_at FROM source_scores",
+            )
+            .map_err(|e| WhaleError::StorageError(format!("load source_scores prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StoredSourceScore {
+                    platform_id: r.get(0)?,
+                    source_id: r.get(1)?,
+                    decayed_requests: r.get(2)?,
+                    decayed_errors: r.get(3)?,
+                    decayed_empty: r.get(4)?,
+                    decayed_retries: r.get(5)?,
+                    decayed_accuracy_checks: r.get(6)?,
+                    decayed_accuracy_errors: r.get(7)?,
+                    ewma_latency_ms: r.get(8)?,
+                    total_requests: r.get::<_, i64>(9)?.max(0) as u64,
+                    consecutive_failures: r.get::<_, i64>(10)?.max(0) as u32,
+                    total_score: r.get(11)?,
+                    updated_at: r.get(12)?,
+                })
+            })
+            .map_err(|e| WhaleError::StorageError(format!("load source_scores query failed: {e}")))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| WhaleError::StorageError(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// 持久化单条 `(platform_id, source_id)` 的实时评分统计。
+    pub fn upsert_source_score(&self, rec: &StoredSourceScore) -> Result<(), WhaleError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            INSERT INTO source_scores (
+                platform_id, source_id, decayed_requests, decayed_errors, decayed_empty,
+                decayed_retries, decayed_accuracy_checks, decayed_accuracy_errors,
+                ewma_latency_ms, total_requests, consecutive_failures,
+                total_score, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(platform_id, source_id) DO UPDATE SET
+                decayed_requests = excluded.decayed_requests,
+                decayed_errors = excluded.decayed_errors,
+                decayed_empty = excluded.decayed_empty,
+                decayed_retries = excluded.decayed_retries,
+                decayed_accuracy_checks = excluded.decayed_accuracy_checks,
+                decayed_accuracy_errors = excluded.decayed_accuracy_errors,
+                ewma_latency_ms = excluded.ewma_latency_ms,
+                total_requests = excluded.total_requests,
+                consecutive_failures = excluded.consecutive_failures,
+                total_score = excluded.total_score,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.platform_id,
+                rec.source_id,
+                rec.decayed_requests,
+                rec.decayed_errors,
+                rec.decayed_empty,
+                rec.decayed_retries,
+                rec.decayed_accuracy_checks,
+                rec.decayed_accuracy_errors,
+                rec.ewma_latency_ms,
+                rec.total_requests as i64,
+                rec.consecutive_failures as i64,
+                rec.total_score,
+                rec.updated_at,
+            ],
+        )
+        .map_err(|e| WhaleError::StorageError(format!("upsert source_score failed: {e}")))?;
+        Ok(())
+    }
+
+    /// 清空全部或指定平台的音源评分记录，使音源恢复初始基准分。
+    pub fn clear_source_scores(&self, platform_id: Option<&str>) -> Result<(), WhaleError> {
+        let conn = self.lock_conn()?;
+        if let Some(pid) = platform_id {
+            conn.execute(
+                "DELETE FROM source_scores WHERE platform_id = ?1",
+                params![pid],
+            )
+            .map_err(|e| WhaleError::StorageError(format!("clear source_scores failed: {e}")))?;
+        } else {
+            conn.execute("DELETE FROM source_scores", [])
+                .map_err(|e| WhaleError::StorageError(format!("clear source_scores failed: {e}")))?;
+        }
+        Ok(())
     }
 }
 

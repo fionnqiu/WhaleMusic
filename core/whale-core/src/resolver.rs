@@ -1,16 +1,22 @@
 use crate::error::{FallbackAttempt, WhaleError};
 use crate::logging::RedactingLogBuffer;
 use crate::models::{
-    AudioQuality, FallbackPolicy, PlayableSource, QualityOption, SearchResult, Track,
-    TrackSourceOption,
+    AudioQuality, FallbackPolicy, PlatformSourceScores, PlayableSource, QualityOption,
+    SearchResult, SourceScoreItem, Track, TrackSourceOption,
 };
 use crate::platforms::{canonical_platform_id, clean_cdn_url, is_builtin_platform, PlatformRegistry};
 use crate::search_cache::SearchCache;
+use crate::source_score::SourceScoreEngine;
 use crate::storage::{Database, StoredPlugin};
+use crate::tagger;
 use chrono::Utc;
+use futures::StreamExt;
+use lofty::file::AudioFile;
+use reqwest::header::{HeaderName, HeaderValue, RANGE, REFERER, USER_AGENT};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -24,15 +30,53 @@ const CROSS_SOURCE_CONCURRENCY: usize = 4;
 const BUILTIN_URL_TIMEOUT: Duration = Duration::from_millis(2000);
 const LX_REQUEST_TIMEOUT: Duration = Duration::from_millis(2000);
 const ENRICH_INFO_TIMEOUT: Duration = Duration::from_millis(1500);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(1200);
 /// 并发竞速时若低优先级音源率先返回有效直链，最多等待高优先级音源 250ms，避免被单个慢/超时源拖累起播。
 const PRIORITY_GRACE_WINDOW: Duration = Duration::from_millis(250);
 const CROSS_SOURCE_TIMEOUT: Duration = Duration::from_millis(2500);
-const MATCH_SCORE_THRESHOLD: u8 = 65;
+pub(crate) const MATCH_SCORE_THRESHOLD: u8 = 65;
+const DEFAULT_PLAYBACK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+const PLATFORM_DISPLAY_ORDER: &[(&str, &str)] = &[
+    ("wy", "网易云音乐"),
+    ("tx", "QQ 音乐"),
+    ("kg", "酷狗音乐"),
+];
+
+#[derive(Clone)]
+struct PlaybackRoute {
+    uid: String,
+    platform: String,
+}
 
 #[derive(Clone)]
 struct CachedSource {
+    route: PlaybackRoute,
     source: PlayableSource,
     cached_at: Instant,
+}
+
+impl CachedSource {
+    fn new(track: &Track, source: PlayableSource) -> Self {
+        Self {
+            route: PlaybackRoute {
+                uid: track.uid.clone(),
+                platform: canonical_platform_id(&track.plugin_id).to_owned(),
+            },
+            source,
+            cached_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoutingState {
+    // 清缓存、切换音源后，尚未返回的旧请求也不能写回旧直链。
+    generation: u64,
+    urls: HashMap<(String, String), CachedSource>,
+    // 播放归因独立于直链寿命，下载解析不改变正在播放的来源。
+    playback_request: u64,
+    playback: HashMap<(String, String), PlaybackRoute>,
 }
 
 #[derive(Default)]
@@ -50,22 +94,20 @@ struct StoredLxMeta {
     lx_sources: HashMap<String, LxPlatformCapability>,
 }
 
-/// Deterministic 4-stage PlayableSource resolution pipeline (Pure LX Two-Layer Core):
-/// 1) Local-first (completed downloads & scanned local files)
-/// 2) Original platform resolution: 5-min cache -> enabled LX custom sources (priority order + failover) -> built-in platform direct URL
-/// 3) Smart cross-platform fallback (search other built-in platforms, score >= 65, then LX sources -> built-in URL)
-/// 4) Structured `FallbackExhausted` error
+/// 按音质回退策略选择原平台或跨平台候选，各平台内并发预检官方和 LX 直链。
 #[derive(Clone)]
 pub struct PlayableResolver {
     db: Database,
     runtime: PluginRuntime,
     platforms: PlatformRegistry,
     logs: RedactingLogBuffer,
-    cache: Arc<Mutex<HashMap<(String, String), CachedSource>>>,
-    circuits: Arc<Mutex<HashMap<String, CircuitState>>>,
+    routes: Arc<Mutex<RoutingState>>,
+    /// 按 `(platform_id, source_id)` 独立隔离的熔断状态，防止单平台异常误伤其他平台。
+    circuits: Arc<Mutex<HashMap<(String, String), CircuitState>>>,
     failed_track_sources: Arc<Mutex<HashMap<(String, String), Instant>>>,
-    inspected_lx_ids: Arc<Mutex<HashSet<String>>>,
     search_cache: SearchCache,
+    score_engine: SourceScoreEngine,
+    preflight_remote_urls: bool,
 }
 
 impl PlayableResolver {
@@ -76,62 +118,213 @@ impl PlayableResolver {
         logs: RedactingLogBuffer,
         search_cache: SearchCache,
     ) -> Self {
+        Self::with_options(db, runtime, platforms, logs, search_cache, true)
+    }
+
+    pub fn with_options(
+        db: Database,
+        runtime: PluginRuntime,
+        platforms: PlatformRegistry,
+        logs: RedactingLogBuffer,
+        search_cache: SearchCache,
+        preflight_remote_urls: bool,
+    ) -> Self {
+        let score_engine = SourceScoreEngine::new(db.clone());
         Self {
             db,
             runtime,
             platforms,
             logs,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            routes: Arc::new(Mutex::new(RoutingState::default())),
             circuits: Arc::new(Mutex::new(HashMap::new())),
             failed_track_sources: Arc::new(Mutex::new(HashMap::new())),
-            inspected_lx_ids: Arc::new(Mutex::new(HashSet::new())),
             search_cache,
+            score_engine,
+            preflight_remote_urls,
         }
     }
 
-    /// Marks a `(track_uid, plugin_id)` pair as temporarily unplayable when the player
-    /// fails to buffer/decode the resolved URL, evicting its cached source so the next
-    /// resolve immediately skips to the next available source.
-    pub fn report_playback_failure(&self, track_uid: &str, plugin_id: &str) {
-        let trimmed_uid = track_uid.trim();
-        let trimmed_pid = plugin_id.trim();
-        if trimmed_uid.is_empty() {
-            return;
-        }
-        if !trimmed_pid.is_empty() {
-            if let Ok(mut guard) = self.failed_track_sources.lock() {
-                guard.insert(
-                    (trimmed_uid.to_string(), trimmed_pid.to_string()),
-                    Instant::now(),
-                );
+    pub fn score_engine(&self) -> &SourceScoreEngine {
+        &self.score_engine
+    }
+
+    /// 列出 3 个内置平台（网易云、QQ、酷狗）各自支持的全部 LX 音源动态评分（按总分降序排列，严格按平台隔离）。
+    pub fn list_platform_source_scores(&self) -> Result<Vec<PlatformSourceScores>, WhaleError> {
+        let all_plugins = self.db.list_stored_plugins(false)?;
+        let mut lx_entries: Vec<(StoredPlugin, StoredLxMeta)> = Vec::new();
+        for p in all_plugins {
+            if is_builtin_platform(&p.id) {
+                continue;
             }
-            self.record_failure(trimmed_pid);
+            let parsed: StoredLxMeta = serde_json::from_str(&p.meta_json).unwrap_or_default();
+            if parsed.source_kind.as_deref() == Some("builtin_platform") {
+                continue;
+            }
+            lx_entries.push((p, parsed));
         }
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.retain(|(uid, _), entry| {
-                if uid != trimmed_uid {
-                    return true;
+
+        let mut groups = Vec::with_capacity(PLATFORM_DISPLAY_ORDER.len());
+        for &(pid, pname) in PLATFORM_DISPLAY_ORDER {
+            let mut items: Vec<(i32, SourceScoreItem)> = Vec::new();
+            for (plugin, meta) in &lx_entries {
+                let supports_platform = meta
+                    .lx_sources
+                    .get(pid)
+                    .map(|cap| cap.actions.is_empty() || cap.actions.iter().any(|a| a == "musicUrl"))
+                    .unwrap_or(false);
+                if !supports_platform {
+                    continue;
                 }
-                if trimmed_pid.is_empty() {
-                    return false;
-                }
-                entry.source.resolved_plugin_id.as_deref() != Some(trimmed_pid)
+                let in_cooldown = self.is_circuit_open(pid, &plugin.id);
+                let item = self.score_engine.snapshot(
+                    pid,
+                    &plugin.id,
+                    &plugin.name,
+                    plugin.enabled,
+                    in_cooldown,
+                );
+                items.push((plugin.priority, item));
+            }
+            items.sort_by(|a, b| {
+                b.1.total_score
+                    .total_cmp(&a.1.total_score)
+                    .then_with(|| b.1.enabled.cmp(&a.1.enabled))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            groups.push(PlatformSourceScores {
+                platform_id: pid.to_string(),
+                platform_name: pname.to_string(),
+                sources: items.into_iter().map(|(_, item)| item).collect(),
             });
         }
+        Ok(groups)
     }
 
-    fn is_track_source_failed(&self, track_uid: &str, plugin_id: &str) -> bool {
-        let Ok(mut guard) = self.failed_track_sources.lock() else {
-            return false;
-        };
-        let key = (track_uid.to_string(), plugin_id.to_string());
-        if let Some(ts) = guard.get(&key) {
-            if ts.elapsed() < FAILED_SOURCE_TTL {
-                return true;
+    /// 重置全部或指定平台的音源动态评分并同时解除对应熔断保护。
+    pub fn reset_source_scores(&self, platform_id: Option<&str>) -> Result<(), WhaleError> {
+        self.score_engine.reset(platform_id)?;
+        if let Ok(mut guard) = self.circuits.lock() {
+            if let Some(pid) = platform_id.map(canonical_platform_id) {
+                guard.retain(|(p, _), _| p != pid);
+            } else {
+                guard.clear();
             }
-            guard.remove(&key);
         }
-        false
+        Ok(())
+    }
+
+    // 客户端持有原曲 UID，实际取流可能来自另一平台的另一首候选。
+    fn playback_route(&self, uid: &str, plugin: &str, platform: Option<&str>) -> PlaybackRoute {
+        if let Ok(state) = self.routes.lock() {
+            if let Some(route) = state.playback.get(&(uid.into(), plugin.into())) {
+                return route.clone();
+            }
+            // 兼容直接使用粗档解析器的调用方，优先采用最近解析的同曲同源记录。
+            if let Some(entry) = state
+                .urls
+                .iter()
+                .filter(|((original, _), entry)| {
+                    original == uid && entry.source.resolved_plugin_id.as_deref() == Some(plugin)
+                })
+                .map(|(_, entry)| entry)
+                .max_by_key(|entry| entry.cached_at)
+            {
+                return entry.route.clone();
+            }
+        }
+        let platform = platform
+            .into_iter()
+            .chain(uid.split(':').take(1))
+            .map(canonical_platform_id)
+            .find(|id| is_builtin_platform(id))
+            .unwrap_or("wy");
+        PlaybackRoute {
+            uid: uid.into(),
+            platform: platform.into(),
+        }
+    }
+
+    pub(crate) fn clear_direct_urls(&self) {
+        if let Ok(mut state) = self.routes.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state.urls.clear();
+        }
+    }
+
+    pub(crate) fn forget_track_urls(&self, uid: &str) {
+        if let Ok(mut state) = self.routes.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state
+                .urls
+                .retain(|(original, _), entry| original != uid && entry.route.uid != uid);
+        }
+    }
+
+    fn reject_route(&self, original: &str, plugin: &str, route: &PlaybackRoute) {
+        if !plugin.is_empty() {
+            if let Ok(mut failed) = self.failed_track_sources.lock() {
+                failed.retain(|_, at| at.elapsed() < FAILED_SOURCE_TTL);
+                failed.insert((route.uid.clone(), plugin.into()), Instant::now());
+            }
+            if !is_local_marker(plugin) {
+                self.record_failure(&route.platform, plugin);
+            }
+        }
+        // 本地缓存已丢失原始插件名，按原曲清理所有档位，避免又复用旧链接。
+        self.forget_track_urls(original);
+        if original != route.uid {
+            self.forget_track_urls(&route.uid);
+        }
+    }
+
+    pub fn report_playback_failure(&self, track_uid: &str, plugin_id: &str) {
+        let uid = track_uid.trim();
+        let plugin = plugin_id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let route = self.playback_route(uid, plugin, None);
+        self.reject_route(uid, plugin, &route);
+        if !plugin.is_empty() && !is_local_marker(plugin) && !is_builtin_platform(plugin) {
+            self.score_engine.record_playback_failure(&route.platform, plugin);
+        }
+    }
+
+    /// 只有实际提供音频的 LX 来源参与评分。本地副本失败只触发临时绕过。
+    pub fn report_source_duration_check(
+        &self,
+        track_uid: &str,
+        platform_id: Option<&str>,
+        plugin_id: &str,
+        expected_duration_sec: f64,
+        actual_duration_sec: f64,
+    ) -> bool {
+        let uid = track_uid.trim();
+        let plugin = plugin_id.trim();
+        let route = self.playback_route(uid, plugin, platform_id);
+        let valid = if !plugin.is_empty() && !is_local_marker(plugin) && !is_builtin_platform(plugin) {
+            self.score_engine.record_accuracy(
+                &route.platform,
+                plugin,
+                expected_duration_sec,
+                actual_duration_sec,
+            )
+        } else {
+            crate::source_score::evaluate_duration_match(expected_duration_sec, actual_duration_sec)
+                .is_valid_match()
+        };
+        if !valid && !uid.is_empty() {
+            self.reject_route(uid, plugin, &route);
+        }
+        valid
+    }
+
+    pub(crate) fn is_track_source_failed(&self, track_uid: &str, plugin_id: &str) -> bool {
+        self.failed_track_sources.lock().ok().is_some_and(|failed| {
+            failed
+                .get(&(track_uid.into(), plugin_id.into()))
+                .is_some_and(|at| at.elapsed() < FAILED_SOURCE_TTL)
+        })
     }
 
     pub async fn resolve_playable(
@@ -156,94 +349,33 @@ impl PlayableResolver {
         prefer_local: bool,
         allow_cross_source: bool,
     ) -> Result<PlayableSource, WhaleError> {
-        let mut attempts: Vec<FallbackAttempt> = Vec::new();
-
-        // Stage 1: Local-first lookup (completed download or scanned local track).
-        if prefer_local {
-            if let Some(local_src) = self.check_local_source(track, quality_pref, policy)? {
-                return Ok(local_src);
+        let offline = if prefer_local {
+            self.check_local_source(track, quality_pref)?
+        } else {
+            None
+        };
+        let offline = match offline {
+            Some(local)
+                if policy == FallbackPolicy::SameSourceQualityFirst
+                    || local.quality.rank() >= quality_pref.rank() =>
+            {
+                return Ok(local)
             }
+            lower => lower,
+        };
+        // 下载调用仍使用粗档入口，复用同一档位顺序和失败记录，不覆盖播放归因。
+        let options: Vec<_> = AudioQuality::fallback_order(quality_pref)
+            .into_iter()
+            .map(QualityOption::from_coarse)
+            .collect();
+        let ladder = build_resolution_ladder(&options, Some(quality_pref.as_str()));
+        match self
+            .resolve_remote(track, &ladder, policy, allow_cross_source, quality_pref.as_str())
+            .await
+        {
+            Ok(result) => Ok(result.source),
+            Err(err) => offline.ok_or(err),
         }
-
-        // Stage 2: Memory cache (auto mode only) & original platform.
-        if allow_cross_source {
-            if let Some(cached) = self.get_cached(&track.uid, quality_pref.as_str()) {
-                return Ok(cached);
-            }
-        }
-
-        let orig_platform = canonical_platform_id(&track.plugin_id).to_string();
-        let order = AudioQuality::fallback_order(quality_pref);
-
-        match policy {
-            FallbackPolicy::SameSourceQualityFirst => {
-                if let Some(src) = self
-                    .resolve_for_platform(&orig_platform, track, &order, false, &mut attempts)
-                    .await
-                {
-                    if allow_cross_source {
-                        self.put_cached(&track.uid, quality_pref.as_str(), src.clone());
-                    }
-                    return Ok(src);
-                }
-            }
-            FallbackPolicy::LosslessOverOriginal => {
-                let first_pass: &[AudioQuality] = if allow_cross_source {
-                    &[quality_pref]
-                } else {
-                    &order
-                };
-                if let Some(src) = self
-                    .resolve_for_platform(&orig_platform, track, first_pass, false, &mut attempts)
-                    .await
-                {
-                    if allow_cross_source {
-                        self.put_cached(&track.uid, quality_pref.as_str(), src.clone());
-                    }
-                    return Ok(src);
-                }
-
-                if allow_cross_source {
-                    // Try cross-platform fallback at the preferred quality before downgrading.
-                    if let Some(src) = self
-                        .try_cross_source(track, &[quality_pref], &mut attempts)
-                        .await?
-                    {
-                        self.put_cached(&track.uid, quality_pref.as_str(), src.clone());
-                        return Ok(src);
-                    }
-
-                    let lower_qualities: Vec<AudioQuality> =
-                        order.iter().copied().skip(1).collect();
-                    if !lower_qualities.is_empty() {
-                        if let Some(src) = self
-                            .resolve_for_platform(
-                                &orig_platform,
-                                track,
-                                &lower_qualities,
-                                false,
-                                &mut attempts,
-                            )
-                            .await
-                        {
-                            self.put_cached(&track.uid, quality_pref.as_str(), src.clone());
-                            return Ok(src);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Stage 3: Smart cross-platform fallback across other enabled built-in platforms.
-        if allow_cross_source {
-            if let Some(src) = self.try_cross_source(track, &order, &mut attempts).await? {
-                self.put_cached(&track.uid, quality_pref.as_str(), src.clone());
-                return Ok(src);
-            }
-        }
-
-        // Stage 4: Exhausted.
-        Err(WhaleError::FallbackExhausted { attempts })
     }
 
     /// Ensures enabled bundled LX scripts have run one-time QuickJS capability inspection
@@ -252,49 +384,33 @@ impl PlayableResolver {
         let Ok(enabled) = self.db.list_stored_plugins(true) else {
             return;
         };
-        for mut plugin in enabled {
-            if is_builtin_platform(&plugin.id) {
+        for plugin in enabled {
+            // 以数据库中的探测标志为准，同 ID 重新安装后也能识别新脚本。
+            if is_builtin_platform(&plugin.id) || !plugin.meta_json.contains("isBuiltinLx") {
                 continue;
             }
-            if let Ok(guard) = self.inspected_lx_ids.lock() {
-                if guard.contains(&plugin.id) {
-                    continue;
-                }
-            }
-            if !plugin.meta_json.contains("\"isBuiltinLx\":true")
-                || plugin.meta_json.contains("\"lxQualitiesInspected\":true")
-            {
-                if let Ok(mut guard) = self.inspected_lx_ids.lock() {
-                    guard.insert(plugin.id.clone());
-                }
+            let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&plugin.meta_json) else {
+                continue;
+            };
+            if meta["isBuiltinLx"] != true || meta["lxQualitiesInspected"] == true {
                 continue;
             }
-            if let Ok(lx_meta) = self.runtime.inspect_lx_source(&plugin.code).await {
-                if let Ok(mut meta_val) = serde_json::from_str::<serde_json::Value>(&plugin.meta_json) {
-                    if let Some(obj) = meta_val.as_object_mut() {
-                        obj.insert("lxQualitiesInspected".to_string(), serde_json::json!(true));
-                        if !lx_meta.sources.is_empty() {
-                            let mut platforms: Vec<String> = lx_meta
-                                .sources
-                                .keys()
-                                .filter(|k| k.as_str() != "local")
-                                .cloned()
-                                .collect();
-                            platforms.sort();
-                            obj.insert(
-                                "lxSupportedPlatforms".to_string(),
-                                serde_json::json!(platforms),
-                            );
-                            obj.insert("lxSources".to_string(), serde_json::json!(lx_meta.sources));
-                        }
-                    }
-                    plugin.meta_json = meta_val.to_string();
-                    let _ = self.db.upsert_plugin(&plugin);
-                }
-                if let Ok(mut guard) = self.inspected_lx_ids.lock() {
-                    guard.insert(plugin.id.clone());
-                }
+            let Ok(mut lx_meta) = self.runtime.inspect_lx_source(&plugin.code).await else {
+                continue;
+            };
+            if lx_meta.sources.is_empty() {
+                continue;
             }
+            let Some(obj) = meta.as_object_mut() else { continue };
+            lx_meta
+                .sources
+                .retain(|id, cap| is_builtin_platform(id) && cap.source_type != "local");
+            let mut platforms: Vec<_> = lx_meta.sources.keys().collect();
+            platforms.sort();
+            obj.insert("lxQualitiesInspected".into(), serde_json::json!(true));
+            obj.insert("lxSupportedPlatforms".into(), serde_json::json!(platforms));
+            obj.insert("lxSources".into(), serde_json::json!(lx_meta.sources));
+            let _ = self.db.update_lx_capabilities(&plugin, &meta.to_string());
         }
     }
 
@@ -343,7 +459,7 @@ impl PlayableResolver {
         }
 
         if let Ok(Some(builtin_row)) = self.db.get_plugin(platform_id) {
-            if builtin_row.enabled && !self.is_circuit_open(platform_id) {
+            if builtin_row.enabled && !self.is_circuit_open(platform_id, platform_id) {
                 let has_cookie = builtin_row
                     .user_vars
                     .get("cookie")
@@ -360,7 +476,7 @@ impl PlayableResolver {
                     }
                 } else {
                     insert_raw(&mut seen, "128k");
-                    if platform_id == "wy" || platform_id == "kw" {
+                    if platform_id == "wy" {
                         insert_raw(&mut seen, "320k");
                     }
                 }
@@ -391,117 +507,134 @@ impl PlayableResolver {
         prefer_local: bool,
         allow_cross_source: bool,
     ) -> Result<PlayableSource, WhaleError> {
-        let mut attempts: Vec<FallbackAttempt> = Vec::new();
+        // 同曲切音质时，旧请求可能更晚完成，不能覆盖最新请求的播放归因。
+        let request = {
+            let mut state = self
+                .routes
+                .lock()
+                .map_err(|_| WhaleError::PluginError("音源缓存不可用".into()))?;
+            state.playback_request = state.playback_request.wrapping_add(1);
+            state.playback_request
+        };
         let available = self.get_available_qualities(track).await?;
-        let target_ladder = build_resolution_ladder(&available, quality_id);
-        let top_coarse = target_ladder
-            .first()
-            .map(|o| o.tier)
-            .unwrap_or(AudioQuality::Super);
-
-        // Stage 1: Local-first lookup when auto-resolving.
+        let ladder = build_resolution_ladder(&available, quality_id);
         if prefer_local && quality_id.is_none() {
-            if let Some(local_src) = self.check_local_source(track, top_coarse, policy)? {
-                return Ok(local_src);
+            if let Some(local) = self.check_local_source(track, ladder[0].tier)? {
+                return Ok(local);
             }
         }
-
-        let cache_key = quality_id
-            .and_then(QualityOption::canonical_id)
-            .unwrap_or("auto");
-        if allow_cross_source {
-            if let Some(cached) = self.get_cached(&track.uid, cache_key) {
-                return Ok(cached);
+        let key = quality_id.and_then(QualityOption::canonical_id).unwrap_or("auto");
+        let resolved = self
+            .resolve_remote(track, &ladder, policy, allow_cross_source, key)
+            .await?;
+        if let Some(plugin) = &resolved.source.resolved_plugin_id {
+            if let Ok(mut state) = self.routes.lock() {
+                // 在直链缓存命中时也恢复归因，避免上一档的候选影响本次上报。
+                if state.playback_request == request {
+                    state.playback.retain(|(uid, _), _| uid == &track.uid);
+                    state
+                        .playback
+                        .insert((track.uid.clone(), plugin.clone()), resolved.route);
+                }
             }
         }
+        Ok(resolved.source)
+    }
 
-        let orig_platform = canonical_platform_id(&track.plugin_id).to_string();
-
-        match policy {
-            FallbackPolicy::SameSourceQualityFirst => {
-                if let Some(src) = self
-                    .resolve_for_platform_exact(
-                        &orig_platform,
-                        track,
-                        &target_ladder,
-                        false,
-                        &mut attempts,
-                    )
-                    .await
+    /// 原平台与跨平台统一使用细分音质。首轮同档策略暂存较低档官方直链，
+    /// 让其他平台的同档资源先参与选择，全部缺失时再允许降档。
+    async fn resolve_remote(
+        &self,
+        track: &Track,
+        ladder: &[QualityOption],
+        policy: FallbackPolicy,
+        allow_cross: bool,
+        quality_key: &str,
+    ) -> Result<CachedSource, WhaleError> {
+        let key = (track.uid.clone(), format!("{policy:?}:{quality_key}"));
+        let generation = {
+            let mut state = self
+                .routes
+                .lock()
+                .map_err(|_| WhaleError::PluginError("音源缓存不可用".into()))?;
+            let now = Utc::now().timestamp_millis();
+            state.urls.retain(|_, entry| {
+                entry.cached_at.elapsed() < DIRECT_URL_CACHE_TTL
+                    && entry.source.expires_at_ms.is_none_or(|expires| expires > now)
+            });
+            if allow_cross {
+                if let Some(hit) = state.urls.get(&key) {
+                    return Ok(hit.clone());
+                }
+            }
+            state.generation
+        };
+        let mut attempts = Vec::new();
+        let platform = canonical_platform_id(&track.plugin_id);
+        let cap = max_allowed_tier_for_request(Some(quality_key)).map(|q| q.rank());
+        let same_tier = allow_cross && policy == FallbackPolicy::LosslessOverOriginal;
+        let first = if same_tier { &ladder[..1] } else { ladder };
+        let mut original = self
+            .resolve_for_platform_exact(platform, track, first, cap, false, &mut attempts)
+            .await;
+        let mut selected = None;
+        if same_tier
+            && !original
+                .as_ref()
+                .is_some_and(|src| meets_quality(src, &first[0].id))
+        {
+            selected = self
+                .try_cross_source(track, first, cap, true, &mut attempts)
+                .await?;
+            if selected.is_none() && ladder.len() > 1 {
+                let lower = self
+                    .resolve_for_platform_exact(platform, track, &ladder[1..], cap, false, &mut attempts)
+                    .await;
+                if lower.as_ref().is_some_and(|next| {
+                    original
+                        .as_ref()
+                        .is_none_or(|previous| source_rank(next) > source_rank(previous))
+                }) {
+                    original = lower;
+                }
+            }
+        }
+        if selected.is_none() {
+            selected = original.map(|src| CachedSource::new(track, src));
+        }
+        if selected.is_none() && allow_cross {
+            selected = self
+                .try_cross_source(track, ladder, cap, false, &mut attempts)
+                .await?;
+        }
+        let selected = selected.ok_or(WhaleError::FallbackExhausted { attempts })?;
+        let changed = {
+            let mut state = self
+                .routes
+                .lock()
+                .map_err(|_| WhaleError::PluginError("音源缓存不可用".into()))?;
+            if allow_cross && state.generation == generation {
+                state.urls.insert(key, selected.clone());
+            }
+            state.generation != generation
+        };
+        // 用户可能在竞速过程中删除或停用候选。仅在代次变化时重新查库，
+        // 避免旧请求在缓存已被清除后仍把失效地址交给播放器。
+        if changed {
+            if let Some(plugin) = selected.source.resolved_plugin_id.as_deref() {
+                if self.is_track_source_failed(&selected.route.uid, plugin)
+                    || !self.db.get_plugin(plugin)?.is_some_and(|p| p.enabled)
+                    || (selected.source.fallback_used
+                        && !self
+                            .db
+                            .get_plugin(&selected.route.platform)?
+                            .is_some_and(|p| p.enabled))
                 {
-                    if allow_cross_source {
-                        self.put_cached(&track.uid, cache_key, src.clone());
-                    }
-                    return Ok(src);
-                }
-            }
-            FallbackPolicy::LosslessOverOriginal => {
-                let first_pass: Vec<QualityOption> = if allow_cross_source {
-                    target_ladder.iter().take(1).cloned().collect()
-                } else {
-                    target_ladder.clone()
-                };
-                if let Some(src) = self
-                    .resolve_for_platform_exact(
-                        &orig_platform,
-                        track,
-                        &first_pass,
-                        false,
-                        &mut attempts,
-                    )
-                    .await
-                {
-                    if allow_cross_source {
-                        self.put_cached(&track.uid, cache_key, src.clone());
-                    }
-                    return Ok(src);
-                }
-
-                if allow_cross_source {
-                    if let Some(src) = self
-                        .try_cross_source(track, &[top_coarse], &mut attempts)
-                        .await?
-                    {
-                        self.put_cached(&track.uid, cache_key, src.clone());
-                        return Ok(src);
-                    }
-                    let rest: Vec<QualityOption> = target_ladder.iter().skip(1).cloned().collect();
-                    if !rest.is_empty() {
-                        if let Some(src) = self
-                            .resolve_for_platform_exact(
-                                &orig_platform,
-                                track,
-                                &rest,
-                                false,
-                                &mut attempts,
-                            )
-                            .await
-                        {
-                            self.put_cached(&track.uid, cache_key, src.clone());
-                            return Ok(src);
-                        }
-                    }
+                    return Err(WhaleError::PluginError("当前音源已不可用，请重新播放".into()));
                 }
             }
         }
-
-        if allow_cross_source {
-            let mut coarse_order: Vec<AudioQuality> = Vec::new();
-            for opt in &target_ladder {
-                if !coarse_order.contains(&opt.tier) {
-                    coarse_order.push(opt.tier);
-                }
-            }
-            if let Some(src) = self
-                .try_cross_source(track, &coarse_order, &mut attempts)
-                .await?
-            {
-                self.put_cached(&track.uid, cache_key, src.clone());
-                return Ok(src);
-            }
-        }
-
-        Err(WhaleError::FallbackExhausted { attempts })
+        Ok(selected)
     }
 
     /// Probes all enabled built-in platforms and returns ONLY those that carry
@@ -554,10 +687,10 @@ impl PlayableResolver {
         Ok(options)
     }
 
-    /// 优先级加权并发竞速：同时发起官方直链（可选，idx = 0）与当前档位全部健康 LX 音源（idx = 1..），
-    /// - 最高优先级源成功时 0ms 立即返回；
-    /// - 低优先级源率先返回有效直链时仅给高优先级源 250ms 宽限窗，超时即立刻采纳并取消其余慢请求，
-    ///   避免单个超时/限流源把起播拖至 3~10 秒。
+    /// 评分加权并发竞速：同时发起官方直链（可选，idx = 0）与当前档位按平台评分降序排列的健康 LX 音源（idx = 1..），
+    /// - 最高分源成功时 0ms 立即返回；
+    /// - 较低分源率先返回有效直链时仅给更高分源 250ms 宽限窗，超时即立刻采纳并取消其余慢请求（主动取消不计错误）；
+    /// - 对所有实际返回结果的 LX 音源按 `(platform_id, plugin_id)` 实时回写延迟、命中率与错误率评分。
     #[allow(clippy::too_many_arguments)]
     async fn race_tier_sources(
         &self,
@@ -565,7 +698,7 @@ impl PlayableResolver {
         builtin_name: &str,
         builtin_cookie: Option<&str>,
         include_builtin: bool,
-        builtin_min_rank: Option<u8>,
+        max_allowed_rank: Option<u8>,
         track: &Track,
         quality_label_for_attempt: &str,
         quality_tier: AudioQuality,
@@ -574,7 +707,6 @@ impl PlayableResolver {
         fallback_used: bool,
         attempts: &mut Vec<FallbackAttempt>,
         timed_out_lx_ids: &mut HashSet<String>,
-        failed_lx_ids: Option<&mut HashSet<String>>,
         builtin_fallback_out: &mut Option<PlayableSource>,
     ) -> Option<PlayableSource> {
         enum RaceMsg {
@@ -585,6 +717,7 @@ impl PlayableResolver {
                 idx: usize,
                 plugin_id: String,
                 plugin_name: String,
+                latency_ms: u64,
                 outcome: Result<Option<PlayableSource>, (String, bool)>,
             },
         }
@@ -599,7 +732,7 @@ impl PlayableResolver {
         let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total);
 
         if include_builtin {
-            let platforms = self.platforms.clone();
+            let resolver = self.clone();
             let pid = platform_id.to_string();
             let tr = track.clone();
             let cookie = builtin_cookie.map(String::from);
@@ -607,11 +740,29 @@ impl PlayableResolver {
             handles.push(tokio::spawn(async move {
                 let outcome = match tokio::time::timeout(
                     BUILTIN_URL_TIMEOUT,
-                    platforms.get_media_url(&pid, &tr, quality_tier, cookie.as_deref()),
+                    resolver
+                        .platforms
+                        .get_media_url(&pid, &tr, quality_tier, cookie.as_deref()),
                 )
                 .await
                 {
-                    Ok(Ok(Some(src))) => Ok(Some(src)),
+                    Ok(Ok(Some(mut src))) => {
+                        ensure_default_playback_headers(&pid, &mut src);
+                        // 严禁官方直链在用户选择非无损档位时越级返回无损 FLAC，避免高码率异常导致无法播放
+                        if max_allowed_rank
+                            .map(|max_r| src.quality.rank() > max_r)
+                            .unwrap_or(false)
+                        {
+                            Ok(None)
+                        } else if resolver.preflight_remote_urls {
+                            match resolver.preflight_remote_source(&src).await {
+                                Ok(()) => Ok(Some(src)),
+                                Err(reason) => Err((format!("官方直链预检失败: {reason}"), false)),
+                            }
+                        } else {
+                            Ok(Some(src))
+                        }
+                    }
                     Ok(Ok(None)) => Ok(None),
                     Ok(Err(err)) => Err((err.to_string(), false)),
                     Err(_) => Err(("内置平台直链响应超时".to_string(), true)),
@@ -652,21 +803,37 @@ impl PlayableResolver {
                         })
                         .await
                         .clone();
+                    let started = Instant::now();
                     let outcome = match tokio::time::timeout(
                         LX_REQUEST_TIMEOUT,
                         resolver.fetch_from_lx_source(&lx_plugin, &pid, &lx_tier, info, quality_tier),
                     )
                     .await
                     {
-                        Ok(Ok(Some(src))) => Ok(Some(src)),
+                        Ok(Ok(Some(mut src))) => {
+                            ensure_default_playback_headers(&pid, &mut src);
+                            if resolver.preflight_remote_urls {
+                                match resolver.preflight_remote_source(&src).await {
+                                    Ok(()) => Ok(Some(src)),
+                                    Err(reason) => {
+                                        resolver.record_failure(&pid, &plugin_id);
+                                        Err((format!("直链预检不可用: {reason}"), false))
+                                    }
+                                }
+                            } else {
+                                Ok(Some(src))
+                            }
+                        }
                         Ok(Ok(None)) => Ok(None),
                         Ok(Err(err)) => Err((err.to_string(), false)),
                         Err(_) => Err(("LX 音源响应超时（>2s）".to_string(), true)),
                     };
+                    let latency_ms = started.elapsed().as_millis() as u64;
                     let _ = tx_lx.send(RaceMsg::Lx {
                         idx,
                         plugin_id,
                         plugin_name,
+                        latency_ms,
                         outcome,
                     });
                 }));
@@ -678,7 +845,6 @@ impl PlayableResolver {
         let mut remaining = total;
         let mut best_win: Option<(usize, PlayableSource)> = None;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
-        let mut failed_lx_mut = failed_lx_ids;
 
         let all_higher_done = |done: &[bool], winner_idx: usize| -> bool {
             done.iter().take(winner_idx).all(|&d| d)
@@ -704,12 +870,9 @@ impl PlayableResolver {
                     finished[0] = true;
                     match outcome {
                         Ok(Some(mut src)) => {
-                            self.record_success(platform_id);
+                            self.record_success(platform_id, platform_id);
                             src.fallback_used = fallback_used;
-                            let meets_target = builtin_min_rank
-                                .map(|min_r| src.quality.rank() >= min_r)
-                                .unwrap_or(true);
-                            if meets_target {
+                            if meets_quality(&src, quality_label_for_attempt) {
                                 best_win = Some((0, src));
                                 break;
                             } else {
@@ -722,11 +885,11 @@ impl PlayableResolver {
                                 plugin_name: builtin_name.to_string(),
                                 quality: quality_label_for_attempt.to_string(),
                                 score: None,
-                                reason: "内置平台未返回完整直链（VIP 限制或仅试听片段）".to_string(),
+                                reason: "内置平台未返回匹配档位完整直链".to_string(),
                             });
                         }
                         Err((reason, _timed_out)) => {
-                            self.record_failure(platform_id);
+                            self.record_failure(platform_id, platform_id);
                             attempts.push(FallbackAttempt {
                                 plugin_id: platform_id.to_string(),
                                 plugin_name: builtin_name.to_string(),
@@ -741,11 +904,15 @@ impl PlayableResolver {
                     idx,
                     plugin_id,
                     plugin_name,
+                    latency_ms,
                     outcome,
                 } => {
                     finished[idx] = true;
                     match outcome {
                         Ok(Some(mut src)) => {
+                            // 网址可解析不代表可播放，只有预检通过才重置连续失败次数。
+                            self.record_success(platform_id, &plugin_id);
+                            self.score_engine.record_success(platform_id, &plugin_id, latency_ms);
                             src.fallback_used = fallback_used;
                             let replace = best_win
                                 .as_ref()
@@ -756,9 +923,8 @@ impl PlayableResolver {
                             }
                         }
                         Ok(None) => {
-                            if let Some(ref mut set) = failed_lx_mut {
-                                set.insert(plugin_id.clone());
-                            }
+                            self.score_engine
+                                .record_empty(platform_id, &plugin_id, latency_ms);
                             attempts.push(FallbackAttempt {
                                 plugin_id,
                                 plugin_name,
@@ -768,12 +934,11 @@ impl PlayableResolver {
                             });
                         }
                         Err((reason, timed_out)) => {
+                            self.score_engine
+                                .record_error(platform_id, &plugin_id, latency_ms, timed_out);
                             if timed_out {
                                 timed_out_lx_ids.insert(plugin_id.clone());
-                                self.record_failure(&plugin_id);
-                            }
-                            if let Some(ref mut set) = failed_lx_mut {
-                                set.insert(plugin_id.clone());
+                                self.record_failure(platform_id, &plugin_id);
                             }
                             attempts.push(FallbackAttempt {
                                 plugin_id,
@@ -803,93 +968,98 @@ impl PlayableResolver {
         best_win.map(|(_, src)| src)
     }
 
-    /// Resolves a playable URL on `platform_id` across `qualities`:
-    /// races official built-in direct URL (rejecting VIP/trial-only clips) concurrently with enabled LX custom sources.
-    async fn resolve_for_platform(
-        &self,
-        platform_id: &str,
-        track: &Track,
-        qualities: &[AudioQuality],
-        fallback_used: bool,
-        attempts: &mut Vec<FallbackAttempt>,
-    ) -> Option<PlayableSource> {
-        let builtin_row = self.db.get_plugin(platform_id).ok().flatten();
-        let builtin_enabled = builtin_row.as_ref().map(|p| p.enabled).unwrap_or(false);
-        let builtin_name = builtin_row
-            .as_ref()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| platform_id.to_string());
-        let builtin_cookie = builtin_row
-            .as_ref()
-            .and_then(|p| p.user_vars.get("cookie"))
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
-        let lx_candidates = self.find_lx_sources_for_platform(platform_id);
-        let mut failed_lx_ids: HashSet<String> = HashSet::new();
-        let mut timed_out_lx_ids: HashSet<String> = HashSet::new();
-        let mut builtin_tried = false;
-        let mut builtin_fallback: Option<PlayableSource> = None;
-
-        for &q in qualities {
-            let try_builtin = !builtin_tried
-                && is_builtin_platform(platform_id)
-                && builtin_enabled
-                && !self.is_circuit_open(platform_id)
-                && !self.is_track_source_failed(&track.uid, platform_id);
-            if try_builtin {
-                builtin_tried = true;
+    /// 轻量远端直链预检（Range: bytes=0-63，超时 1.2s）：
+    /// 提前拦截 HTTP 4xx/5xx、HTML/JSON 伪装错误页以及极小空响应，避免把坏直链交给 AVPlayer 造成播放卡死。
+    async fn preflight_remote_source(&self, src: &PlayableSource) -> Result<(), String> {
+        if src.is_local {
+            return Ok(());
+        }
+        let lower_uri = src.uri.to_ascii_lowercase();
+        if !(lower_uri.starts_with("http://") || lower_uri.starts_with("https://")) {
+            return Err("非法音频协议".to_string());
+        }
+        // 本地代理也可能返回错误页，预检统一由 preflight_remote_urls 控制。
+        let client = self.runtime.http_client();
+        let mut req = client.get(&src.uri).timeout(PREFLIGHT_TIMEOUT);
+        for (k, v) in &src.headers {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                req = req.header(hn, hv);
             }
+        }
+        req = req.header(RANGE, HeaderValue::from_static("bytes=0-63"));
 
-            let lx_targets: Vec<(StoredPlugin, String)> = lx_candidates
-                .iter()
-                .filter(|(p, _)| {
-                    !failed_lx_ids.contains(&p.id)
-                        && !timed_out_lx_ids.contains(&p.id)
-                        && !self.is_track_source_failed(&track.uid, &p.id)
-                })
-                .filter_map(|(p, cap)| {
-                    pick_lx_quality_for_tier(q, &cap.qualitys)
-                        .map(|tier| (p.clone(), tier.to_string()))
-                })
-                .collect();
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("连接预检失败({e})"))?;
+        let status = resp.status();
+        // 部分 CDN 不支持 Range 会返回 416，放行交由播放器直接 GET；4xx/5xx 则明确不可播
+        if status.as_u16() == 416 {
+            return Ok(());
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
 
-            if let Some(src) = self
-                .race_tier_sources(
-                    platform_id,
-                    &builtin_name,
-                    builtin_cookie.as_deref(),
-                    try_builtin,
-                    None,
-                    track,
-                    q.as_str(),
-                    q,
-                    lx_targets,
-                    None,
-                    fallback_used,
-                    attempts,
-                    &mut timed_out_lx_ids,
-                    Some(&mut failed_lx_ids),
-                    &mut builtin_fallback,
-                )
-                .await
+        if let Some(ct) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let ct_low = ct.to_ascii_lowercase();
+            if ct_low.starts_with("text/")
+                || ct_low.contains("application/json")
+                || ct_low.contains("application/xml")
+                || ct_low.contains("javascript")
             {
-                return Some(src);
+                return Err(format!("非音频响应类型({ct})"));
             }
         }
 
-        builtin_fallback
+        // 从 Content-Range 或非 206 响应的 Content-Length 校验整文件长度，过滤 <4KB 的假音频占位文件
+        if let Some(cr) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(total_str) = cr.rsplit('/').next() {
+                if let Ok(total_len) = total_str.trim().parse::<u64>() {
+                    if total_len < 4096 {
+                        return Err(format!("音频体过小({total_len}B)"));
+                    }
+                }
+            }
+        } else if status == reqwest::StatusCode::OK {
+            if let Some(cl) = resp.content_length() {
+                if cl < 4096 {
+                    return Err(format!("音频体过小({cl}B)"));
+                }
+            }
+        }
+
+        // 仅读取首块少量字节做魔数校验后立刻释放流，不拉取完整文件
+        let mut stream = resp.bytes_stream();
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(600), stream.next()).await
+        {
+            if chunk.len() >= 12 && tagger::detect_magic_bytes(&chunk).is_err() {
+                let first = chunk.iter().copied().find(|b| !b.is_ascii_whitespace());
+                if matches!(first, Some(b'<') | Some(b'{') | Some(b'[')) {
+                    return Err("响应体为文本/网页错误页".to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fine-grained platform resolver walking exact quality IDs (`master`, `flac24bit`, `flac`, `320k`, `128k`).
-    /// Races official direct URL and eligible LX sources concurrently per tier while respecting priority.
+    /// Races official direct URL and eligible LX sources concurrently per tier while respecting per-platform score ranking.
     async fn resolve_for_platform_exact(
         &self,
         platform_id: &str,
         track: &Track,
         ladder: &[QualityOption],
+        max_allowed_rank: Option<u8>,
         fallback_used: bool,
         attempts: &mut Vec<FallbackAttempt>,
     ) -> Option<PlayableSource> {
@@ -913,24 +1083,19 @@ impl PlayableResolver {
         let lx_candidates = self.find_lx_sources_for_platform(platform_id);
         let mut timed_out_lx_ids: HashSet<String> = HashSet::new();
         let mut builtin_fallback: Option<PlayableSource> = None;
-        let mut builtin_tried = false;
 
         for (step_idx, opt) in ladder.iter().enumerate() {
             if let Some(ref bf) = builtin_fallback {
-                if bf.quality.rank() >= opt.tier.rank() {
+                if source_rank(bf) >= QualityOption::rank_for_id(&opt.id) {
                     return builtin_fallback;
                 }
             }
 
             let try_builtin = step_idx == 0
-                && !builtin_tried
                 && is_builtin_platform(platform_id)
                 && builtin_enabled
-                && !self.is_circuit_open(platform_id)
+                && !self.is_circuit_open(platform_id, platform_id)
                 && !self.is_track_source_failed(&track.uid, platform_id);
-            if try_builtin {
-                builtin_tried = true;
-            }
 
             let lx_targets: Vec<(StoredPlugin, String)> = lx_candidates
                 .iter()
@@ -949,7 +1114,7 @@ impl PlayableResolver {
                     &builtin_name,
                     builtin_cookie.as_deref(),
                     try_builtin,
-                    Some(opt.tier.rank()),
+                    max_allowed_rank,
                     track,
                     &opt.id,
                     opt.tier,
@@ -958,7 +1123,6 @@ impl PlayableResolver {
                     fallback_used,
                     attempts,
                     &mut timed_out_lx_ids,
-                    None,
                     &mut builtin_fallback,
                 )
                 .await
@@ -972,7 +1136,24 @@ impl PlayableResolver {
             }
         }
 
-        builtin_fallback
+        if let Some(bf) = builtin_fallback {
+            return Some(bf);
+        }
+        // 避免全部候选因熔断/未启用/不支持档位被跳过时出现 `0 attempts` 空诊断
+        if attempts.is_empty() {
+            attempts.push(FallbackAttempt {
+                plugin_id: platform_id.to_string(),
+                plugin_name: builtin_name,
+                quality: ladder
+                    .first()
+                    .map(|q| q.id.as_str())
+                    .unwrap_or("standard")
+                    .to_string(),
+                score: None,
+                reason: "当前平台无可用官方直链或健康 LX 音源".to_string(),
+            });
+        }
+        None
     }
 
     /// Invokes a specific LX source or built-in platform directly (used by tests/diagnostics).
@@ -1018,7 +1199,7 @@ impl PlayableResolver {
         music_info: serde_json::Value,
         quality: AudioQuality,
     ) -> Result<Option<PlayableSource>, WhaleError> {
-        if self.is_circuit_open(&lx_plugin.id) {
+        if self.is_circuit_open(platform_id, &lx_plugin.id) {
             return Err(WhaleError::PluginError(format!(
                 "音源 {} 熔断保护中，请稍后再试",
                 lx_plugin.name
@@ -1047,14 +1228,13 @@ impl PlayableResolver {
                     lx_quality_tier,
                     &lx_plugin.id,
                 ) {
-                    self.record_success(&lx_plugin.id);
                     Ok(Some(parsed))
                 } else {
                     Ok(None)
                 }
             }
             Err(err) => {
-                self.record_failure(&lx_plugin.id);
+                self.record_failure(platform_id, &lx_plugin.id);
                 self.logs
                     .push(&lx_plugin.id, "warn", &format!("musicUrl failed: {err}"));
                 Err(WhaleError::PluginError(err.to_string()))
@@ -1062,6 +1242,7 @@ impl PlayableResolver {
         }
     }
 
+    /// 查找指定平台支持的已启用 LX 音源，并严格按该平台实时动态总分由高到低排列（同分按原优先级兜底）。
     fn find_lx_sources_for_platform(
         &self,
         platform_id: &str,
@@ -1069,9 +1250,9 @@ impl PlayableResolver {
         let Ok(all_enabled) = self.db.list_stored_plugins(true) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut out: Vec<(f64, StoredPlugin, LxPlatformCapability)> = Vec::new();
         for p in all_enabled {
-            if is_builtin_platform(&p.id) || self.is_circuit_open(&p.id) {
+            if is_builtin_platform(&p.id) || self.is_circuit_open(platform_id, &p.id) {
                 continue;
             }
             let parsed: StoredLxMeta = serde_json::from_str(&p.meta_json).unwrap_or_default();
@@ -1080,25 +1261,28 @@ impl PlayableResolver {
             }
             if let Some(cap) = parsed.lx_sources.get(platform_id) {
                 if cap.actions.is_empty() || cap.actions.iter().any(|a| a == "musicUrl") {
-                    out.push((p, cap.clone()));
+                    let score = self.score_engine.effective_score(platform_id, &p.id);
+                    out.push((score, p, cap.clone()));
                 }
             }
         }
-        out
+        out.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.priority.cmp(&b.1.priority))
+        });
+        out.into_iter().map(|(_, p, cap)| (p, cap)).collect()
     }
 
     async fn try_cross_source(
         &self,
         track: &Track,
-        qualities: &[AudioQuality],
+        ladder: &[QualityOption],
+        cap: Option<u8>,
+        require_target: bool,
         attempts: &mut Vec<FallbackAttempt>,
-    ) -> Result<Option<PlayableSource>, WhaleError> {
+    ) -> Result<Option<CachedSource>, WhaleError> {
         let mut scored_candidates = self
-            .search_candidate_platforms(
-                track,
-                Some(attempts),
-                qualities.first().copied(),
-            )
+            .search_candidate_platforms(track, Some(attempts), ladder.first().map(|opt| opt.tier))
             .await?;
 
         scored_candidates.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1107,10 +1291,12 @@ impl PlayableResolver {
             let target_pid = canonical_platform_id(&plugin.id);
             let before_len = attempts.len();
             if let Some(src) = self
-                .resolve_for_platform(target_pid, &cand, qualities, true, attempts)
+                .resolve_for_platform_exact(target_pid, &cand, ladder, cap, true, attempts)
                 .await
             {
-                return Ok(Some(src));
+                if !require_target || meets_quality(&src, &ladder[0].id) {
+                    return Ok(Some(CachedSource::new(&cand, src)));
+                }
             }
             for att in attempts.iter_mut().skip(before_len) {
                 if att.score.is_none() {
@@ -1135,7 +1321,10 @@ impl PlayableResolver {
         let candidate_platforms: Vec<StoredPlugin> = enabled
             .into_iter()
             .filter(|p| is_builtin_platform(&p.id) && canonical_platform_id(&p.id) != orig_platform)
-            .filter(|p| !self.is_circuit_open(&p.id))
+            .filter(|p| {
+                let pid = canonical_platform_id(&p.id);
+                !self.is_circuit_open(pid, pid)
+            })
             .collect();
 
         if candidate_platforms.is_empty() {
@@ -1191,16 +1380,16 @@ impl PlayableResolver {
 
                 match tokio::time::timeout(CROSS_SOURCE_TIMEOUT, fut).await {
                     Ok(Ok(tracks)) => {
-                        record_success_map(&circuits, &plugin.id);
+                        record_success_map(&circuits, &pid, &pid);
                         (plugin, Ok(tracks))
                     }
                     Ok(Err(e)) => {
-                        record_failure_map(&circuits, &plugin.id);
+                        record_failure_map(&circuits, &pid, &pid);
                         logs.push(&plugin.id, "warn", &format!("cross-source search error: {e}"));
                         (plugin, Err(e.to_string()))
                     }
                     Err(_) => {
-                        record_failure_map(&circuits, &plugin.id);
+                        record_failure_map(&circuits, &pid, &pid);
                         logs.push(&plugin.id, "warn", "cross-source search timed out (6s)");
                         (plugin, Err("search timeout".to_string()))
                     }
@@ -1209,16 +1398,33 @@ impl PlayableResolver {
         }
 
         let mut scored_candidates: Vec<(u8, StoredPlugin, Track)> = Vec::new();
+        let before_count = scored_candidates.len();
         for handle in handles {
             let Ok((plugin, res)) = handle.await else {
                 continue;
             };
             match res {
                 Ok(found_tracks) => {
+                    let mut matched_in_platform = 0usize;
                     for cand in found_tracks {
                         let score = score_candidate(track, &cand);
                         if score >= MATCH_SCORE_THRESHOLD {
+                            matched_in_platform += 1;
                             scored_candidates.push((score, plugin.clone(), cand));
+                        }
+                    }
+                    if matched_in_platform == 0 {
+                        if let Some(att_vec) = attempts.as_deref_mut() {
+                            att_vec.push(FallbackAttempt {
+                                plugin_id: plugin.id,
+                                plugin_name: plugin.name,
+                                quality: default_quality
+                                    .map(|q| q.as_str())
+                                    .unwrap_or("standard")
+                                    .to_string(),
+                                score: None,
+                                reason: "跨平台搜索未匹配到歌名、歌手与时长一致的完整曲目".to_string(),
+                            });
                         }
                     }
                 }
@@ -1238,103 +1444,80 @@ impl PlayableResolver {
                 }
             }
         }
+        let _ = before_count;
 
         Ok(scored_candidates)
     }
 
+    /// 只筛选可用且不越级的副本，是否等待在线解析失败再降档由入口决定。
     pub(crate) fn check_local_source(
         &self,
         track: &Track,
         quality_pref: AudioQuality,
-        policy: FallbackPolicy,
     ) -> Result<Option<PlayableSource>, WhaleError> {
-        if let Some(dl) = self.db.find_completed_download(&track.uid)? {
-            if let Some(path_str) = dl.final_path {
-                let p = Path::new(&path_str);
-                if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) {
-                    let upgrade_needed = policy == FallbackPolicy::LosslessOverOriginal
-                        && quality_pref == AudioQuality::Super
-                        && dl.quality != AudioQuality::Super;
-                    if !upgrade_needed {
-                        let opt = QualityOption::from_coarse(dl.quality);
-                        return Ok(Some(PlayableSource {
-                            uri: format!("file://{path_str}"),
-                            is_local: true,
-                            headers: HashMap::new(),
-                            quality: dl.quality,
-                            quality_id: Some(opt.id),
-                            quality_label: Some(opt.label),
-                            mime_hint: mime_from_ext(p),
-                            resolved_plugin_id: Some("local_download".to_string()),
-                            fallback_used: false,
-                            expires_at_ms: None,
-                        }));
+        let cap = max_allowed_tier_for_request(Some(quality_pref.as_str())).unwrap_or(quality_pref);
+        let mut best = None;
+        // 允许同曲的多个下载副本共存，优先使用正确档位。不能因为最高档越界就漏掉低档副本。
+        let downloads = self.db.list_completed_downloads_for_track(&track.uid)?;
+        if !self.is_track_source_failed(&track.uid, "local_download") {
+            let candidate = downloads.iter()
+                .filter(|dl| dl.quality.rank() <= cap.rank())
+                .filter(|dl| dl.final_path.as_deref().is_some_and(valid_local_audio))
+                .max_by_key(|dl| (dl.quality == quality_pref, dl.quality.rank(), dl.updated_at));
+            if let Some(dl) = candidate {
+                if let Some(path) = &dl.final_path {
+                    let source = local_source(path, dl.quality, "local_download");
+                    if dl.quality.rank() >= quality_pref.rank() {
+                        return Ok(Some(source));
                     }
+                    best = Some(source);
                 }
             }
         }
-
-        if let Some(lt) = self.db.find_local_track_for(&track.title, &track.artist)? {
-            let p = Path::new(&lt.file_path);
-            if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) {
-                let local_q = if lt.format == "flac" || lt.format == "wav" || lt.format == "alac" {
-                    AudioQuality::Super
-                } else {
-                    AudioQuality::High
-                };
-                let upgrade_needed = policy == FallbackPolicy::LosslessOverOriginal
-                    && quality_pref == AudioQuality::Super
-                    && local_q != AudioQuality::Super;
-                if !upgrade_needed {
-                    let opt = QualityOption::from_coarse(local_q);
-                    return Ok(Some(PlayableSource {
-                        uri: format!("file://{}", lt.file_path),
-                        is_local: true,
-                        headers: HashMap::new(),
-                        quality: local_q,
-                        quality_id: Some(opt.id),
-                        quality_label: Some(opt.label),
-                        mime_hint: mime_from_ext(p),
-                        resolved_plugin_id: Some("local_library".to_string()),
-                        fallback_used: false,
-                        expires_at_ms: None,
-                    }));
+        if self.is_track_source_failed(&track.uid, "local_library") {
+            return Ok(best);
+        }
+        if let Some(local) = self.db.find_local_track_for(&track.title, &track.artist)? {
+            // 下载文件也会进入扫描表，同一路径不能绕过失败标记或改用推测的音质。
+            if downloads.iter().any(|dl| dl.final_path.as_ref() == Some(&local.file_path)) {
+                return Ok(best);
+            }
+            if let (Some(expected), Some(actual)) = (track.duration_sec, local.duration_sec) {
+                if expected > 0.0 && actual > 0.0 && (expected - actual).abs() > 8.0 {
+                    return Ok(best);
                 }
             }
-        }
-
-        Ok(None)
-    }
-
-    fn get_cached(&self, uid: &str, quality_key: &str) -> Option<PlayableSource> {
-        let mut guard = self.cache.lock().ok()?;
-        let key = (uid.to_string(), quality_key.to_string());
-        if let Some(entry) = guard.get(&key) {
-            if entry.cached_at.elapsed() < DIRECT_URL_CACHE_TTL {
-                return Some(entry.source.clone());
+            let quality = match local.format.to_ascii_lowercase().as_str() {
+                "flac" | "wav" | "alac" | "ape" | "aiff" => AudioQuality::Super,
+                // 扫描库未持久化码率。只在歌曲匹配后探测候选，低码率 MP3 可用于标准档离线播放。
+                "mp3" => {
+                    let bitrate = lofty::read_from_path(&local.file_path).ok()
+                        .and_then(|audio| audio.properties().audio_bitrate());
+                    mp3_quality(bitrate)
+                }
+                _ => AudioQuality::High,
+            };
+            if quality.rank() <= cap.rank()
+                && best
+                    .as_ref()
+                    .is_none_or(|src| quality.rank() > src.quality.rank())
+                && valid_local_audio(&local.file_path)
+            {
+                best = Some(local_source(&local.file_path, quality, "local_library"));
             }
-            guard.remove(&key);
         }
-        None
+        Ok(best)
     }
 
-    fn put_cached(&self, uid: &str, quality_key: &str, source: PlayableSource) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(
-                (uid.to_string(), quality_key.to_string()),
-                CachedSource {
-                    source,
-                    cached_at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    fn is_circuit_open(&self, plugin_id: &str) -> bool {
+    fn is_circuit_open(&self, platform_id: &str, source_id: &str) -> bool {
         let Ok(mut guard) = self.circuits.lock() else {
             return false;
         };
-        if let Some(st) = guard.get_mut(plugin_id) {
+        let key = (
+            canonical_platform_id(platform_id).to_string(),
+            source_id.to_string(),
+        );
+        if let Some(st) = guard.get_mut(&key) {
             if let Some(until) = st.open_until {
                 if Instant::now() < until {
                     return true;
@@ -1346,12 +1529,126 @@ impl PlayableResolver {
         false
     }
 
-    fn record_success(&self, plugin_id: &str) {
-        record_success_map(&self.circuits, plugin_id);
+    fn record_success(&self, platform_id: &str, source_id: &str) {
+        record_success_map(&self.circuits, platform_id, source_id);
     }
 
-    fn record_failure(&self, plugin_id: &str) {
-        record_failure_map(&self.circuits, plugin_id);
+    fn record_failure(&self, platform_id: &str, source_id: &str) {
+        record_failure_map(&self.circuits, platform_id, source_id);
+    }
+}
+
+// 高解析度细分档都属于 Super，单看粗档会把普通 FLAC 当作母带。
+fn source_rank(source: &PlayableSource) -> i32 {
+    source
+        .quality_id
+        .as_deref()
+        .and_then(QualityOption::canonical_id)
+        .map(QualityOption::rank_for_id)
+        .unwrap_or(i32::from(source.quality.rank()))
+}
+
+fn meets_quality(source: &PlayableSource, id: &str) -> bool {
+    // 192k 的上限放宽到 320k，但同档候选仍应先于替补档位。
+    source_rank(source) == QualityOption::rank_for_id(id)
+}
+
+/// 同一份 MP3 在下载校验和本地匹配时使用一致的码率边界。
+pub(crate) fn mp3_quality(bitrate: Option<u32>) -> AudioQuality {
+    match bitrate {
+        Some(1..=150) => AudioQuality::Low,
+        Some(151..=239) => AudioQuality::Standard,
+        _ => AudioQuality::High,
+    }
+}
+
+fn valid_local_audio(path: &str) -> bool {
+    let file = Path::new(path);
+    if !file.is_file() {
+        return false;
+    }
+    // 扫描器还支持 AIFF，下载器的魔数表未覆盖这种本地容器。
+    if file
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("aiff"))
+    {
+        return lofty::read_from_path(file).is_ok();
+    }
+    tagger::validate_audio_magic(file).is_ok()
+}
+
+fn local_source(path: &str, quality: AudioQuality, marker: &str) -> PlayableSource {
+    let opt = QualityOption::from_coarse(quality);
+    PlayableSource {
+        uri: format!("file://{path}"),
+        is_local: true,
+        headers: HashMap::new(),
+        quality,
+        quality_id: Some(opt.id),
+        quality_label: Some(opt.label),
+        mime_hint: mime_from_ext(Path::new(path)),
+        resolved_plugin_id: Some(marker.into()),
+        fallback_used: false,
+        expires_at_ms: None,
+    }
+}
+
+fn is_local_marker(plugin: &str) -> bool {
+    matches!(
+        plugin,
+        "stream_cache" | "local" | "local_download" | "local_library"
+    )
+}
+
+/// 根据请求的音质档位计算允许返回的最高粗粒度上限：
+/// - `low` / `128k`：最高 `Low`（标准 128k）；
+/// - `standard` / `192k`（高品质）：允许非无损范围内向上使用 `320k`（`High`），严禁越级跳无损 `Super`；
+/// - `high` / `320k`（极高）：最高 `High`（320k），严禁越级跳无损 `Super`；
+/// - `super` / `flac` 及更高细粒度：允许 `Super`。
+pub(crate) fn max_allowed_tier_for_request(quality_id: Option<&str>) -> Option<AudioQuality> {
+    let raw = quality_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))?;
+    let canon = QualityOption::canonical_id(raw)?;
+    match canon {
+        "128k" => Some(AudioQuality::Low),
+        "192k" | "320k" => Some(AudioQuality::High),
+        _ => Some(AudioQuality::Super),
+    }
+}
+
+/// 为远端直链补充默认 User-Agent 与平台 Referer，避免部分音乐 CDN 因缺少请求头返回 403 拒绝播放。
+fn ensure_default_playback_headers(platform_id: &str, src: &mut PlayableSource) {
+    if src.is_local {
+        return;
+    }
+    let has_ua = src
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(USER_AGENT.as_str()));
+    if !has_ua {
+        src.headers
+            .insert("User-Agent".to_string(), DEFAULT_PLAYBACK_UA.to_string());
+    }
+    let has_referer = src
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(REFERER.as_str()));
+    if !has_referer {
+        let lower = src.uri.to_ascii_lowercase();
+        let default_ref = match canonical_platform_id(platform_id) {
+            "wy" if lower.contains("126.net") || lower.contains("163.com") => {
+                Some("https://music.163.com/")
+            }
+            "tx" if lower.contains("qqmusic.qq.com") || lower.contains("y.qq.com") => {
+                Some("https://y.qq.com/")
+            }
+            "kg" if lower.contains("kugou.com") => Some("https://www.kugou.com/"),
+            _ => None,
+        };
+        if let Some(r) = default_ref {
+            src.headers.insert("Referer".to_string(), r.to_string());
+        }
     }
 }
 
@@ -1369,7 +1666,14 @@ fn build_resolution_ladder(
 
     if let Some(req_opt) = requested_id.and_then(QualityOption::from_raw_id) {
         let req_rank = QualityOption::rank_for_id(&req_opt.id);
+        let is_standard_pref = req_opt.id == "192k";
         push_unique_opt(&mut ladder, req_opt);
+        // 方案 A：设置「高品质（192k）」时多数 LX 音源未声明 192k，允许在非无损范围内先试 320k 再回退 128k，严禁跳无损 flac
+        if is_standard_pref {
+            if let Some(hq) = QualityOption::from_raw_id("320k") {
+                push_unique_opt(&mut ladder, hq);
+            }
+        }
         for opt in available {
             if QualityOption::rank_for_id(&opt.id) < req_rank {
                 push_unique_opt(&mut ladder, opt.clone());
@@ -1422,7 +1726,8 @@ fn pick_lx_quality_for_tier(quality: AudioQuality, declared: &[String]) -> Optio
     let candidates: &[&str] = match quality {
         AudioQuality::Super => &["flac24bit", "flac", "hires", "atmos", "master"],
         AudioQuality::High => &["320k"],
-        AudioQuality::Standard => &["192k", "128k"],
+        // 方案 A：高品质优先 192k，缺失时允许在非无损范围内使用 320k 再回退 128k
+        AudioQuality::Standard => &["192k", "320k", "128k"],
         AudioQuality::Low => &["128k"],
     };
     if declared.is_empty() {
@@ -1436,17 +1741,33 @@ fn pick_lx_quality_for_tier(quality: AudioQuality, declared: &[String]) -> Optio
     None
 }
 
-fn record_success_map(circuits: &Arc<Mutex<HashMap<String, CircuitState>>>, plugin_id: &str) {
+fn record_success_map(
+    circuits: &Arc<Mutex<HashMap<(String, String), CircuitState>>>,
+    platform_id: &str,
+    source_id: &str,
+) {
     if let Ok(mut guard) = circuits.lock() {
-        let st = guard.entry(plugin_id.to_string()).or_default();
+        let key = (
+            canonical_platform_id(platform_id).to_string(),
+            source_id.to_string(),
+        );
+        let st = guard.entry(key).or_default();
         st.consecutive_failures = 0;
         st.open_until = None;
     }
 }
 
-fn record_failure_map(circuits: &Arc<Mutex<HashMap<String, CircuitState>>>, plugin_id: &str) {
+fn record_failure_map(
+    circuits: &Arc<Mutex<HashMap<(String, String), CircuitState>>>,
+    platform_id: &str,
+    source_id: &str,
+) {
     if let Ok(mut guard) = circuits.lock() {
-        let st = guard.entry(plugin_id.to_string()).or_default();
+        let key = (
+            canonical_platform_id(platform_id).to_string(),
+            source_id.to_string(),
+        );
+        let st = guard.entry(key).or_default();
         st.consecutive_failures += 1;
         if st.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
             st.open_until = Some(Instant::now() + CIRCUIT_BREAKER_OPEN_DURATION);
@@ -1474,8 +1795,15 @@ pub fn score_candidate(target: &Track, cand: &Track) -> u8 {
         score += (token_jaccard(&t_base, &c_base) * 35.0).round() as i32;
     }
 
-    if t_tags != c_tags {
-        score -= 28;
+    // 版本冲突是身份冲突，同歌手和相近时长不能抵消。两个不同现场等
+    // 同类别录音还需比较括号内的场次或版本名称。
+    if t_base.is_empty() || c_base.is_empty() || t_tags != c_tags {
+        return 0;
+    }
+    if (!t_tags.is_empty() || target.title.contains('版') || cand.title.contains('版'))
+        && version_detail(&target.title) != version_detail(&cand.title)
+    {
+        return 0;
     }
 
     let t_artists = split_artists(&target.artist);
@@ -1483,14 +1811,9 @@ pub fn score_candidate(target: &Track, cand: &Track) -> u8 {
     if !t_artists.is_empty() && !c_artists.is_empty() {
         let inter = t_artists.intersection(&c_artists).count();
         let union = t_artists.union(&c_artists).count().max(1);
-        let t_joined = target.artist.to_lowercase();
-        let c_joined = cand.artist.to_lowercase();
-        let substring_match = t_joined.contains(&c_joined) || c_joined.contains(&t_joined);
         if inter > 0 {
             let ratio = inter as f64 / union as f64;
             score += (15.0 + 15.0 * ratio).round() as i32;
-        } else if substring_match {
-            score += 20;
         } else {
             return 0;
         }
@@ -1499,6 +1822,13 @@ pub fn score_candidate(target: &Track, cand: &Track) -> u8 {
     match (target.duration_sec, cand.duration_sec) {
         (Some(d1), Some(d2)) if d1 > 0.0 && d2 > 0.0 => {
             let delta = (d1 - d2).abs();
+            let ratio = delta / d1.max(d2).max(1.0);
+            // 严禁 4:32 曲目匹配 1:00 试听/错误剪辑：双方均为完整时长且差值过大直接淘汰（score=0）
+            if ((d1 >= 90.0 && d2 <= 75.0) || (d2 >= 90.0 && d1 <= 75.0))
+                || (d1 > 15.0 && d2 > 15.0 && delta > 25.0 && ratio > 0.15)
+            {
+                return 0;
+            }
             if delta <= 3.0 {
                 score += 20;
             } else if delta <= 8.0 {
@@ -1507,7 +1837,7 @@ pub fn score_candidate(target: &Track, cand: &Track) -> u8 {
             } else if delta <= 15.0 {
                 score += 0;
             } else {
-                score -= 15;
+                score -= 25;
             }
         }
         _ => {
@@ -1541,6 +1871,15 @@ fn strip_version_parens(s: &str) -> String {
     out
 }
 
+// 保留标题中的版本限定语，忽略空白、标点及全半角括号的排版差异。
+fn version_detail(title: &str) -> String {
+    title
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 fn extract_version_tags(s: &str) -> HashSet<&'static str> {
     let lower = s.to_ascii_lowercase();
     let keywords = [
@@ -1550,13 +1889,42 @@ fn extract_version_tags(s: &str) -> HashSet<&'static str> {
         ("dj", "dj"),
         ("伴奏", "inst"),
         ("instrumental", "inst"),
+        ("inst", "inst"),
+        ("ktv", "inst"),
+        ("纯音乐", "inst"),
+        ("纯享版", "pure"),
+        ("无人声", "inst"),
+        ("卡拉ok", "inst"),
+        ("karaoke", "inst"),
+        ("钢琴", "piano"),
+        ("piano", "piano"),
+        ("吉他版", "guitar"),
+        ("演唱会", "live"),
+        ("重制", "remaster"),
+        ("remaster", "remaster"),
+        ("混音", "remix"),
+        ("加速", "fast"),
+        ("慢速", "slow"),
+        ("降速", "slow"),
+        ("片段", "clip"),
+        ("试听", "clip"),
+        ("demo", "demo"),
+        ("edit", "edit"),
         ("acoustic", "acoustic"),
+        ("不插电", "acoustic"),
         ("cover", "cover"),
         ("翻唱", "cover"),
     ];
     let mut out = HashSet::new();
     for (needle, tag) in keywords {
-        if lower.contains(needle) {
+        let matched = if matches!(needle, "live" | "dj" | "cover" | "edit" | "inst" | "ktv") {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == needle)
+        } else {
+            lower.contains(needle)
+        };
+        if matched {
             out.insert(tag);
         }
     }

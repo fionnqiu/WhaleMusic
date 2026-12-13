@@ -1,5 +1,5 @@
 use crate::error::WhaleError;
-use crate::models::{LocalScanProgress, LocalTrack, WhaleEvent};
+use crate::models::{LocalTrack, WhaleEvent};
 use crate::storage::Database;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::Accessor;
@@ -29,14 +29,24 @@ pub fn scan_directory(
     }
 
     let mut scanned = 0usize;
-    let mut indexed_tracks = Vec::new();
+    let mut indexed = 0;
     let mut present_paths = Vec::new();
 
-    for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+    // 目录访问失败、链接循环等均意味着本次清单不完整，禁止进入末尾的索引清理。
+    for entry in WalkDir::new(root).follow_links(true) {
+        let entry = entry.map_err(|e| WhaleError::StorageError(format!("扫描目录失败：{e}")))?;
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
+        // 下载器写标签时临时加上真实扩展名，提交前不能进入曲库。
+        if path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".whale.part"))
+        {
+            continue;
+        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -46,7 +56,11 @@ pub fn scan_directory(
         }
 
         scanned += 1;
-        let abs_path = path.to_string_lossy().into_owned();
+        // 有损转换可能让两个不同文件共用路径和标识。
+        let abs_path = path
+            .to_str()
+            .ok_or_else(|| WhaleError::StorageError("文件路径无法表示为 UTF-8".into()))?
+            .to_owned();
         present_paths.push(abs_path.clone());
 
         let meta = std::fs::metadata(path)
@@ -102,12 +116,12 @@ pub fn scan_directory(
             format: ext_lower,
         };
         db.upsert_local_track(&local_track)?;
-        indexed_tracks.push(local_track);
+        indexed += 1;
 
         if scanned % 10 == 0 {
             let _ = event_tx.send(WhaleEvent::LocalScanProgress {
                 scanned,
-                indexed: indexed_tracks.len(),
+                indexed,
                 finished: false,
             });
         }
@@ -115,18 +129,14 @@ pub fn scan_directory(
 
     db.prune_missing_local_tracks_under(dir_path, &present_paths)?;
 
-    let progress = LocalScanProgress {
-        scanned,
-        indexed: indexed_tracks.len(),
-        finished: true,
-    };
+    // 路径冲突时 SQLite 保留原 ID，返回与完成事件刷新相同的完整曲库。
+    let library = db.list_local_tracks()?;
     let _ = event_tx.send(WhaleEvent::LocalScanProgress {
-        scanned: progress.scanned,
-        indexed: progress.indexed,
+        scanned,
+        indexed,
         finished: true,
     });
-
-    Ok(indexed_tracks)
+    Ok(library)
 }
 
 fn parse_filename_artist_title(path: &Path) -> (String, String) {
